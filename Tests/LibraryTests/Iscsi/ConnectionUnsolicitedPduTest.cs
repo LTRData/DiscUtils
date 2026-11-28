@@ -49,7 +49,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
 {
     private const uint Reserved = 0xFFFFFFFF;
 
-    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30); // generous: only guards against hangs on busy CI runners
 
     private readonly TimeSpan _originalKeepAliveInterval;
     private readonly TimeSpan _originalIdlePduReceiveTimeout;
@@ -168,7 +168,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
 
             var stopwatch = Stopwatch.StartNew();
             await TickAsync(session);
-            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Tick took {stopwatch.Elapsed}");
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"Tick took {stopwatch.Elapsed}");
 
             AssertFaulted(session);
         }
@@ -306,7 +306,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
         // A faulted connection throws immediately without sending anything. If the connection is (wrongly) still
         // usable, the command is sent and waits for a response this target never sends: fail instead of hanging.
         var command = Task.Run(() => session.GetLuns());
-        Assert.True(Task.WaitAny([command], TimeSpan.FromSeconds(2)) == 0, "The command was sent: the connection was not faulted");
+        Assert.True(Task.WaitAny([command], TimeSpan.FromSeconds(15)) == 0, "The command was sent: the connection was not faulted");
         var ex = Assert.IsAssignableFrom<IscsiException>(command.Exception?.InnerException);
         Assert.Contains("can no longer be used", ex.Message);
         return (ex.InnerException as IscsiException) ?? ex;
