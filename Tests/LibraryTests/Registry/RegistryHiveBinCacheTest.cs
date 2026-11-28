@@ -497,23 +497,23 @@ internal sealed class FaultInjectingStream : Stream
 
     public override void SetLength(long value) => _inner.SetLength(value);
 
-    public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
-
-    public override void Write(ReadOnlySpan<byte> buffer)
+    // Only the array overload is overridden: Stream.Write(ReadOnlySpan<byte>) isn't virtual on .NET Framework, and on
+    // .NET its base implementation forwards to this overload, so every write still comes through here.
+    public override void Write(byte[] buffer, int offset, int count)
     {
         if (++_writes == FailingWrite)
         {
             WriteFailed = true;
             if (WritePartially)
             {
-                _inner.Write(buffer[..(buffer.Length / 2)]);
+                _inner.Write(buffer, offset, count / 2);
             }
 
             throw new IOException($"Injected failure of write {_writes}");
         }
 
-        _inner.Write(buffer);
+        _inner.Write(buffer, offset, count);
     }
 
-    public override void WriteByte(byte value) => Write([value]);
+    public override void WriteByte(byte value) => Write([value], 0, 1);
 }
