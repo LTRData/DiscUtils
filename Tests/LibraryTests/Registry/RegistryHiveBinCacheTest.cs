@@ -25,7 +25,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading.Tasks;
+using System.Threading;
 using DiscUtils.Registry;
 
 namespace LibraryTests.Registry;
@@ -220,9 +220,7 @@ public class RegistryHiveBinCacheTest
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0x1000 + binOffsets[1] + 8), binSize);
 
         // A size of 0 used to make the constructor loop forever.
-        var open = Task.Run(() => new RegistryHive(new MemoryStream(bytes)));
-        Assert.True(Task.WaitAny([open], TimeSpan.FromSeconds(10)) == 0, "Opening the hive did not complete");
-        Assert.IsType<RegistryCorruptException>(open.Exception?.InnerException);
+        Assert.IsType<RegistryCorruptException>(CompletesWithin(() => new RegistryHive(new MemoryStream(bytes)), "Opening the hive"));
     }
 
     [Fact]
@@ -236,9 +234,34 @@ public class RegistryHiveBinCacheTest
         var stream = new MemoryStream();
         stream.Write(bytes, 0, bytes.Length);
         using var hive = new RegistryHive(stream);
-        var allocate = Task.Run(() => hive.AllocateRawCell(10000));
-        Assert.True(Task.WaitAny([allocate], TimeSpan.FromSeconds(10)) == 0, "Allocation did not complete");
-        Assert.IsType<RegistryCorruptException>(allocate.Exception?.InnerException);
+        Assert.IsType<RegistryCorruptException>(CompletesWithin(() => hive.AllocateRawCell(10000), "The allocation"));
+    }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> on its own thread (not a thread pool work item, which can queue behind other
+    /// tests' work on a busy CI runner) and returns what it threw. A generous limit: this only guards against hangs.
+    /// </summary>
+    private static Exception? CompletesWithin(Func<object> action, string what)
+    {
+        Exception? thrown = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+        })
+        {
+            IsBackground = true,
+        };
+
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(60)), $"{what} did not complete (hang)");
+        return thrown;
     }
 
     /// <summary>The bin lookup rule as originally implemented (TakeWhile / FirstOrDefault over all bins).</summary>
