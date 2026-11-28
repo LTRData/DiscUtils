@@ -84,6 +84,12 @@ internal sealed class Connection : IDisposable
     /// </summary>
     internal static TimeSpan IdlePduReceiveTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// Test hook: whether bytes from the target are waiting to be read, so a test can wait until what the target sent
+    /// has actually arrived before driving a keepalive tick.
+    /// </summary>
+    internal bool HasIncomingData => _stream.DataAvailable;
+
     public Connection(Session session, TargetAddress address, Authenticator[] authenticators)
     {
         Session = session;

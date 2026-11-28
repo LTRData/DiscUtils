@@ -277,6 +277,15 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
 
     private static async Task TickAsync(Session session)
     {
+        // Every test sends something before ticking. Wait until it has arrived: a tick that runs first just sees an
+        // idle connection (loopback delivery isn't instantaneous on every platform - this raced on Linux CI).
+        var stopwatch = Stopwatch.StartNew();
+        while (!session.ActiveConnection.HasIncomingData)
+        {
+            Assert.True(stopwatch.Elapsed < TestTimeout, "The data the target sent never arrived");
+            await Task.Delay(10);
+        }
+
         // Task.Run: the tick reads synchronously before its first await, and a regression that blocks there must fail
         // this guard rather than block the test thread.
         var tick = Task.Run(() => session.ActiveConnection.KeepAliveTickAsync());
