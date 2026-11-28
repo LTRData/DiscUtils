@@ -225,6 +225,22 @@ public class RegistryHiveBinCacheTest
         Assert.IsType<RegistryCorruptException>(open.Exception?.InnerException);
     }
 
+    [Fact]
+    public void ZeroSizeCellIsReportedAsCorrupt()
+    {
+        var bytes = RegistryWorkload.BuildHive(seed: 5, operations: 600);
+        var binOffsets = RegistryWorkload.BinOffsets(bytes);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0x1000 + binOffsets[1] + 0x20), 0);
+
+        // A large allocation looks at every bin. Parsing the corrupt one used to loop forever.
+        var stream = new MemoryStream();
+        stream.Write(bytes, 0, bytes.Length);
+        using var hive = new RegistryHive(stream);
+        var allocate = Task.Run(() => hive.AllocateRawCell(10000));
+        Assert.True(Task.WaitAny([allocate], TimeSpan.FromSeconds(10)) == 0, "Allocation did not complete");
+        Assert.IsType<RegistryCorruptException>(allocate.Exception?.InnerException);
+    }
+
     /// <summary>The bin lookup rule as originally implemented (TakeWhile / FirstOrDefault over all bins).</summary>
     private static int LinearFindBinIndex(IReadOnlyList<BinHeader> bins, int index)
     {
@@ -414,6 +430,11 @@ internal sealed class RegistryWorkload
             {
                 var size = BinaryPrimitives.ReadInt32LittleEndian(hive.AsSpan(binStart + pos));
                 cells.Add($"{binOffset + pos:X}:{size}");
+                if (size == 0)
+                {
+                    break;
+                }
+
                 pos += Math.Abs(size);
             }
         }

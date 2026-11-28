@@ -65,6 +65,13 @@ internal sealed class Bin
         while (pos < _buffer.Length)
         {
             var size = EndianUtilities.ToInt32LittleEndian(_buffer, pos);
+            if (size == 0)
+            {
+                // Can never be valid (a cell includes its own size field), and would loop here forever. Seen e.g. when a
+                // write of the free remainder's size field failed after a cell was allocated in a new, zeroed bin.
+                throw new RegistryCorruptException($"Registry hive is corrupt: zero-size cell at offset 0x{_header.FileOffset + pos:X}");
+            }
+
             if (size > 0)
             {
                 _freeCells.Add(new Range<int, int>(pos, size));
@@ -95,6 +102,11 @@ internal sealed class Bin
         while (pos < _buffer.Length)
         {
             var size = EndianUtilities.ToInt32LittleEndian(_buffer, pos);
+            if (size == 0)
+            {
+                return $"zero-size cell at bin offset 0x{pos:X}";
+            }
+
             if (size > 0)
             {
                 freeCells.Add(new Range<int, int>(pos, size));
