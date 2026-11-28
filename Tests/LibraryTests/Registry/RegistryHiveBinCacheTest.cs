@@ -472,11 +472,14 @@ internal sealed class FaultInjectingStream : Stream
         _inner = inner;
     }
 
-    public int FailingWrite { get; init; }
+    public int FailingWrite { get; set; }
 
     public bool WritePartially { get; init; }
 
     public bool WriteFailed { get; private set; }
+
+    /// <summary>Makes the <paramref name="writesFromNow"/>-th write from now fail.</summary>
+    public void FailWriteAfter(int writesFromNow) => FailingWrite = _writes + writesFromNow;
 
     public override bool CanRead => _inner.CanRead;
     public override bool CanSeek => _inner.CanSeek;
