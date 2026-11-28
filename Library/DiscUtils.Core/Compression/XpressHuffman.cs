@@ -8,9 +8,8 @@ namespace DiscUtils.Compression;
 /// XPRESS Huffman decompressor that operates directly on spans.
 /// </summary>
 /// <remarks>
-/// How data outside the specification decodes is chosen by <see cref="XpressHuffmanMode"/>: <see cref="Default"/> and the static
-/// <see cref="TryDecompress(ReadOnlySpan{byte}, Span{byte}, out int, out int)"/> use <see cref="XpressHuffmanMode.Strict"/>, and
-/// <see cref="WindowsCompatible"/> uses <see cref="XpressHuffmanMode.Windows"/>.
+/// How data outside the specification decodes is chosen by <see cref="Mode"/>: <see cref="Default"/> uses
+/// <see cref="XpressHuffmanMode.Strict"/>, and <see cref="WindowsCompatible"/> uses <see cref="XpressHuffmanMode.Windows"/>.
 /// </remarks>
 public class XpressHuffman : IBlockDecompressor
 {
@@ -27,10 +26,7 @@ public class XpressHuffman : IBlockDecompressor
     public static XpressHuffman WindowsCompatible => field ??= new(XpressHuffmanMode.Windows);
 
     /// <summary>Creates an instance that decodes in <see cref="XpressHuffmanMode.Strict"/> mode.</summary>
-    public XpressHuffman()
-        : this(XpressHuffmanMode.Strict)
-    {
-    }
+    public XpressHuffman() : this(XpressHuffmanMode.Strict) { }
 
     /// <summary>Creates an instance that decodes in the given mode.</summary>
     public XpressHuffman(XpressHuffmanMode mode)
@@ -49,19 +45,8 @@ public class XpressHuffman : IBlockDecompressor
     int IBlockDecompressor.BlockSize { get; set; }
 
     /// <summary>
-    /// Decompresses XPRESS Huffman (LZ77+Huffman, [MS-XCA] 2.1 and 2.2) data into a caller-provided destination buffer, in
-    /// <see cref="XpressHuffmanMode.Strict"/> mode.
-    /// </summary>
-    /// <inheritdoc cref="TryDecompress(ReadOnlySpan{byte}, Span{byte}, XpressHuffmanMode, out int, out int)"/>
-    public static bool TryDecompress(
-        ReadOnlySpan<byte> source,
-        Span<byte> destination,
-        out int bytesConsumed,
-        out int bytesWritten)
-        => TryDecompress(source, destination, XpressHuffmanMode.Strict, out bytesConsumed, out bytesWritten);
-
-    /// <summary>
-    /// Decompresses XPRESS Huffman (LZ77+Huffman, [MS-XCA] 2.1 and 2.2) data into a caller-provided destination buffer.
+    /// Decompresses XPRESS Huffman (LZ77+Huffman, [MS-XCA] 2.1 and 2.2) data into a caller-provided destination buffer, decoding data
+    /// outside the specification as <see cref="Mode"/> says.
     /// </summary>
     /// <remarks>
     /// The output is made in blocks of 65536 bytes; each block's input starts with its own 256-byte table of code lengths. A match may run past
@@ -69,11 +54,17 @@ public class XpressHuffman : IBlockDecompressor
     /// </remarks>
     /// <param name="source">Compressed data.</param>
     /// <param name="destination">Destination buffer. Its full length is treated as the expected uncompressed size.</param>
-    /// <param name="mode">How data outside the specification decodes (see <see cref="XpressHuffmanMode"/>).</param>
     /// <param name="bytesConsumed">Number of source bytes consumed or read ahead by the decoder.</param>
     /// <param name="bytesWritten">Number of bytes written to destination.</param>
     /// <returns><see langword="true"/> on success, otherwise <see langword="false"/>.</returns>
-    public static bool TryDecompress(
+    public bool TryDecompress(
+        ReadOnlySpan<byte> source,
+        Span<byte> destination,
+        out int bytesConsumed,
+        out int bytesWritten)
+        => TryDecompressCore(source, destination, Mode, out bytesConsumed, out bytesWritten);
+
+    private static bool TryDecompressCore(
         ReadOnlySpan<byte> source,
         Span<byte> destination,
         XpressHuffmanMode mode,
@@ -99,6 +90,7 @@ public class XpressHuffman : IBlockDecompressor
             // full and fails otherwise. Strict decoding stops as soon as the output is full. Windows goes on through the outer loop:
             // while there is room for a table (and its first two words), it reads and checks the table, and skips it.
             var outputFull = outPos >= destination.Length;
+
             if (outputFull && mode != XpressHuffmanMode.Windows)
             {
                 break;
@@ -124,6 +116,7 @@ public class XpressHuffman : IBlockDecompressor
             while (outPos < blockEnd)
             {
                 var symbol = DecodeSymbol(reader.Peek15(), sortedSymbols, lengthCounts, firstCode, firstSymbol, fastSymbol, fastLength, out var symbolLength);
+
                 if (symbol < 0)
                 {
                     goto done;
@@ -162,6 +155,7 @@ public class XpressHuffman : IBlockDecompressor
                         }
 
                         length = lengthWord;
+
                         if (length == 0)
                         {
                             if (!reader.TryReadRawUInt32(out var longLength))
@@ -186,12 +180,14 @@ public class XpressHuffman : IBlockDecompressor
                 length += 3;
 
                 var offset = (int)reader.PeekBits(offsetBits) + (1 << offsetBits);
+
                 if (!reader.TryConsume(offsetBits) || offset > outPos)
                 {
                     goto done;
                 }
 
                 var remaining = destination.Length - outPos;
+
                 if (length > remaining)
                 {
                     // Windows fails a match that does not fit the output; strict decoding fills the output and stops.
@@ -204,6 +200,7 @@ public class XpressHuffman : IBlockDecompressor
                 }
 
                 var from = outPos - offset;
+
                 for (var i = 0; i < length; i++)
                 {
                     destination[outPos++] = destination[from++];
@@ -213,7 +210,7 @@ public class XpressHuffman : IBlockDecompressor
 
         ok = true;
 
-    done:
+        done:
         bytesConsumed = reader.BytesConsumed;
         bytesWritten = outPos;
         return ok;
@@ -233,6 +230,7 @@ public class XpressHuffman : IBlockDecompressor
     {
         var fast = (int)(next15 >> (MaxCodeLength - FastBits));
         length = fastLength[fast];
+
         if (length != 0)
         {
             return fastSymbol[fast];
@@ -241,6 +239,7 @@ public class XpressHuffman : IBlockDecompressor
         for (length = FastBits + 1; length <= MaxCodeLength; length++)
         {
             var delta = (int)(next15 >> (MaxCodeLength - length)) - firstCode[length];
+
             if ((uint)delta < lengthCounts[length])
             {
                 return sortedSymbols[firstSymbol[length] + delta];
@@ -277,6 +276,7 @@ public class XpressHuffman : IBlockDecompressor
         for (int symbol = 0; symbol < codeLengths.Length; symbol++)
         {
             int len = codeLengths[symbol];
+
             if ((uint)len > MaxCodeLength)
             {
                 return false;
@@ -325,6 +325,7 @@ public class XpressHuffman : IBlockDecompressor
         for (int symbol = 0; symbol < codeLengths.Length; symbol++)
         {
             int len = codeLengths[symbol];
+
             if (len == 0)
             {
                 continue;
@@ -336,6 +337,7 @@ public class XpressHuffman : IBlockDecompressor
         for (int len = 1; len <= FastBits; len++)
         {
             int count = lengthCounts[len];
+
             if (count == 0)
             {
                 continue;
@@ -363,7 +365,7 @@ public class XpressHuffman : IBlockDecompressor
     }
 
     bool IBlockDecompressor.TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
-        => TryDecompress(source, decompressed, Mode, out _, out decompressedSize);
+        => TryDecompressCore(source, decompressed, Mode, out _, out decompressedSize);
 
     /// <summary>
     /// The input of an XPRESS Huffman stream as [MS-XCA] 2.2.4 reads it: a byte position, and a bit buffer that always holds the next 32 bits
@@ -432,6 +434,7 @@ public class XpressHuffman : IBlockDecompressor
         {
             _nextBits <<= count;
             _extraBits -= count;
+
             if (_extraBits < 0)
             {
                 if (_position + 2 > _source.Length)

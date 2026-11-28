@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) 2008-2011, Kenneth Bell
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
@@ -82,7 +82,7 @@ public class XpressHuffTest
 
         var decompressed = new byte[_uncompressedData.Length];
 
-        XpressHuffman.TryDecompress(compressed, decompressed, out var bytesConsumed, out var bytesWritten);
+        XpressHuffman.Default.TryDecompress(compressed, decompressed, out var bytesConsumed, out var bytesWritten);
 
         Assert.InRange(bytesConsumed, compressed.Length - 2, compressed.Length);
 
@@ -122,7 +122,7 @@ public class XpressHuffTest
 
         var decompressed = new byte[_uncompressedData.Length];
 
-        XpressHuffman.TryDecompress(inData.AsSpan(32 * 1024, compressed.Length), decompressed, out var bytesConsumed, out var bytesWritten);
+        XpressHuffman.Default.TryDecompress(inData.AsSpan(32 * 1024, compressed.Length), decompressed, out var bytesConsumed, out var bytesWritten);
 
         Assert.InRange(bytesConsumed, compressed.Length - 2, compressed.Length);
 
@@ -154,7 +154,7 @@ public class XpressHuffTest
 
         var decompressed = new byte[_uncompressedData.Length];
 
-        XpressHuffman.TryDecompress(compressed, decompressed, out var bytesConsumed, out var bytesWritten);
+        XpressHuffman.Default.TryDecompress(compressed, decompressed, out var bytesConsumed, out var bytesWritten);
 
         Assert.InRange(bytesConsumed, compressed.Length - 2, compressed.Length);
 
@@ -176,7 +176,7 @@ public class XpressHuffTest
             }
 
             var decompressed = new byte[original.Length];
-            Assert.True(XpressHuffman.TryDecompress(compressed, decompressed, out _, out var written), $"engine 0x{engine:X}: decoding failed");
+            Assert.True(XpressHuffman.Default.TryDecompress(compressed, decompressed, out _, out var written), $"engine 0x{engine:X}: decoding failed");
             Assert.Equal(original.Length, written);
             Assert.Equal(original, decompressed);
         }

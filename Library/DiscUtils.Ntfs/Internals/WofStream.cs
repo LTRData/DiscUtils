@@ -96,7 +96,8 @@ internal class WofStream(long uncompressedSize,
     private static IBlockDecompressor GetDecompressor(Wof.CompressionFormat compressionFormat) => compressionFormat switch
     {
         Wof.CompressionFormat.LZX => new Lzx(windowBits: 15),
-        Wof.CompressionFormat.XPress4K or Wof.CompressionFormat.XPress8K or Wof.CompressionFormat.XPress16K => XpressHuffman.Default,
+        // Data written by Windows' WOF driver: decode it as Windows does.
+        Wof.CompressionFormat.XPress4K or Wof.CompressionFormat.XPress8K or Wof.CompressionFormat.XPress16K => XpressHuffman.WindowsCompatible,
         _ => null,
     };
 

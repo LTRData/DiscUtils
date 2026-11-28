@@ -6,11 +6,16 @@ namespace DiscUtils.DeduplicationRole.Compression;
 /// Decompresses Data Deduplication chunks with the DiscUtils decoders ([MS-XCA] LZNT1, plain LZ77 XPRESS and LZ77+Huffman XPRESS). Each method
 /// fills exactly <c>output</c> or throws <see cref="DedupFormatException"/>.
 /// </summary>
+/// <remarks>
+/// The decoders run in their Windows-compatible modes. Windows' Data Deduplication filter (<c>dedup.sys</c>) decompresses chunks only with the
+/// kernel's <c>RtlDecompressBuffer</c>, passing the chunk's format plus one as the <c>COMPRESSION_FORMAT_*</c> value, so a chunk decodes here
+/// as it does on Windows. Damaged chunks are caught by the chunk store's CRC-64 and SHA-512 checks rather than by the decoders.
+/// </remarks>
 internal static class DedupDecompressors
 {
     public static void Lznt1(ReadOnlySpan<byte> input, Span<byte> output)
     {
-        if (!LZNT1.Default.TryDecompress(input, output, out var written) || written != output.Length)
+        if (!LZNT1.WindowsCompatible.TryDecompress(input, output, out var written) || written != output.Length)
         {
             throw new DedupFormatException("A Data Deduplication LZNT1 chunk is malformed or does not fill its length.");
         }
@@ -22,7 +27,7 @@ internal static class DedupDecompressors
         int written;
         try
         {
-            decoded = XpressLz77.TryDecompress(input, output, out written);
+            decoded = XpressLz77.WindowsCompatible.TryDecompress(input, output, out written);
         }
         catch (Exception ex) when (ex is InvalidDataException or IndexOutOfRangeException or ArgumentException)
         {
@@ -37,7 +42,7 @@ internal static class DedupDecompressors
 
     public static void XpressHuffman(ReadOnlySpan<byte> input, Span<byte> output)
     {
-        if (!DiscUtils.Compression.XpressHuffman.TryDecompress(input, output, out _, out var written) || written != output.Length)
+        if (!DiscUtils.Compression.XpressHuffman.WindowsCompatible.TryDecompress(input, output, out _, out var written) || written != output.Length)
         {
             throw new DedupFormatException("A Data Deduplication XPRESS Huffman chunk is malformed or does not fill its length.");
         }

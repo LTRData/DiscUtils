@@ -307,7 +307,7 @@ public class XpressHuffmanEdgeCaseTest
     private static (bool Ok, byte[] Output, int Consumed) Decompress(byte[] compressed, int outputSize, XpressHuffmanMode mode = XpressHuffmanMode.Strict)
     {
         var output = new byte[outputSize];
-        var ok = XpressHuffman.TryDecompress(compressed, output, mode, out var consumed, out var written);
+        var ok = new XpressHuffman(mode).TryDecompress(compressed, output, out var consumed, out var written);
         Assert.InRange(consumed, 0, compressed.Length);
         Assert.InRange(written, 0, outputSize);
         return (ok, output.AsSpan(0, written).ToArray(), consumed);

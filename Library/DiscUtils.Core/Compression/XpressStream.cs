@@ -130,7 +130,7 @@ public class XpressStream : ReadOnlyCompatibilityStream
         }
 
         var buffer = new byte[count];
-        if (!XpressHuffman.TryDecompress(input, buffer, out _, out var written) || written != count)
+        if (!XpressHuffman.Default.TryDecompress(input, buffer, out _, out var written) || written != count)
         {
             throw new InvalidDataException("Truncated or invalid XPRESS Huffman stream");
         }

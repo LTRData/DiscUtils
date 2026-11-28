@@ -35,7 +35,7 @@ public sealed class NtfsOptions : DiscFileSystemOptions
         HideHiddenFiles = true;
         HideSystemFiles = true;
         HideDosFileNames = true;
-        Compressor = LZNT1.Default;
+        Compressor = LZNT1.WindowsCompatible;
         ReadCacheEnabled = true;
         FileLengthFromDirectoryEntries = false;
         ReadDeduplicatedFiles = true;
@@ -50,7 +50,8 @@ public sealed class NtfsOptions : DiscFileSystemOptions
     public bool ReadDeduplicatedFiles { get; set; }
 
     /// <summary>
-    /// Gets or sets the compression algorithm used for compressing files.
+    /// Gets or sets the compression algorithm used for compressing and decompressing files (default: <see cref="LZNT1.WindowsCompatible"/>,
+    /// which decodes compressed files as Windows does; use <see cref="LZNT1.Default"/> to reject data outside [MS-XCA]).
     /// </summary>
     public IBlockCompressor Compressor { get; set; }
 
