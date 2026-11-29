@@ -18,9 +18,9 @@ apart from ranges written after the optimization. This library reads the file th
 | Reparse data (property blocks `FeRp`/`DdRp`, the short form) | Yes, checked against their CRC-32 |
 | Stream maps, data chunks, the redirection table of moved stream maps | Yes |
 | Chunk compression: none, LZNT1, XPRESS, XPRESS Huffman | Yes, with the DiscUtils decoders |
-| Data written after the optimization (the stub's own ranges) | Yes: taken from the stub's `SparseStream.Extents` |
+| Data written after the optimization (the stub's own ranges) | Yes: the blocks the recall bitmap marks, else the stub's `SparseStream.Extents`; bytes past the deduplicated size from the stub |
 | Verification of chunk hashes (SHA-512) and record checksums (CRC-64) | Yes, can be turned off |
-| Files with a recall bitmap (partly recalled) | No: `NotSupportedException` |
+| Recall bitmap (`RbRp`, partly recalled files; bitmap type 0) | Yes: one bit per 2^`RbRp[1]` bytes (4 KiB on the lab image), checked against its CRC-32. Refused: bitmap pages on disk (depth 1, 2), the volume-default block size (shift 0), the legacy form, bitmap type 1 |
 | Optimizing files, writing to the chunk store, garbage collection | No |
 
 ## Usage

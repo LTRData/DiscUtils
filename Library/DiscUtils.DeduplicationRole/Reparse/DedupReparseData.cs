@@ -1,5 +1,5 @@
-using DiscUtils.Internal;
 using DiscUtils.DeduplicationRole.Reparse.Enums;
+using DiscUtils.Internal;
 
 namespace DiscUtils.DeduplicationRole.Reparse;
 
@@ -23,22 +23,26 @@ internal sealed record DedupReparseData
 
     public DedupReparseData(ReadOnlyMemory<byte> data)
     {
-        ReadOnlySpan<byte> span = data.Span;
+        var span = data.Span;
+
         if (span.Length < FormatHeaderLength + CrcLength)
+        {
             throw new DedupFormatException("Data Deduplication reparse data is too short.");
+        }
 
         Format = (DedupReparseFormat)span.U16(0);
+
         switch (Format)
         {
             case DedupReparseFormat.Properties or DedupReparseFormat.Properties3:
             {
                 if (Crc32LittleEndian.Compute(Crc32Algorithm.Common, span[..^CrcLength]) != span.U32(span.Length - CrcLength))
+                {
                     throw new DedupFormatException("Data Deduplication reparse data fails its CRC-32.");
+                }
 
-                DedupFileEntry file = new DedupFileEntry(data[FormatHeaderLength..^CrcLength]);
-                if (file.HasRecallBitmap)
-                    throw new NotSupportedException("Data Deduplication files with a recall bitmap are not supported (no witness).");
-
+                var file = new DedupFileEntry(data[FormatHeaderLength..^CrcLength]);
+                RecallBitmap = file.RecallBitmap;
                 StoreId = file.StoreId;
                 FileSize = file.FileSize;
                 Ranges = InFileOrder(file.Data.Ranges, FileSize);
@@ -46,7 +50,7 @@ internal sealed record DedupReparseData
             }
             case DedupReparseFormat.Short:
             {
-                DedupShortReparseData file = new DedupShortReparseData(span);
+                var file = new DedupShortReparseData(span);
                 StoreId = file.StoreId;
                 FileSize = file.FileSize;
                 Ranges = InFileOrder([file.Range], FileSize);
@@ -64,6 +68,9 @@ internal sealed record DedupReparseData
 
     public ulong FileSize { get; }
 
+    /// <summary>The recalled blocks (property formats with an RbRp block), or null.</summary>
+    public DedupRecallBitmap? RecallBitmap { get; }
+
     /// <summary>The file's ranges in the chunk store, in file order: from 0, contiguous, ending within the file.</summary>
     public IReadOnlyList<DedupStreamReference> Ranges { get; }
 
@@ -71,16 +78,21 @@ internal sealed record DedupReparseData
     {
         DedupStreamReference[] sorted = [.. ranges.OrderBy(range => range.Begin)];
         ulong next = 0;
-        foreach (DedupStreamReference range in sorted)
+
+        foreach (var range in sorted)
         {
             if (range.Begin != next || range.End < range.Begin)
+            {
                 throw new DedupFormatException($"Data Deduplication ranges are not contiguous at byte {range.Begin}.");
+            }
 
             next = range.End;
         }
 
         if (sorted.Length == 0 || next > fileSize)
+        {
             throw new DedupFormatException("Data Deduplication reparse data does not describe the file's ranges.");
+        }
 
         return sorted;
     }

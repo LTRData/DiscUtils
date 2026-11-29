@@ -3,13 +3,13 @@ using DiscUtils.Compression;
 namespace DiscUtils.DeduplicationRole.Compression;
 
 /// <summary>
-/// Decompresses Data Deduplication chunks with the DiscUtils decoders ([MS-XCA] LZNT1, plain LZ77 XPRESS and LZ77+Huffman XPRESS). Each method
-/// fills exactly <c>output</c> or throws <see cref="DedupFormatException"/>.
+///     Decompresses Data Deduplication chunks with the DiscUtils decoders ([MS-XCA] LZNT1, plain LZ77 XPRESS and LZ77+Huffman XPRESS). Each method
+///     fills exactly <c>output</c> or throws <see cref="DedupFormatException" />.
 /// </summary>
 /// <remarks>
-/// The decoders run in their Windows-compatible modes. Windows' Data Deduplication filter (<c>dedup.sys</c>) decompresses chunks only with the
-/// kernel's <c>RtlDecompressBuffer</c>, passing the chunk's format plus one as the <c>COMPRESSION_FORMAT_*</c> value, so a chunk decodes here
-/// as it does on Windows. Damaged chunks are caught by the chunk store's CRC-64 and SHA-512 checks rather than by the decoders.
+///     The decoders run in their Windows-compatible modes. Windows' Data Deduplication filter decompresses chunks only with the documented
+///     <c>RtlDecompressBuffer</c>, passing the chunk's format plus one as the <c>COMPRESSION_FORMAT_*</c> value, so a chunk decodes here
+///     as it does on Windows. Damaged chunks are caught by the chunk store's CRC-64 and SHA-512 checks rather than by the decoders.
 /// </remarks>
 internal static class DedupDecompressors
 {
@@ -25,6 +25,7 @@ internal static class DedupDecompressors
     {
         bool decoded;
         int written;
+
         try
         {
             decoded = XpressLz77.WindowsCompatible.TryDecompress(input, output, out written);

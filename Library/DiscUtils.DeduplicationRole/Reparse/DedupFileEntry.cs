@@ -1,5 +1,5 @@
-using DiscUtils.Streams;
 using DiscUtils.DeduplicationRole.Reparse.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.DeduplicationRole.Reparse;
 
@@ -13,10 +13,12 @@ namespace DiscUtils.DeduplicationRole.Reparse;
 ///     3 FileTime    when the file was optimized
 ///     4 QWord       file size
 ///     5 Id          (0)
-///     6 BitmapFlag  bitmap type (2)
-///     7 Blob        "RbRp" recall bitmap (empty on every lab file)
+///     6 BitmapFlag  bitmap type (<see cref="DedupBitmapType" />: 0 on the Server 2025 NTFS lab files, 2 on the ReFS ones)
+///     7 Blob        "RbRp" (<see cref="DedupRecallBitmap" />), read for bitmap type 0 only
 ///     8 Blob        "DdRp" (<see cref="DedupDataBlock" />)
 ///     </code>
+///     Windows Server 2025 also requires version 1 and refuses flags other than bits 0 and 1 (their meaning is not known); this reader does not
+///     check those two.
 /// </summary>
 internal sealed record DedupFileEntry
 {
@@ -30,12 +32,19 @@ internal sealed record DedupFileEntry
 
     public DedupFileEntry(ReadOnlyMemory<byte> bytes)
     {
-        DedupPropertyBlock block = new DedupPropertyBlock(bytes, Signature, "FeRp");
+        var block = new DedupPropertyBlock(bytes, Signature, "FeRp");
         StoreId = EndianUtilities.ToGuidLittleEndian(block.Get(StoreIdIndex, DedupPropertyType.Guid, 16).Span);
-        Optimized = DateTimeOffset.FromFileTime((long)block.Get(OptimizedIndex, DedupPropertyType.FileTime, 8).Span.U64(0));
+        Optimized = block.Get(OptimizedIndex, DedupPropertyType.FileTime, 8).Span.FileTime(0);
         FileSize = block.Get(FileSizeIndex, DedupPropertyType.QWord, 8).Span.U64(0);
-        BitmapType = block.Get(BitmapTypeIndex, DedupPropertyType.BitmapFlag, 4).Span.U32(0);
-        HasRecallBitmap = block.Has(RecallBitmapIndex);
+        BitmapType = (DedupBitmapType)block.Get(BitmapTypeIndex, DedupPropertyType.BitmapFlag, 4).Span.U32(0);
+        RecallBitmap = BitmapType switch
+        {
+            // As Windows does: the RbRp bitmap is used only for type 0; for type 2 the stub's own allocation tells the recalled ranges.
+            DedupBitmapType.Normal => block.Has(RecallBitmapIndex) ? new DedupRecallBitmap(block.Get(RecallBitmapIndex, DedupPropertyType.Blob)) : null,
+            DedupBitmapType.FileSystem => null,
+            _ => throw new NotSupportedException($"Data Deduplication bitmap type {(uint)BitmapType} is not supported (Windows refuses it too).")
+        };
+
         Data = new DedupDataBlock(block.Get(DataIndex, DedupPropertyType.Blob));
     }
 
@@ -46,9 +55,10 @@ internal sealed record DedupFileEntry
 
     public ulong FileSize { get; }
 
-    public uint BitmapType { get; }
+    public DedupBitmapType BitmapType { get; }
 
-    public bool HasRecallBitmap { get; }
+    /// <summary>Which blocks were recalled since the optimization (bitmap type 0 with an RbRp block), or null to take the stub's own ranges.</summary>
+    public DedupRecallBitmap? RecallBitmap { get; }
 
     public DedupDataBlock Data { get; }
 }

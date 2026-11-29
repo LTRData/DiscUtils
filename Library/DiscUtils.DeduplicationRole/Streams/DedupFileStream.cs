@@ -1,31 +1,34 @@
-using DiscUtils.Streams;
 using DiscUtils.DeduplicationRole.ChunkStore;
+using DiscUtils.Streams;
 
 namespace DiscUtils.DeduplicationRole.Streams;
 
 /// <summary>
-/// The content of a file optimized by the Data Deduplication role, as Windows reads it through the dedup filter: the ranges the file's own data stream
-/// holds (written after the optimization; the stub's <see cref="SparseStream.Extents"/>) come from the file; the rest of the ranges the reparse point
-/// names come from the chunk store; anything else is the file's own stream (holes read as zeros). A stub that is not a <see cref="SparseStream"/> is
-/// taken to hold nothing. Recall bitmaps are not supported. Not thread-safe.
+///     The content of a file optimized by the Data Deduplication role, as Windows reads it through the dedup filter: the ranges recalled since the
+///     optimization come from the file's own data stream; the rest of the ranges the reparse point names come from the chunk store; anything else (past
+///     them, e.g. appended after the optimization) is the file's own stream (holes read as zeros). The recalled ranges are the reparse data's recall
+///     bitmap when it has one, else the stub's <see cref="SparseStream.Extents" /> (a stub that is not a <see cref="SparseStream" /> holds nothing).
+///     Not thread-safe.
 /// </summary>
 internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
 {
     private readonly DedupChunk[] _chunks;
     private readonly StreamExtent[] _own;
-    private readonly Stream _stub;
     private readonly DedupChunkStore _store;
+    private readonly Stream _stub;
     private byte[]? _cached;
     private int _cachedIndex = -1;
-    private long _position;
     private bool _disposed;
+    private long _position;
 
-    public DedupFileStream(Stream stub, DedupChunkStore store, IReadOnlyList<DedupChunk> chunks, long length)
+    /// <summary><paramref name="recalled" />: the recalled ranges from the recall bitmap, or null to take the stub's extents.</summary>
+    public DedupFileStream(Stream stub, DedupChunkStore store, IReadOnlyList<DedupChunk> chunks, long length, IEnumerable<StreamExtent>? recalled = null)
     {
         _stub = stub;
         _store = store;
         _chunks = [.. chunks];
-        _own = stub is SparseStream sparse ? [.. sparse.Extents.Where(e => e.Length > 0).OrderBy(e => e.Start)] : [];
+        var own = recalled ?? (stub is SparseStream sparse ? sparse.Extents : []);
+        _own = [.. own.Where(e => e.Length > 0).OrderBy(e => e.Start)];
         Length = length;
     }
 
@@ -53,9 +56,11 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         }
 
         var total = 0;
+
         while (total < buffer.Length && _position < Length)
         {
             var read = ReadAt(_position, buffer.Slice(total, (int)Math.Min(buffer.Length - total, Length - _position)));
+
             if (read <= 0)
             {
                 break;
@@ -76,6 +81,7 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
             SeekOrigin.End => Length + offset,
             _ => offset
         };
+
         return _position;
     }
 
@@ -91,6 +97,7 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
             // Written since the optimization, or past the ranges (the ranges start at 0 and are contiguous): the file's own bytes.
             _stub.Position = position;
             var read = _stub.ReadMaximum(destination.Slice(0, wanted));
+
             if (read < wanted)
             {
                 destination.Slice(read, wanted - read).Clear();
@@ -100,6 +107,7 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         }
 
         var chunk = _chunks[index];
+
         if (_cachedIndex != index)
         {
             _cached = _store.ReadChunk(chunk);
@@ -112,14 +120,16 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         return count;
     }
 
-    /// <summary>Whether <paramref name="position"/> lies in data the stub holds, and the byte where that changes.</summary>
+    /// <summary>Whether <paramref name="position" /> lies in data the stub holds, and the byte where that changes.</summary>
     private (bool Owned, long End) OwnAt(long position)
     {
         int low = 0, high = _own.Length - 1;
+
         while (low <= high)
         {
             var middle = (low + high) / 2;
             var extent = _own[middle];
+
             if (extent.Start + extent.Length <= position)
             {
                 low = middle + 1;
@@ -139,12 +149,14 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
 
     private int FindChunk(long position)
     {
-        ulong pos = (ulong)position;
-        int low = 0;
-        int high = _chunks.Length - 1;
+        var pos = (ulong)position;
+        var low = 0;
+        var high = _chunks.Length - 1;
+
         while (low <= high)
         {
-            int middle = low + ((high - low) >> 1);
+            var middle = low + ((high - low) >> 1);
+
             if (_chunks[middle].End <= pos)
             {
                 low = middle + 1;
