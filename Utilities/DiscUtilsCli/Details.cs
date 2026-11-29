@@ -25,8 +25,18 @@ internal static class Details
 
         if (TryGetSpace(fs, out var used, out var available, out var error))
         {
-            rows.Add(("Used", SizeWithBytes(used)));
-            rows.Add(("Available", SizeWithBytes(available)));
+            if (opened.ReFs is { } space)
+            {
+                // From the volume allocator's summary. Free is before the runtime reserve, which Windows subtracts and the volume does not store.
+                long clusterSize = space.GetVolumeDetails().ClusterSize;
+                rows.Add(("Used", $"{SizeWithBytes(used)} ({used / clusterSize} clusters, {Percent(used, fs.Size)})"));
+                rows.Add(("Available", $"{SizeWithBytes(available)} ({available / clusterSize} clusters, {Percent(available, fs.Size)}; before Windows' runtime reserve)"));
+            }
+            else
+            {
+                rows.Add(("Used", SizeWithBytes(used)));
+                rows.Add(("Available", SizeWithBytes(available)));
+            }
         }
         else if (error is not null)
         {
@@ -58,6 +68,9 @@ internal static class Details
 
         return rows;
     }
+
+    private static string Percent(long part, long whole) =>
+        whole == 0 ? "0%" : ((double)part / whole).ToString("P1", CultureInfo.InvariantCulture);
 
     /// <summary>
     ///     Used and available bytes when the file system driver reports them (<see cref="DiscFileSystem.SupportsUsedAvailableSpace" />). Returns false with a
