@@ -1,3 +1,5 @@
+#if !NET6_0_OR_GREATER
+
 using System;
 using System.Runtime.InteropServices;
 
@@ -45,3 +47,5 @@ internal sealed class AlignedNativeBuffer : SafeBuffer
         return true;
     }
 }
+
+#endif
