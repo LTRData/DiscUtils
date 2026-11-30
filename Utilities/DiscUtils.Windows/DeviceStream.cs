@@ -29,10 +29,14 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
     public DeviceStream(SafeFileHandle handle, long length, int sectorSize, bool ownsHandle)
     {
         _handle = handle ?? throw new ArgumentNullException(nameof(handle));
+#if NET8_0_OR_GREATER
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+#else
         if (length < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(length));
         }
+#endif
 
         if (sectorSize < 512 || (sectorSize & (sectorSize - 1)) != 0)
         {
@@ -61,10 +65,14 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
         set
         {
             CheckDisposed();
+#if NET8_0_OR_GREATER
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+#else
             if (value < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(value));
             }
+#endif
 
             _position = value;
         }
@@ -176,9 +184,13 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
 
     private void CheckDisposed()
     {
+#if NET7_0_OR_GREATER
+        ObjectDisposedException.ThrowIf(_disposed, this);
+#else
         if (_disposed)
         {
             throw new ObjectDisposedException(nameof(DeviceStream));
         }
+#endif
     }
 }

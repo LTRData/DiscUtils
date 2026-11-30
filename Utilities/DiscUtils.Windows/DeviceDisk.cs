@@ -41,7 +41,12 @@ public sealed class DeviceDisk : VirtualDisk
         if (_handle.IsInvalid)
         {
             var error = Marshal.GetLastWin32Error();
-            var message = $"Cannot open {Path}: {new Win32Exception(error).Message}";
+#if NET7_0_OR_GREATER
+            var syserrmsg = Marshal.GetPInvokeErrorMessage(error);
+#else
+            var syserrmsg = new Win32Exception(error).Message;
+#endif
+            var message = $"Cannot open {Path}: {syserrmsg}";
             throw error == 5 ? new UnauthorizedAccessException(message + " (administrator rights are needed for raw devices)") : new IOException(message);
         }
 
@@ -136,7 +141,11 @@ public sealed class DeviceDisk : VirtualDisk
         long length;
         if (!NativeMethods.DeviceIoControl(_handle, NativeMethods.IoctlDiskGetLengthInfo, null, 0, &length, sizeof(long), out _, IntPtr.Zero))
         {
+#if NET7_0_OR_GREATER
+            throw new IOException($"Cannot read the size of {Path}: {Marshal.GetLastPInvokeErrorMessage()}");
+#else
             throw new IOException($"Cannot read the size of {Path}: {new Win32Exception(Marshal.GetLastWin32Error()).Message}");
+#endif
         }
 
         return length;
