@@ -43,7 +43,7 @@ internal static partial class NativeMethods
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool ReadFile(SafeFileHandle handle, IntPtr buffer, int count, out int read, IntPtr overlapped);
+    internal static partial bool ReadFile(SafeFileHandle handle, SafeBuffer buffer, int count, out int read, IntPtr overlapped);
 
 #else
 
@@ -63,7 +63,7 @@ internal static partial class NativeMethods
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool ReadFile(SafeFileHandle handle, IntPtr buffer, int count, out int read, IntPtr overlapped);
+    internal static extern bool ReadFile(SafeFileHandle handle, SafeBuffer buffer, int count, out int read, IntPtr overlapped);
 
 #endif
 }

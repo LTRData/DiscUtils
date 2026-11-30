@@ -2,56 +2,72 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
-using System.Runtime.InteropServices;
 using DiscUtils.Streams;
 using Microsoft.Win32.SafeHandles;
 
 namespace DiscUtils.Windows;
 
 /// <summary>
-/// A read-only stream over a Windows raw device handle. Raw device handles only accept reads that start and end on sector boundaries into a
-/// sector-aligned buffer, so each read is widened to whole sectors through an aligned buffer of its own and the requested bytes are copied out.
+/// A read-only stream over a synchronous Windows raw device handle. Reads are widened to whole logical sectors and use an aligned native buffer.
 /// </summary>
 public class DeviceStream : SparseStream.ReadOnlySparseStream
 {
-    private const int BufferSize = 1 << 20;
+    private const int DefaultBufferSize = 1 << 20;
+    private const int MinimumBufferAlignment = 4096;
 
     private readonly SafeFileHandle _handle;
     private readonly bool _ownsHandle;
-    private readonly int _alignment;
-    private IntPtr _bufferAllocation;
-    private readonly IntPtr _buffer;
+    private readonly int _sectorSize;
+    private readonly AlignedNativeBuffer _buffer;
+    private volatile bool _disposed;
     private long _position;
 
-    /// <param name="handle">An open device handle.</param>
+    /// <param name="handle">An open synchronous device handle.</param>
     /// <param name="length">The device's length in bytes.</param>
     /// <param name="sectorSize">The sector size: reads are aligned to it (a power of two, at least 512).</param>
     /// <param name="ownsHandle">Whether disposing the stream closes the handle.</param>
     public DeviceStream(SafeFileHandle handle, long length, int sectorSize, bool ownsHandle)
     {
+        _handle = handle ?? throw new ArgumentNullException(nameof(handle));
+        if (length < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(length));
+        }
+
         if (sectorSize < 512 || (sectorSize & (sectorSize - 1)) != 0)
         {
             throw new ArgumentOutOfRangeException(nameof(sectorSize), sectorSize, "The sector size must be a power of two of at least 512.");
         }
 
-        _handle = handle;
         _ownsHandle = ownsHandle;
-        _alignment = Math.Max(sectorSize, 4096);
+        _sectorSize = sectorSize;
         Length = length;
-        _bufferAllocation = Marshal.AllocHGlobal(BufferSize + _alignment);
-        _buffer = new IntPtr((_bufferAllocation.ToInt64() + _alignment - 1) / _alignment * _alignment);
+        _buffer = new AlignedNativeBuffer(Math.Max(DefaultBufferSize, sectorSize), Math.Max(MinimumBufferAlignment, sectorSize));
     }
 
-    public override bool CanRead => true;
+    public override bool CanRead => !_disposed;
 
-    public override bool CanSeek => true;
+    public override bool CanSeek => !_disposed;
 
     public override long Length { get; }
 
     public override long Position
     {
-        get => _position;
-        set => _position = value;
+        get
+        {
+            CheckDisposed();
+            return _position;
+        }
+        set
+        {
+            CheckDisposed();
+            if (value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+
+            _position = value;
+        }
     }
 
     public override IEnumerable<StreamExtent> Extents => [new StreamExtent(0, Length)];
@@ -60,34 +76,64 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
 
     public override unsafe int Read(Span<byte> buffer)
     {
-        var total = 0;
-
-        while (total < buffer.Length && _position < Length)
+        CheckDisposed();
+        var position = _position;
+        if (buffer.IsEmpty || position >= Length)
         {
-            var alignedStart = _position / _alignment * _alignment;
-            var skip = (int)(_position - alignedStart);
-            var wanted = (int)Math.Min(BufferSize, (Length - alignedStart + _alignment - 1) / _alignment * _alignment);
+            return 0;
+        }
 
-            if (!NativeMethods.SetFilePointerEx(_handle, alignedStart, out _, 0))
+        var total = 0;
+        byte* source = null;
+#if NETFRAMEWORK
+        System.Runtime.CompilerServices.RuntimeHelpers.PrepareConstrainedRegions();
+#endif
+        try
+        {
+            // Hold a reference across both the native calls and the managed copies.
+            _buffer.AcquirePointer(ref source);
+            while (total < buffer.Length && position < Length)
             {
-                throw new IOException($"Seek to {alignedStart} failed.", new Win32Exception());
-            }
+                var alignedStart = position / _sectorSize * _sectorSize;
+                var skip = (int)(position - alignedStart);
+                // Capacity is a whole number of sectors. Cap the length before rounding to avoid overflow.
+                var remaining = Math.Min(Length - alignedStart, (long)_buffer.ByteLength);
+                var wanted = (int)((remaining + _sectorSize - 1) / _sectorSize * _sectorSize);
 
-            if (!NativeMethods.ReadFile(_handle, _buffer, wanted, out var read, IntPtr.Zero))
+                if (!NativeMethods.SetFilePointerEx(_handle, alignedStart, out _, 0))
+                {
+                    throw new IOException($"Seek to {alignedStart} failed.", new Win32Exception());
+                }
+
+                if (!NativeMethods.ReadFile(_handle, _buffer, wanted, out var read, IntPtr.Zero))
+                {
+                    throw new IOException($"Read of {wanted} bytes at {alignedStart} failed.", new Win32Exception());
+                }
+
+                if ((uint)read > (uint)wanted)
+                {
+                    throw new IOException($"Read at {alignedStart} returned an invalid byte count of {read}.");
+                }
+
+                var useful = (int)Math.Min(read - skip, Length - position);
+                if (useful <= 0)
+                {
+                    break;
+                }
+
+                var count = Math.Min(buffer.Length - total, useful);
+                new ReadOnlySpan<byte>(source + skip, count).CopyTo(buffer.Slice(total));
+                total += count;
+                position += count;
+                _position = position;
+            }
+        }
+        finally
+        {
+            if (source != null)
             {
-                throw new IOException($"Read of {wanted} bytes at {alignedStart} failed.", new Win32Exception());
+                _buffer.ReleasePointer();
             }
-
-            var useful = (int)Math.Min(read - skip, Length - _position);
-            if (useful <= 0)
-            {
-                break;
-            }
-
-            var count = Math.Min(buffer.Length - total, useful);
-            new ReadOnlySpan<byte>((byte*)_buffer + skip, count).CopyTo(buffer.Slice(total));
-            total += count;
-            _position += count;
         }
 
         return total;
@@ -95,11 +141,13 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
 
     public override long Seek(long offset, SeekOrigin origin)
     {
+        CheckDisposed();
         var target = origin switch
         {
-            SeekOrigin.Current => _position + offset,
-            SeekOrigin.End => Length + offset,
-            _ => offset
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => checked(_position + offset),
+            SeekOrigin.End => checked(Length + offset),
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
         };
 
         if (target < 0)
@@ -113,17 +161,24 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
 
     protected override void Dispose(bool disposing)
     {
-        if (_bufferAllocation != IntPtr.Zero)
+        _disposed = true;
+        if (disposing)
         {
-            Marshal.FreeHGlobal(_bufferAllocation);
-            _bufferAllocation = IntPtr.Zero;
-        }
-
-        if (disposing && _ownsHandle)
-        {
-            _handle.Dispose();
+            _buffer.Dispose();
+            if (_ownsHandle)
+            {
+                _handle.Dispose();
+            }
         }
 
         base.Dispose(disposing);
+    }
+
+    private void CheckDisposed()
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(DeviceStream));
+        }
     }
 }
