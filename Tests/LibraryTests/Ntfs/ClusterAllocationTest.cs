@@ -53,4 +53,33 @@ public class ClusterAllocationTest
         using var cold = new NtfsFileSystem(image);
         Assert.Equal(before, cold.UsedSpace);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SingleWriteUsesMultipleAllocationRegions(bool asyncIo)
+    {
+        using var image = new SparseMemoryStream();
+        int requested;
+        using (var fs = Format(image))
+        {
+            fs.WriteAllBytes("file", new byte[ClusterBytes]);
+            requested = Enumerable.Range(0, Clusters).Count(i => !fs.IsClusterInUse(i)) - 4;
+            using var stream = NtfsTestVolume.OpenData(fs, "file", out var buffer);
+            var contents = new byte[requested * ClusterBytes];
+            contents[contents.Length - 1] = 77;
+            if (asyncIo)
+                await buffer.WriteAsync(ClusterBytes, contents, default);
+            else
+                buffer.Write(ClusterBytes, contents, 0, contents.Length);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(4, Enumerable.Range(0, Clusters).Count(i => !reopened.IsClusterInUse(i)));
+        Assert.Equal(requested + 1, reopened.GetAllocatedClustersCount("file"));
+        var ranges = reopened.PathToClusters("file").ToArray();
+        Assert.Contains(ranges, r => r.Offset < Clusters / 32);
+        Assert.Contains(ranges, r => r.Offset >= Clusters / 8);
+        Assert.Equal(77, reopened.ReadAllBytes("file").Last());
+    }
 }

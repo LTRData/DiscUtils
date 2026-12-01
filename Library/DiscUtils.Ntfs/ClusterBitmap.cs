@@ -243,18 +243,18 @@ internal class ClusterBitmap : IDisposable
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, totalClusters / 16, totalClusters / 8, isMft, false, 0, cancellationToken).ConfigureAwait(false);
+                numFound += await FindClustersAsync(count - numFound, result, totalClusters / 16, totalClusters / 8, isMft, false, 0, cancellationToken).ConfigureAwait(false);
             }
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, totalClusters / 32, totalClusters / 16, isMft, false,
+                numFound += await FindClustersAsync(count - numFound, result, totalClusters / 32, totalClusters / 16, isMft, false,
                     0, cancellationToken).ConfigureAwait(false);
             }
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, 0, totalClusters / 32, isMft, false, 0, cancellationToken).ConfigureAwait(false);
+                numFound += await FindClustersAsync(count - numFound, result, 0, totalClusters / 32, isMft, false, 0, cancellationToken).ConfigureAwait(false);
             }
         }
 
