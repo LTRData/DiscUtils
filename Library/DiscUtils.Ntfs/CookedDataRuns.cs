@@ -249,7 +249,7 @@ public class CookedDataRuns
         _runs.Insert(runIdx + 1, newRun);
         run.AttributeExtent.InsertRun(run.DataRun, newRun.DataRun);
 
-        for (var i = runIdx + 2; i < _runs.Count; ++i)
+        for (var i = runIdx + 2; i < _runs.Count && _runs[i].AttributeExtent == run.AttributeExtent; ++i)
         {
             if (_runs[i].IsSparse)
             {
@@ -281,20 +281,27 @@ public class CookedDataRuns
         var i = _firstDirty > 1 ? _firstDirty - 1 : 0;
         while (i < _runs.Count - 1 && i <= _lastDirty + 1)
         {
+            // Mapping-pair offsets restart at zero in each attribute extent.
+            if (_runs[i].AttributeExtent != _runs[i + 1].AttributeExtent)
+            {
+                ++i;
+                continue;
+            }
+
             if (_runs[i].IsSparse && _runs[i + 1].IsSparse)
             {
                 _runs[i].Length += _runs[i + 1].Length;
                 _runs[i + 1].AttributeExtent.RemoveRun(_runs[i + 1].DataRun);
                 _runs.RemoveAt(i + 1);
             }
-            else if (!_runs[i].IsSparse && !_runs[i].IsSparse &&
+            else if (!_runs[i].IsSparse && !_runs[i + 1].IsSparse &&
                      _runs[i].StartLcn + _runs[i].Length == _runs[i + 1].StartLcn)
             {
                 _runs[i].Length += _runs[i + 1].Length;
                 _runs[i + 1].AttributeExtent.RemoveRun(_runs[i + 1].DataRun);
                 _runs.RemoveAt(i + 1);
 
-                for (var j = i + 1; j < _runs.Count; ++j)
+                for (var j = i + 1; j < _runs.Count && _runs[j].AttributeExtent == _runs[i].AttributeExtent; ++j)
                 {
                     if (_runs[j].IsSparse)
                     {
