@@ -295,7 +295,7 @@ internal sealed class CompressedClusterStream : ClusterStream
             {
                 // Aligned - so it's a sparse compression unit...
                 InvalidateCache(focusVcn);
-                totalReleased += _rawStream.ReleaseClusters(startVcn, _attr.CompressionUnitSize);
+                totalReleased += _rawStream.ReleaseClusters(focusVcn, _attr.CompressionUnitSize);
                 totalCleared += _attr.CompressionUnitSize;
             }
             else
@@ -323,7 +323,7 @@ internal sealed class CompressedClusterStream : ClusterStream
             {
                 // Aligned - so it's a sparse compression unit...
                 InvalidateCache(focusVcn);
-                totalReleased += await _rawStream.ReleaseClustersAsync(startVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
+                totalReleased += await _rawStream.ReleaseClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
                 totalCleared += _attr.CompressionUnitSize;
             }
             else

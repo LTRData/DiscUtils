@@ -136,8 +136,9 @@ public class CookedDataRuns
             _lastDirty = index;
         }
 
-        var prevLcn = index == 0 ? 0 : _runs[index - 1].StartLcn;
         var run = _runs[index];
+        var prevLcn = index == 0 || _runs[index - 1].AttributeExtent != run.AttributeExtent
+            ? 0 : _runs[index - 1].StartLcn;
 
         if (run.IsSparse)
         {
@@ -148,11 +149,16 @@ public class CookedDataRuns
             run.AttributeExtent);
         run.AttributeExtent.ReplaceRun(run.DataRun, _runs[index].DataRun);
 
-        for (var i = index + 1; i < _runs.Count; ++i)
+        // Sparse runs carry the preceding stored LCN as the base for subsequent offsets.
+        for (var i = index + 1; i < _runs.Count && _runs[i].AttributeExtent == run.AttributeExtent; ++i)
         {
-            if (!_runs[i].IsSparse)
+            if (_runs[i].IsSparse)
             {
-                _runs[i].DataRun.RunOffset += run.StartLcn - prevLcn;
+                _runs[i].StartLcn = prevLcn;
+            }
+            else
+            {
+                _runs[i].DataRun.RunOffset = _runs[i].StartLcn - prevLcn;
                 break;
             }
         }

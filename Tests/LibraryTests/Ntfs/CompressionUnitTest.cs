@@ -148,4 +148,40 @@ public class CompressionUnitTest
         Assert.Equal(unit, buffer.Read(unit, data, 0, unit));
         Assert.Equal(new byte[unit], data.Take(unit));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ClearCrossesUnitBoundaries(bool asyncIo, bool partialEnds)
+    {
+        using var image = new SparseMemoryStream();
+        byte[] expected;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            int cluster = (int)fs.ClusterSize;
+            int unit = cluster * 16;
+            expected = Enumerable.Range(0, 4 * unit).Select(i => (byte)(21 + i / unit)).ToArray();
+            CreateCompressed(fs, expected.Length);
+            using var stream = NtfsTestVolume.OpenData(fs, "file", out var buffer);
+            buffer.Write(0, expected, 0, expected.Length);
+
+            var actual = new byte[expected.Length];
+            Assert.Equal(1, buffer.Read(2 * unit, actual, 0, 1));
+            int start = partialEnds ? cluster : unit;
+            int count = expected.Length - 2 * start;
+            if (asyncIo)
+                await buffer.ClearAsync(start, count, default);
+            else
+                buffer.Clear(start, count);
+            Array.Clear(expected, start, count);
+            Assert.Equal(actual.Length, buffer.Read(0, actual, 0, actual.Length));
+            Assert.Equal(expected, actual);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(expected, reopened.ReadAllBytes("file"));
+        Assert.Equal(2, reopened.GetAllocatedClustersCount("file"));
+    }
 }
