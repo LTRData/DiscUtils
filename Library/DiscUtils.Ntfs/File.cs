@@ -1395,40 +1395,28 @@ internal class File
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            if (_wrapped.Position + count > Length)
-            {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
-            }
+            PrepareWrite(count);
 
             _wrapped.Write(buffer, offset, count);
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            if (_wrapped.Position + count > Length)
-            {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
-            }
+            PrepareWrite(count);
 
             return _wrapped.WriteAsync(buffer, offset, count, cancellationToken);
         }
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
-            if (_wrapped.Position + buffer.Length > Length)
-            {
-                ChangeAttributeResidencyByLength(_wrapped.Position + buffer.Length);
-            }
+            PrepareWrite(buffer.Length);
 
             _wrapped.Write(buffer);
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
-            if (_wrapped.Position + buffer.Length > Length)
-            {
-                ChangeAttributeResidencyByLength(_wrapped.Position + buffer.Length);
-            }
+            PrepareWrite(buffer.Length);
 
             return _wrapped.WriteAsync(buffer, cancellationToken);
         }
@@ -1436,12 +1424,17 @@ internal class File
         public override Task FlushAsync(CancellationToken cancellationToken) =>
             _wrapped.FlushAsync(cancellationToken);
 
-        public override void Clear(int count)
+        private void PrepareWrite(int count)
         {
-            if (_wrapped.Position + count > Length)
+            if (count > 0 && _wrapped.Position + count > Length)
             {
                 ChangeAttributeResidencyByLength(_wrapped.Position + count);
             }
+        }
+
+        public override void Clear(int count)
+        {
+            PrepareWrite(count);
 
             _wrapped.Clear(count);
         }
