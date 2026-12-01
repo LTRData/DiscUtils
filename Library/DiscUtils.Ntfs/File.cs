@@ -968,6 +968,7 @@ internal class File
             {
                 targetRecord.AddAttribute(newAttr);
                 newAttrHome = targetRecord;
+                break;
             }
         }
 
