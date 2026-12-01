@@ -26,6 +26,10 @@ public class LargeClusterTest
         {
             var dir = fs.GetDirectory(fs.GetDirectoryEntry("idx")!.Value.Reference);
             var root = dir.GetStream(AttributeType.IndexRoot, "$I30")!.Value.GetContent<IndexRoot>();
+            var bpb = dir.Context.BiosParameterBlock;
+            Assert.Equal(largeClusters ? -12 : 1, unchecked((sbyte)bpb.RawIndexBufferSize));
+            Assert.Equal(4096, bpb.IndexBufferSize);
+            Assert.Equal((uint)bpb.IndexBufferSize, root.IndexAllocationSize);
             Assert.Equal(units, root.RawClustersPerIndexRecord);
             using var bits = dir.OpenStream(AttributeType.Bitmap, "$I30", FileAccess.Read);
             var bitmap = new byte[bits.Length];
@@ -33,12 +37,12 @@ public class LargeClusterTest
             var active = Enumerable.Range(0, bitmap.Length * 8).Where(i => (bitmap[i / 8] & 1 << (i % 8)) != 0).ToArray();
             using var blocks = dir.OpenStream(AttributeType.IndexAllocation, "$I30", FileAccess.Read);
             var header = new byte[24];
-            foreach (int i in active)
+            foreach (int blockIndex in active)
             {
-                blocks.Position = (long)i * root.IndexAllocationSize;
+                blocks.Position = (long)blockIndex * root.IndexAllocationSize;
                 blocks.ReadExactly(header.AsSpan());
                 Assert.Equal("INDX"u8.ToArray(), header.Take(4));
-                Assert.Equal((long)i * units, EndianUtilities.ToInt64LittleEndian(header, 16));
+                Assert.Equal((long)blockIndex * units, EndianUtilities.ToInt64LittleEndian(header, 16));
             }
             return active;
         }
