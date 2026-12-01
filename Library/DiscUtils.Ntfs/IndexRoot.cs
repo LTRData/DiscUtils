@@ -41,6 +41,20 @@ internal struct IndexRoot : IByteArraySerializable, IDiagnosticTraceable
 
     public int Size => 16;
 
+    internal static byte GetUnitsPerBlock(int clusterSize, int blockSize)
+    {
+        // Sub-cluster index VCNs use 512-byte units, including on 4Kn volumes.
+        int unitSize = clusterSize <= blockSize ? clusterSize : Sizes.Sector;
+        return checked((byte)(blockSize / unitSize));
+    }
+
+    internal long GetBlockIndex(long vcn)
+    {
+        if (RawClustersPerIndexRecord == 0 || vcn < 0 || vcn % RawClustersPerIndexRecord != 0)
+            throw new InvalidDataException($"Invalid index block VCN {vcn} for {RawClustersPerIndexRecord} units per block");
+        return vcn / RawClustersPerIndexRecord;
+    }
+
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
         AttributeType = EndianUtilities.ToUInt32LittleEndian(buffer);
