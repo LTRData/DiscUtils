@@ -4,22 +4,21 @@ using System.IO;
 using System.Linq;
 using DiscUtils;
 using DiscUtils.ReFs;
-using static LibraryTests.ReFs.LabManifest;
+using LibraryTests.Dataset;
+using static LibraryTests.Dataset.DatasetCompare;
+using static LibraryTests.Dataset.DatasetManifest;
 using static LibraryTests.ReFs.ReFsFixtureTest;
 
 namespace LibraryTests.ReFs;
 
 /// <summary>
-/// Compares the DiscUtils facade with the JSON manifests of the lab images in <c>REFS_FIXTURE_ROOT</c> (names, sizes and SHA-256 of every file and
+/// Compares the DiscUtils facade with the JSON manifests of the lab images in the ReFS dataset (<see cref="Dataset.ReFs"/>) (names, sizes and SHA-256 of every file and
 /// named stream, as Windows read them): every clean image (the kitchen images of each Windows version, Data Deduplication, integrity streams,
 /// upgraded volumes), and the cut-off copies before and after replay. The tests that walk the folder pass over the images that are not in it; a
 /// test of one image is skipped when that image is missing, and every test when the folder is not set (<see cref="ReFsFixtureTest.FixtureFactAttribute"/>).
 /// </summary>
 public class ReFsLabManifestTest
 {
-    private const uint DedupTag = 0x80000013;
-    private const int EncryptedAttribute = 0x4000;
-
     /// <summary>
     /// Every cleanly dismounted image in the folder, compared in full with its manifest. Cut-off copies and read-backs have their own tests, and
     /// a manifest that lists only some entries (<c>"complete": false</c>, the fixture manifests) is compared by <see cref="ReFsFixtureTest"/>.
@@ -29,14 +28,13 @@ public class ReFsLabManifestTest
     {
         var failures = new List<string>();
         var images = 0;
-        foreach (var manifestPath in Directory.GetFiles(Root!, "*.manifest.json").OrderBy(p => p, StringComparer.Ordinal))
+        foreach (var (file, manifest) in ReFsDataset.ReFs.Manifests())
         {
-            var manifest = Load(manifestPath);
-            var name = Str(manifest, "name") ?? Path.GetFileName(manifestPath);
+            var name = Str(manifest, "name") ?? file;
             var scenario = Str(manifest, "scenario") ?? string.Empty;
-            var imagePath = FixturePath(Str(manifest, "image") ?? name + ".vhdx");
+            var imagePath = Str(manifest, "image") is { } image ? ReFsDataset.ReFs.TryPath(image) : ReFsDataset.ReFs.Image(name);
             if (IsCutOff(scenario) || scenario == "readback" || manifest.TryGetValue("complete", out var complete) && complete is false
-                || !File.Exists(imagePath))
+                || imagePath is null)
             {
                 continue;
             }
@@ -68,7 +66,7 @@ public class ReFsLabManifestTest
 
     private static void CheckValidates(string image)
     {
-        using var fs = Open(FixturePath(image + ".vhdx"), null, out var disk);
+        using var fs = OpenVolume(image, out var disk);
         using (disk)
         {
             var report = fs.Validate();
@@ -79,10 +77,9 @@ public class ReFsLabManifestTest
     [FixtureFact("w2025-dedup")]
     public void DeduplicatedFilesReadAsStubsWhenTheReaderIsOff()
     {
-        var manifest = ForImage("w2025-dedup");
-        var imagePath = FixturePath("w2025-dedup.vhdx");
+        var manifest = ForImage(ReFsDataset.ReFs, "w2025-dedup");
         var file = Entries(manifest, "entries").First(e => Reparse(e) == DedupTag && Str(e, "sha256") is not null);
-        using var fs = Open(imagePath, new ReFsFileSystemOptions { ReadDeduplicatedFiles = false }, out var disk);
+        using var fs = OpenVolume("w2025-dedup", out var disk, new ReFsFileSystemOptions { ReadDeduplicatedFiles = false });
         using (disk)
         {
             var path = Str(file, "path")!;
@@ -93,7 +90,7 @@ public class ReFsLabManifestTest
     }
 
     /// <summary>
-    /// Copies taken while the volume was mounted (see <see cref="CutOffImage"/>, next to a "dirty*" manifest). Without replay the names and sizes are those of the last
+    /// Copies taken while the volume was mounted (listed next to a "dirty*" manifest). Without replay the names and sizes are those of the last
     /// checkpoint ("before"); with replay, those Windows saw at the copy ("entries"), content included. As in the standalone reader, images without a
     /// "before" list (the churn copies, taken while changes were still running) are left out, and so are "dirtyopen" and "dirtytables": neither list
     /// describes their copy.
@@ -141,8 +138,8 @@ public class ReFsLabManifestTest
         var failures = new List<string>();
         foreach (var (name, manifest, _) in Manifests("*-readback.manifest.json"))
         {
-            var imagePath = CutOffImage(name.Substring(0, name.Length - "-readback".Length));
-            if (Str(manifest, "scenario") != "readback" || !File.Exists(imagePath))
+            var imagePath = ReFsDataset.ReFs.Image(name.Substring(0, name.Length - "-readback".Length));
+            if (Str(manifest, "scenario") != "readback" || imagePath is null)
             {
                 continue;
             }
@@ -175,6 +172,10 @@ public class ReFsLabManifestTest
                 {
                     failures.Add($"{image}: directory '{path}' missing");
                 }
+                else
+                {
+                    CompareFileId(image, fs, path, entry, failures);
+                }
 
                 continue;
             }
@@ -184,6 +185,8 @@ public class ReFsLabManifestTest
                 failures.Add($"{image}: file '{path}' missing");
                 continue;
             }
+
+            CompareFileId(image, fs, path, entry, failures);
 
             // The listed size (standard information) can lag behind the size the stream reads with (w2025-dirtyopen); the manifest has both.
             var length = Num(entry, "length");
@@ -200,7 +203,7 @@ public class ReFsLabManifestTest
                 continue;
             }
 
-            var encrypted = ((int)Num(entry, "attributes") & EncryptedAttribute) != 0;
+            var encrypted = ((uint)Num(entry, "attributes") & EncryptedAttribute) != 0;
             CompareStream(image, fs, path, length, Str(entry, "sha256"), encrypted, failures);
 
             if (entry.TryGetValue("streams", out var streams) && streams is List<object?> list)
@@ -210,6 +213,24 @@ public class ReFsLabManifestTest
                     CompareStream(image, fs, path + ":" + Str(stream, "name"), Num(stream, "length"), Str(stream, "sha256"), encrypted, failures);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// The 128-bit id <c>fsutil file queryFileID</c> recorded (<c>fileId</c>, "0x" and 32 hex digits), when the manifest has it. Symbolic links and
+    /// junctions (name-surrogate tags) are left out: fsutil follows them and records the target's id (w2016-kitchen, w2019-kitchen).
+    /// </summary>
+    private static void CompareFileId(string image, ReFsFileSystem fs, string path, Dictionary<string, object?> entry, List<string> failures)
+    {
+        if (Str(entry, "fileId") is not { } expected || (Reparse(entry) & NameSurrogateTag) != 0)
+        {
+            return;
+        }
+
+        var actual = fs.GetFileId128(path).ToString();
+        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            failures.Add($"{image}: '{path}' file id {actual}, Windows {expected}");
         }
     }
 
@@ -231,7 +252,7 @@ public class ReFsLabManifestTest
                 failures.Add($"{image}: '{path}' stream length {stream.Length}, Windows {length}");
             }
 
-            if (sha256 is not null && !string.Equals(Sha256Hex(stream), sha256, StringComparison.OrdinalIgnoreCase))
+            if (!Sha256Matches(stream, sha256))
             {
                 failures.Add($"{image}: '{path}' content differs from Windows");
             }
@@ -245,41 +266,19 @@ public class ReFsLabManifestTest
         }
     }
 
-    private static ReFsFileSystem Open(string imagePath, ReFsFileSystemOptions? options, out VirtualDisk disk)
-    {
-        DiscUtils.ReFs.Formats.Register();
-        disk = imagePath.EndsWith(".raw", StringComparison.OrdinalIgnoreCase)
-            ? new DiscUtils.Raw.Disk(imagePath, FileAccess.Read)
-            : new DiscUtils.Vhdx.Disk(imagePath, FileAccess.Read);
-        var volume = new VolumeManager(disk).GetLogicalVolumes()
-            .FirstOrDefault(v => FileSystemManager.DetectFileSystems(v).Any(i => i.Name == "ReFS"))
-            ?? throw new InvalidOperationException($"{imagePath}: no ReFS volume found.");
-        return new ReFsFileSystem(volume.Open(), options ?? new ReFsFileSystemOptions());
-    }
-
     /// <summary>A copy taken while the volume was mounted: the lab's dirty scenarios and the fixture ones (<c>fixture-dirty*</c>).</summary>
     private static bool IsCutOff(string scenario) =>
         scenario.StartsWith("dirty", StringComparison.Ordinal) || scenario.StartsWith("fixture-dirty", StringComparison.Ordinal);
 
-    /// <summary>
-    /// A cut-off copy: <c>&lt;name&gt;.vhdx</c>, the lossless sparse copy of the raw capture, when it exists, else <c>&lt;name&gt;.raw</c>.
-    /// </summary>
-    private static string CutOffImage(string name)
+    /// <summary>The listed manifests matching <paramref name="pattern"/> with their listed image (all readbacks; others only when their image is listed).</summary>
+    private static IEnumerable<(string Name, Dictionary<string, object?> Manifest, string? ImagePath)> Manifests(string pattern)
     {
-        var sparse = FixturePath(name + ".vhdx");
-        return File.Exists(sparse) ? sparse : FixturePath(name + ".raw");
-    }
-
-    private static IEnumerable<(string Name, Dictionary<string, object?> Manifest, string ImagePath)> Manifests(string pattern)
-    {
-        foreach (var manifestPath in Directory.GetFiles(Root!, pattern).OrderBy(p => p, StringComparer.Ordinal))
+        foreach (var (name, manifest) in ReFsDataset.ReFs.Manifests(pattern))
         {
-            var name = Path.GetFileName(manifestPath);
-            name = name.Substring(0, name.Length - ".manifest.json".Length);
-            var imagePath = CutOffImage(name);
-            if (pattern.Contains("readback") || File.Exists(imagePath))
+            var imagePath = ReFsDataset.ReFs.Image(name);
+            if (pattern.Contains("readback") || imagePath is not null)
             {
-                yield return (name, Load(manifestPath), imagePath);
+                yield return (name, manifest, imagePath);
             }
         }
     }

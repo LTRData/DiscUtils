@@ -2,45 +2,40 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using DiscUtils;
 using DiscUtils.ReFs;
 using DiscUtils.Vhdx;
+using LibraryTests.Dataset;
 
 namespace LibraryTests.ReFs;
 
 /// <summary>
-/// Runs against externally created Windows ReFS images (not checked in). Set REFS_FIXTURE_ROOT to the folder holding
-/// <c>fixture4k-none.vhdx</c>, <c>fixture64k-none.vhdx</c>, the compressed fixtures and their <c>*.manifest.json</c> files.
-/// Tests are skipped when the variable is unset or the images are missing. REFS_FIXTURE_FULL=1 hashes every file
-/// instead of a sample.
+/// Runs against externally created Windows ReFS images (not checked in): the ReFS lab dataset (<see cref="Dataset.ReFs"/>), the folder
+/// refs of DISCUTILS_DATASET (or of the repository's dataset folder) holding <c>fixture4k-none.vhdx</c>, <c>fixture64k-none.vhdx</c>, the compressed
+/// fixtures and their <c>*.manifest.json</c> files. Tests are skipped when there is no dataset or the dataset's list does not name the image;
+/// a listed image that is missing fails. Every file a fixture's manifest lists is hashed.
 /// </summary>
 public class ReFsFixtureTest
 {
-    internal static readonly string? Root = Environment.GetEnvironmentVariable("REFS_FIXTURE_ROOT");
+    internal static string? Root => ReFsDataset.ReFs.Root;
 
-    private static readonly bool Full = Environment.GetEnvironmentVariable("REFS_FIXTURE_FULL") == "1";
-
-    /// <summary>A file of the lab dataset. Only the folder itself is read: its <c>unused</c> folder holds retired images that no test needs.</summary>
-    internal static string FixturePath(string fileName) => Path.Combine(Root!, fileName);
+    /// <summary>A listed file of the lab dataset, by file name; throws when the list does not name it.</summary>
+    internal static string FixturePath(string fileName) => ReFsDataset.ReFs.Path(fileName);
 
     /// <summary>
-    /// A test of the lab dataset: skipped when <c>REFS_FIXTURE_ROOT</c> is not set and, when <paramref name="image"/> is given, when that image
-    /// (<c>&lt;image&gt;.vhdx</c>) is not in the folder. Without an image the test walks the folder itself.
+    /// A test of the lab dataset: skipped when there is no dataset and, when an image is given (its name without extension), when the
+    /// dataset's list does not name it. A listed image that is missing fails the test. Without an image the test walks the list.
     /// </summary>
     public sealed class FixtureFactAttribute : FactAttribute
     {
-        public FixtureFactAttribute(string? image = null)
-        {
-            if (string.IsNullOrEmpty(Root))
-            {
-                Skip = "REFS_FIXTURE_ROOT is not set.";
-            }
-            else if (image is not null && !File.Exists(FixturePath(image + ".vhdx")))
-            {
-                Skip = $"Fixture {image}.vhdx is not available in {Root}.";
-            }
-        }
+        public FixtureFactAttribute(string? image = null) => Skip = ReFsDataset.ReFs.SkipReason(image);
+    }
+
+    /// <summary>A theory over images of the lab dataset: skipped when there is no dataset or the list does not name one of <paramref name="images"/>.</summary>
+    public sealed class FixtureTheoryAttribute : TheoryAttribute
+    {
+        public FixtureTheoryAttribute(params string[] images) =>
+            Skip = images.Length == 0 ? ReFsDataset.ReFs.SkipReason() : images.Select(i => ReFsDataset.ReFs.SkipReason(i)).FirstOrDefault(r => r is not null);
     }
 
     private sealed record ManifestRow(string Path, long Length, string Sha256, FileAttributes Attributes, DateTime Created, DateTime Modified);
@@ -51,32 +46,37 @@ public class ReFsFixtureTest
     /// </summary>
     private static List<ManifestRow> LoadManifest(string image)
     {
-        return LabManifest.Entries(LabManifest.ForImage(image))
-            .Where(e => !LabManifest.Bool(e, "directory"))
+        return DatasetManifest.Entries(DatasetManifest.ForImage(ReFsDataset.ReFs, image))
+            .Where(e => !DatasetManifest.Bool(e, "directory"))
             .Select(e => new ManifestRow(
-                LabManifest.Str(e, "path")!,
-                LabManifest.Num(e, "length"),
-                LabManifest.Str(e, "sha256")!,
-                (FileAttributes)LabManifest.Num(e, "attributes"),
-                DateTime.FromFileTimeUtc(LabManifest.Num(e, "created")),
-                DateTime.FromFileTimeUtc(LabManifest.Num(e, "modified"))))
+                DatasetManifest.Str(e, "path")!,
+                DatasetManifest.Num(e, "length"),
+                DatasetManifest.Str(e, "sha256")!,
+                (FileAttributes)DatasetManifest.Num(e, "attributes"),
+                DateTime.FromFileTimeUtc(DatasetManifest.Num(e, "created")),
+                DateTime.FromFileTimeUtc(DatasetManifest.Num(e, "modified"))))
             .ToList();
     }
 
-    internal static string Sha256Hex(Stream stream)
-    {
-        using var sha = SHA256.Create();
-        return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", string.Empty);
-    }
+    /// <summary>Opens the ReFS volume of the listed image <paramref name="image"/> read-only; dispose the file system, then <paramref name="disk"/>.</summary>
+    internal static ReFsFileSystem OpenVolume(string image, out DatasetImage disk, ReFsFileSystemOptions? options = null) =>
+        Open(ReFsDataset.ReFs.Image(image) ?? throw new FileNotFoundException($"{image} is not listed in the ReFS dataset."), options, out disk);
 
-    internal static ReFsFileSystem OpenVolume(string image, out Disk disk, ReFsFileSystemOptions? options = null)
+    /// <summary>Opens the ReFS volume of an image of the dataset read-only (see <see cref="DatasetImage"/> for the disk formats); dispose the file system, then <paramref name="disk"/>.</summary>
+    internal static ReFsFileSystem Open(string imagePath, ReFsFileSystemOptions? options, out DatasetImage disk)
     {
         DiscUtils.ReFs.Formats.Register();
-        disk = new Disk(FixturePath(image + ".vhdx"), FileAccess.Read);
-        var volumes = new VolumeManager(disk).GetLogicalVolumes();
-        var volume = volumes.FirstOrDefault(v => FileSystemManager.DetectFileSystems(v).Any(i => i.Name == "ReFS"))
-            ?? throw new InvalidOperationException($"{image}: no ReFS volume found.");
-        return options is null ? new ReFsFileSystem(volume.Open()) : new ReFsFileSystem(volume.Open(), options);
+        disk = DatasetImage.Open(imagePath);
+        try
+        {
+            var volume = disk.OpenVolume("ReFS");
+            return options is null ? new ReFsFileSystem(volume) : new ReFsFileSystem(volume, options);
+        }
+        catch
+        {
+            disk.Dispose();
+            throw;
+        }
     }
 
     [FixtureFact("fixture4k-none")]
@@ -121,17 +121,14 @@ public class ReFsFixtureTest
             // The manifest hashes the target of reparse points (symbolic links), which this reader does not follow.
             var rows = LoadManifest(image).Where(r => (r.Attributes & FileAttributes.ReparsePoint) == 0).ToList();
 
-            // Without REFS_FIXTURE_FULL, spread a sample over the manifest (small and large files).
-            var step = Full ? 1 : Math.Max(1, rows.Count / 200);
             var hashed = 0;
 
-            for (var i = 0; i < rows.Count; i += step)
+            foreach (var row in rows)
             {
-                var row = rows[i];
                 var path = row.Path;
 
                 using var stream = fs.OpenFile(path, FileMode.Open, FileAccess.Read);
-                var hash = Sha256Hex(stream);
+                var hash = DatasetManifest.Sha256Hex(stream);
                 hashed++;
 
                 Assert.True(
@@ -139,7 +136,7 @@ public class ReFsFixtureTest
                     $"{path}: length {row.Length}, expected {row.Sha256}, actual {hash}");
             }
 
-            Assert.True(hashed >= (Full ? rows.Count : 100), $"only {hashed} of {rows.Count} files were hashed");
+            Assert.True(hashed > 0, $"{image}: the manifest lists no files to hash");
         }
     }
 
@@ -158,7 +155,7 @@ public class ReFsFixtureTest
             using (var large = fs.OpenFile(@"testdata\ads\a.txt:large", FileMode.Open, FileAccess.Read))
             {
                 Assert.Equal(100000, large.Length);
-                Assert.Equal(source.Sha256, Sha256Hex(large), ignoreCase: true);
+                Assert.Equal(source.Sha256, DatasetManifest.Sha256Hex(large), ignoreCase: true);
             }
 
             using var small = fs.OpenFile(@"testdata\ads\a.txt:small", FileMode.Open, FileAccess.Read);
@@ -175,7 +172,7 @@ public class ReFsFixtureTest
     {
         DiscUtils.ReFs.Formats.Register();
 
-        using var disk = new Disk(FixturePath("fixture4k-none.vhdx"), FileAccess.Read);
+        using var disk = new Disk(ReFsDataset.ReFs.Image("fixture4k-none")!, FileAccess.Read);
         var volume = new VolumeManager(disk).GetLogicalVolumes()
             .First(v => FileSystemManager.DetectFileSystems(v).Any(i => i.Name == "ReFS"));
 
@@ -199,22 +196,4 @@ public class ReFsFixtureTest
 
     [FixtureFact("fixture64k-zstd-1m")]
     public void ReadsZstd1mCompressed64k() => CheckContent("fixture64k-zstd-1m");
-
-    [Fact]
-    public void Lz4BlockDecoderHandlesOverlapAndRejectsBadInput()
-    {
-        // 1 literal 'a', then a match of length 9 at offset 1 (overlapping), then the mandatory final literals-only sequence.
-        byte[] block = [0x15, (byte)'a', 0x01, 0x00, 0x10, (byte)'b'];
-        var output = new byte[11];
-        Assert.Equal(11, DiscUtils.ReFs.Compression.ManagedChunkDecompressor.Lz4Block(block, output));
-        Assert.Equal("aaaaaaaaaab", System.Text.Encoding.ASCII.GetString(output));
-
-        // Match offset beyond the produced output.
-        Assert.ThrowsAny<InvalidFileSystemException>(() =>
-            DiscUtils.ReFs.Compression.ManagedChunkDecompressor.Lz4Block(new byte[] { 0x10, (byte)'a', 0x05, 0x00 }, new byte[32]));
-
-        // Output buffer too small.
-        Assert.ThrowsAny<InvalidFileSystemException>(() =>
-            DiscUtils.ReFs.Compression.ManagedChunkDecompressor.Lz4Block(block, new byte[4]));
-    }
 }

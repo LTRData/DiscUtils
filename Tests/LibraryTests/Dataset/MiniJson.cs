@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 
-namespace LibraryTests.ReFs;
+namespace LibraryTests.Dataset;
 
-/// <summary>A small JSON reader for the manifests (objects, arrays, strings, numbers, booleans, null); no JSON library on every test target. Integers are returned as
-/// <see cref="long"/> (FILETIME values exceed the precision of a double), other numbers as <see cref="double"/>.</summary>
+/// <summary>
+///     A small JSON reader for the manifests (objects, arrays, strings, numbers, booleans, null); no JSON library on every test target. Integers are returned as
+///     <see cref="long" /> (FILETIME values exceed the precision of a double), other numbers as <see cref="double" />.
+/// </summary>
 internal static class MiniJson // Remove when net46 is no longer a target.
 {
     public static object? Parse(string text)
@@ -27,12 +29,14 @@ internal static class MiniJson // Remove when net46 is no longer a target.
     private static object? Value(string s, ref int i)
     {
         Skip(s, ref i);
+
         switch (s[i])
         {
             case '{':
                 var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
                 i++;
                 Skip(s, ref i);
+
                 if (s[i] == '}')
                 {
                     i++;
@@ -47,6 +51,7 @@ internal static class MiniJson // Remove when net46 is no longer a target.
                     i++; // ':'
                     obj[key] = Value(s, ref i);
                     Skip(s, ref i);
+
                     if (s[i++] == '}')
                     {
                         return obj;
@@ -57,6 +62,7 @@ internal static class MiniJson // Remove when net46 is no longer a target.
                 var list = new List<object?>();
                 i++;
                 Skip(s, ref i);
+
                 if (s[i] == ']')
                 {
                     i++;
@@ -67,6 +73,7 @@ internal static class MiniJson // Remove when net46 is no longer a target.
                 {
                     list.Add(Value(s, ref i));
                     Skip(s, ref i);
+
                     if (s[i++] == ']')
                     {
                         return list;
@@ -86,6 +93,7 @@ internal static class MiniJson // Remove when net46 is no longer a target.
                 return null;
             default:
                 var start = i;
+
                 while (i < s.Length && "+-0123456789.eE".IndexOf(s[i]) >= 0)
                 {
                     i++;
@@ -107,11 +115,13 @@ internal static class MiniJson // Remove when net46 is no longer a target.
     {
         var sb = new StringBuilder();
         i++; // opening quote
+
         while (s[i] != '"')
         {
             if (s[i] == '\\')
             {
                 i++;
+
                 switch (s[i])
                 {
                     case 'n': sb.Append('\n'); break;

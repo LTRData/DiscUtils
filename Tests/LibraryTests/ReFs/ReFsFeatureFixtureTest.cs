@@ -4,10 +4,12 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using DiscUtils.ReFs;
+using DiscUtils.ReFs.Entries;
 using DiscUtils.ReFs.Diagnostics;
 using DiscUtils.ReFs.Diagnostics.Enums;
 using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.ReFs.Entries.Streams;
+using LibraryTests.Dataset;
 using static LibraryTests.ReFs.ReFsFixtureTest;
 
 namespace LibraryTests.ReFs;
@@ -49,6 +51,15 @@ public class ReFsFeatureFixtureTest
             Assert.Equal(2, fs.GetHardLinkCount(@"testdata\links\target.txt"));
             Assert.True(fs.HasHardLinks(@"testdata\links\hard.txt"));
             Assert.Equal(1, fs.GetHardLinkCount(@"testdata\ads\a.txt"));
+
+            // Both names of a hard-linked file share the backing record's id; other files and directories have their own.
+            Assert.Equal(fs.GetFileId128(@"testdata\links\target.txt"), fs.GetFileId128(@"testdata\links\hard.txt"));
+            Assert.Equal(fs.GetFileId(@"testdata\links\target.txt"), fs.GetFileId(@"testdata\links\hard.txt"));
+            var ids = new[] { @"testdata\links\hard.txt", @"testdata\ads\a.txt", @"testdata\links\sym.txt", "testdata", @"testdata\links", string.Empty }
+                .Select(fs.GetFileId).ToList();
+            Assert.Equal(ids.Count, ids.Distinct().Count());
+            Assert.DoesNotContain(ReFsFileId.Invalid, ids);
+            Assert.Equal(new ReFsFileId(0x600, 0).ToInt64(), fs.GetFileId(string.Empty));
 
             var info = fs.GetFileStandardInformation(@"testdata\ads\a.txt");
             Assert.Equal(fs.GetCreationTimeUtc(@"testdata\ads\a.txt"), info.CreationTime);
@@ -171,17 +182,18 @@ public class ReFsFeatureFixtureTest
     [FixtureFact("fixture4k-none")]
     public void ValidatesMetadataOfEveryLabImage()
     {
-        // Only runs fully with REFS_FIXTURE_FULL=1: every VHDX in the fixture folder is opened and its metadata validated.
-        if (Environment.GetEnvironmentVariable("REFS_FIXTURE_FULL") != "1")
-        {
-            return;
-        }
-
         var failures = new List<string>();
 
-        foreach (var file in Directory.GetFiles(Root!, "*.vhdx").OrderBy(f => f))
+        // Every listed image Windows built and described (it has its own manifest); the samples of other origins have none, and their
+        // extracts hold only some of the volume.
+        foreach (var file in ReFsDataset.ReFs.Images())
         {
             var image = Path.GetFileNameWithoutExtension(file);
+            if (ReFsDataset.ReFs.TryPath(image + ".manifest.json") is null)
+            {
+                continue;
+            }
+
             if (image.Contains("dirty") || image.Contains("devdrive"))
             {
                 continue; // dirty images are covered by the replay tests; a Dev Drive volume may use another layout
@@ -239,11 +251,11 @@ public class ReFsFeatureFixtureTest
             using (var viaName = fs.OpenStream(@"testdata\ads\a.txt", "large"))
             using (var viaPath = fs.OpenFile(@"testdata\ads\a.txt:large", FileMode.Open, FileAccess.Read))
             {
-                Assert.Equal(Sha256Hex(viaPath), Sha256Hex(viaName));
+                Assert.Equal(DatasetManifest.Sha256Hex(viaPath), DatasetManifest.Sha256Hex(viaName));
             }
 
             Assert.True(fs.GetEntryDetails("testdata").IsDirectory);
-            Assert.Equal(fs.GetFileId("testdata"), (long)fs.GetEntryDetails("testdata").ObjectId);
+            Assert.Equal(new ReFsFileId(fs.GetEntryDetails("testdata").ObjectId, 0), fs.GetFileId128("testdata"));
         }
     }
 
@@ -266,7 +278,7 @@ public class ReFsFeatureFixtureTest
             Assert.Equal("before-truncate", snapshot.Name);
             Assert.Equal(70001ul, snapshot.Length);
             using var data = fs.OpenStream(@"data\tail.bin", snapshot.Name);
-            Assert.Equal("F3D2BAF50A69FA1CDD0EA4E25E24C2BA2CDC3E338861C62076D9C580DE288446", Sha256Hex(data));
+            Assert.Equal("F3D2BAF50A69FA1CDD0EA4E25E24C2BA2CDC3E338861C62076D9C580DE288446", DatasetManifest.Sha256Hex(data));
         }
     }
 
