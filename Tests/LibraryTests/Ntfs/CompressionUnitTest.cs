@@ -90,4 +90,62 @@ public class CompressionUnitTest
         Assert.Equal(offset, await cold.ReadAsync(0, actual.AsMemory(0, offset), default));
         Assert.Equal(expected, actual);
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CachedUnitReflectsDirectChanges(bool asyncIo, bool clear)
+    {
+        using var image = new SparseMemoryStream();
+        byte[] expected;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            int unit = (int)fs.ClusterSize * 16;
+            expected = Enumerable.Repeat(clear ? (byte)0 : (byte)97, unit).ToArray();
+            CreateCompressed(fs, unit);
+            using var stream = NtfsTestVolume.OpenData(fs, "file", out var buffer);
+            var original = Enumerable.Repeat((byte)42, unit).ToArray();
+            buffer.Write(0, original, 0, unit);
+            var actual = new byte[unit];
+            Assert.Equal(unit, buffer.Read(0, actual, 0, unit));
+            Assert.Equal(original, actual);
+
+            if (clear && asyncIo)
+                await buffer.ClearAsync(0, unit, default);
+            else if (clear)
+                buffer.Clear(0, unit);
+            else if (asyncIo)
+                await buffer.WriteAsync(0, expected, default);
+            else
+                buffer.Write(0, expected.AsSpan());
+
+            Assert.Equal(unit, buffer.Read(0, actual, 0, unit));
+            Assert.Equal(expected, actual);
+            expected[7] = 123;
+            buffer.Write(7, expected, 7, 1);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(expected, reopened.ReadAllBytes("file"));
+    }
+
+    [Fact]
+    public void RemovedUnitIsColdAfterExpansion()
+    {
+        using var image = new SparseMemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        int unit = (int)fs.ClusterSize * 16;
+        CreateCompressed(fs, 2 * unit);
+        using var stream = NtfsTestVolume.OpenData(fs, "file", out var buffer);
+        var data = Enumerable.Repeat((byte)84, 2 * unit).ToArray();
+        buffer.Write(0, data, 0, data.Length);
+        Assert.Equal(1, buffer.Read(unit, data, 0, 1));
+        buffer.SetCapacity(unit);
+        buffer.SetCapacity(unit * 2);
+        // Inspect the unit directly, before the file stream masks uninitialized bytes.
+        Assert.Equal(unit, buffer.Read(unit, data, 0, unit));
+        Assert.Equal(new byte[unit], data.Take(unit));
+    }
 }
