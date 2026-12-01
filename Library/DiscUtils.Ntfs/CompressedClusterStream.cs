@@ -452,6 +452,18 @@ internal sealed class CompressedClusterStream : ClusterStream
         return MathUtilities.RoundDown(vcn, _attr.CompressionUnitSize);
     }
 
+    private void DecompressUnit(long cuStart)
+    {
+        // The decoder fills the cache from the start of the unit, including on an interior read.
+        var expected = Math.Min(_attr.PrimaryRecord.InitializedDataLength - cuStart * _bytesPerCluster, _cacheBuffer.Length);
+        if (!_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var length) || length < expected)
+        {
+            throw new IOException("Decompression returned too little data");
+        }
+
+        Array.Clear(_cacheBuffer, length, _cacheBuffer.Length - length);
+    }
+
     private void LoadCache(long vcn)
     {
         var cuStart = CompressionStart(vcn);
@@ -467,14 +479,7 @@ internal sealed class CompressedClusterStream : ClusterStream
                 // Compressed data - read via IO buffer
                 _rawStream.ReadClusters(cuStart, _attr.CompressionUnitSize, _ioBuffer, 0);
 
-                var expected =
-                    (int)
-                    Math.Min(_attr.Length - vcn * _bytesPerCluster, _attr.CompressionUnitSize * _bytesPerCluster);
-
-                if (!_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var decomp) || decomp < expected)
-                {
-                    throw new IOException("Decompression returned too little data");
-                }
+                DecompressUnit(cuStart);
             }
             else
             {
@@ -501,14 +506,7 @@ internal sealed class CompressedClusterStream : ClusterStream
                 // Compressed data - read via IO buffer
                 await _rawStream.ReadClustersAsync(cuStart, _attr.CompressionUnitSize, _ioBuffer, cancellationToken).ConfigureAwait(false);
 
-                var expected =
-                    (int)
-                    Math.Min(_attr.Length - vcn * _bytesPerCluster, _attr.CompressionUnitSize * _bytesPerCluster);
-
-                if (_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var decomp) || decomp < expected)
-                {
-                    throw new IOException("Decompression returned too little data");
-                }
+                DecompressUnit(cuStart);
             }
             else
             {

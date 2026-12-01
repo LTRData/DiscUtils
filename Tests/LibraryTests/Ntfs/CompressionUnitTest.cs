@@ -57,4 +57,37 @@ public class CompressionUnitTest
         Assert.Equal(expected, reopened.ReadAllBytes("file"));
         Assert.Equal(units == 1 ? 1 : 18, reopened.GetAllocatedClustersCount("file"));
     }
+
+    [Fact]
+    public async Task ColdAsyncReadOfWindowsCompressedAttribute()
+    {
+        using var image = Journal.NtfsJournalWindowsSampleTest.LoadVolume("x4k-a");
+        NtfsJournal.Replay(image);
+
+        IBuffer GetWindowsData(NtfsFileSystem fs)
+        {
+            const string path = "w1/d015/f00183_xxxxxxxxxxxxxxxxxxxxx.dat";
+            var entry = fs.GetMasterFileTable()[fs.GetFileId(path) & 0x0000ffffffffffffL];
+            var data = entry.EnumerateAttributes(AttributeType.Data).Single(a => string.IsNullOrEmpty(a.Name));
+            Assert.True((data.Flags & AttributeFlags.Compressed) != 0);
+            return entry.GetRawBuffer(data);
+        }
+
+        byte[] expected;
+        using (var fs = new NtfsFileSystem(image))
+        {
+            var data = GetWindowsData(fs);
+            expected = new byte[data.Capacity];
+            Assert.Equal(23566, expected.Length);
+            Assert.Equal(expected.Length, data.Read(0, expected, 0, expected.Length));
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        var cold = GetWindowsData(reopened);
+        int offset = (int)reopened.ClusterSize + 1;
+        var actual = new byte[expected.Length];
+        Assert.Equal(actual.Length - offset, await cold.ReadAsync(offset, actual.AsMemory(offset), default));
+        Assert.Equal(offset, await cold.ReadAsync(0, actual.AsMemory(0, offset), default));
+        Assert.Equal(expected, actual);
+    }
 }
