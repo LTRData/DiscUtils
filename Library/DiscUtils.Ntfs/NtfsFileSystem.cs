@@ -1125,8 +1125,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 var attr = file.GetAttribute(attributeType, attributeName);
                 if (attr != null)
                 {
-                    return new CachedDiscFileInfo(this, path, dirEntry.Value.Details.FileAttributes, dirEntry.Value.Details.ModificationTime,
-                                               dirEntry.Value.Details.ModificationTime, dirEntry.Value.Details.ModificationTime, attr.Length);
+                    return new CachedDiscFileInfo(this, path, dirEntry.Value.Details.FileAttributes, dirEntry.Value.Details.CreationTime,
+                                               dirEntry.Value.Details.LastAccessTime, dirEntry.Value.Details.ModificationTime, attr.Length);
                 }
             }
             catch
@@ -1159,8 +1159,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     return new CachedDiscDirectoryInfo(this,
                                                        path,
                                                        dirEntry.Value.Details.FileAttributes,
-                                                       dirEntry.Value.Details.ModificationTime,
-                                                       dirEntry.Value.Details.ModificationTime,
+                                                       dirEntry.Value.Details.CreationTime,
+                                                       dirEntry.Value.Details.LastAccessTime,
                                                        dirEntry.Value.Details.ModificationTime);
                 }
             }
