@@ -126,7 +126,7 @@ internal abstract class Dataset
     ///     Whether an image a test walks to is there: false when it is not listed (<paramref name="imagePath" /> null, passed over) or listed but
     ///     missing (also a failure).
     /// </summary>
-    public bool ImageExists(string name, string? imagePath, List<string> failures)
+    public bool ImageExists(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? imagePath, List<string> failures)
     {
         if (imagePath is null)
         {

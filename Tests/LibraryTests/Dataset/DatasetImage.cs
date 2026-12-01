@@ -10,7 +10,7 @@ namespace LibraryTests.Dataset;
 /// <summary>
 ///     An image of a lab dataset opened read-only: the disk (<c>.raw</c> as a raw disk, <c>.vhdx</c> as VHDX, anything else through
 ///     <see cref="VirtualDisk.OpenDisk(string, FileAccess)" />). A provider's opener picks a volume with
-///     <see cref="OpenVolume(System.Func{DiscUtils.Streams.SparseStream,bool}(DiscUtils.Streams.SparseStream), string)" /> and builds its file system on it; dispose the file system
+///     <see cref="OpenVolume(Func{SparseStream, bool}, string)" /> and builds its file system on it; dispose the file system
 ///     first, then the image.
 /// </summary>
 internal sealed class DatasetImage : IDisposable

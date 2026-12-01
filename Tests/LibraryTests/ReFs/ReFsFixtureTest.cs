@@ -10,7 +10,7 @@ using LibraryTests.Dataset;
 namespace LibraryTests.ReFs;
 
 /// <summary>
-/// Runs against externally created Windows ReFS images (not checked in): the ReFS lab dataset (<see cref="Dataset.ReFs"/>), the folder
+/// Runs against externally created Windows ReFS images (not checked in): the ReFS lab dataset (<see cref="ReFsDataset.ReFs"/>), the folder
 /// refs of DISCUTILS_DATASET (or of the repository's dataset folder) holding <c>fixture4k-none.vhdx</c>, <c>fixture64k-none.vhdx</c>, the compressed
 /// fixtures and their <c>*.manifest.json</c> files. Tests are skipped when there is no dataset or the dataset's list does not name the image;
 /// a listed image that is missing fails. Every file a fixture's manifest lists is hashed.
@@ -31,7 +31,7 @@ public class ReFsFixtureTest
         public FixtureFactAttribute(string? image = null) => Skip = ReFsDataset.ReFs.SkipReason(image);
     }
 
-    /// <summary>A theory over images of the lab dataset: skipped when there is no dataset or the list does not name one of <paramref name="images"/>.</summary>
+    /// <summary>A theory over images of the lab dataset: skipped when there is no dataset or the list does not name one of the given images.</summary>
     public sealed class FixtureTheoryAttribute : TheoryAttribute
     {
         public FixtureTheoryAttribute(params string[] images) =>

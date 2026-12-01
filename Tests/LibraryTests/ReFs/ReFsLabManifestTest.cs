@@ -12,7 +12,7 @@ using static LibraryTests.ReFs.ReFsFixtureTest;
 namespace LibraryTests.ReFs;
 
 /// <summary>
-/// Compares the DiscUtils facade with the JSON manifests of the lab images in the ReFS dataset (<see cref="Dataset.ReFs"/>) (names, sizes and SHA-256 of every file and
+/// Compares the DiscUtils facade with the JSON manifests of the lab images in the ReFS dataset (<see cref="ReFsDataset.ReFs"/>) (names, sizes and SHA-256 of every file and
 /// named stream, as Windows read them): every clean image (the kitchen images of each Windows version, Data Deduplication, integrity streams,
 /// upgraded volumes), and the cut-off copies before and after replay. The tests that walk the folder pass over the images that are not in it; a
 /// test of one image is skipped when that image is missing, and every test when the folder is not set (<see cref="ReFsFixtureTest.FixtureFactAttribute"/>).
@@ -102,7 +102,7 @@ public class ReFsLabManifestTest
         foreach (var (name, manifest, imagePath) in Manifests("*.manifest.json"))
         {
             var scenario = Str(manifest, "scenario") ?? string.Empty;
-            if (!IsCutOff(scenario) || scenario is "dirtyopen" or "dirtytables"
+            if (imagePath is null || !IsCutOff(scenario) || scenario is "dirtyopen" or "dirtytables"
                 || !(manifest.TryGetValue("before", out var before) && before is List<object?>))
             {
                 continue;
