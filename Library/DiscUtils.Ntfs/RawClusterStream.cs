@@ -259,16 +259,7 @@ internal sealed class RawClusterStream : ClusterStream
                 var alloced = _context.ClusterBitmap.AllocateClusters(numClusters, nextCluster, _isMft,
                                                           AllocatedClusterCount);
 
-                var runs = new List<DataRun>();
-
-                var lcn = runIdx == 0 ? 0 : _cookedRuns[runIdx - 1].StartLcn;
-                foreach (var allocation in alloced)
-                {
-                    runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
-                    lcn = allocation.Offset;
-                }
-
-                _cookedRuns.MakeNonSparse(runIdx, runs);
+                StoreAllocatedRuns(runIdx, alloced);
 
                 totalAllocated += (int)numClusters;
                 focus += numClusters;
@@ -280,6 +271,18 @@ internal sealed class RawClusterStream : ClusterStream
         }
 
         return totalAllocated;
+    }
+
+    private void StoreAllocatedRuns(int runIdx, List<Range<long, long>> allocations)
+    {
+        var runs = new List<DataRun>(allocations.Count);
+        var lcn = _cookedRuns[runIdx].StartLcn;
+        foreach (var allocation in allocations)
+        {
+            runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
+            lcn = allocation.Offset;
+        }
+        _cookedRuns.MakeNonSparse(runIdx, runs);
     }
 
     public async ValueTask<int> AllocateClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
@@ -327,16 +330,7 @@ internal sealed class RawClusterStream : ClusterStream
                 var alloced = await _context.ClusterBitmap.AllocateClustersAsync(numClusters, nextCluster, _isMft,
                                                           AllocatedClusterCount, cancellationToken).ConfigureAwait(false);
 
-                var runs = new List<DataRun>();
-
-                var lcn = runIdx == 0 ? 0 : _cookedRuns[runIdx - 1].StartLcn;
-                foreach (var allocation in alloced)
-                {
-                    runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
-                    lcn = allocation.Offset;
-                }
-
-                _cookedRuns.MakeNonSparse(runIdx, runs);
+                StoreAllocatedRuns(runIdx, alloced);
 
                 totalAllocated += (int)numClusters;
                 focus += numClusters;

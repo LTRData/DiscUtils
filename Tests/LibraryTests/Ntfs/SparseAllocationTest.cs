@@ -178,4 +178,83 @@ public class SparseAllocationTest
         using var reopened = new NtfsFileSystem(image);
         Assert.Equal(new byte[8192].Concat(new byte[] { 6 }), reopened.ReadAllBytes("file"));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AllocateFirstClusterOfSecondaryExtent(bool asyncIo)
+    {
+        using var image = new SparseMemoryStream();
+        int cluster, target;
+        byte[] expected;
+        NtfsAttribute Data(NtfsFileSystem fs) =>
+            fs.GetFile(fs.GetFileId("file") & 0x0000ffffffffffffL).GetAttribute(AttributeType.Data, null);
+
+        using (var fs = NtfsTestVolume.Format(image))
+        using (var stream = fs.OpenFile("file", FileMode.Create))
+        {
+            cluster = (int)fs.ClusterSize;
+            expected = new byte[800 * cluster];
+            fs.SetAttributes("file", fs.GetAttributes("file") | FileAttributes.SparseFile);
+            stream.SetLength(expected.Length);
+            for (int vcn = 0; vcn < 800; vcn += 2)
+            {
+                int pos = vcn * cluster;
+                expected[pos] = (byte)(1 + vcn % 251);
+                stream.Position = pos;
+                stream.Write(expected, pos, cluster);
+            }
+        }
+
+        using (var fs = new NtfsFileSystem(image))
+        using (var handle = fs.OpenFile("file", FileMode.Open))
+        {
+            var data = Data(fs);
+            Assert.True(data.Records.Count > 1);
+            target = (int)data.Records[1].StartVcn;
+            handle.Position = target * cluster;
+            handle.Clear(cluster);
+            Array.Clear(expected, target * cluster, cluster);
+        }
+
+        long[] Mappings(NtfsAttribute data) => Enumerable.Range(0, 800)
+            .Select(vcn => data.OffsetToAbsolutePos((long)vcn * cluster)).ToArray();
+        long[] mappings;
+        long stored;
+        using (var fs = new NtfsFileSystem(image))
+        using (var handle = fs.OpenFile("file", FileMode.Open))
+        {
+            var data = Data(fs);
+            Assert.Equal(target, data.Records[1].StartVcn);
+            mappings = Mappings(data);
+            Assert.Equal(-1, mappings[target]);
+            Assert.Equal(expected, fs.ReadAllBytes("file"));
+            stored = data.CompressedDataSize;
+            var bitmap = Enumerable.Range(0, (int)fs.TotalClusters).Select(i => fs.IsClusterInUse(i)).ToArray();
+            int pos = target * cluster;
+            for (int i = 0; i < cluster; i++)
+                expected[pos + i] = (byte)(i % 251 + 1);
+            if (asyncIo)
+                await data.RawBuffer.WriteAsync(pos, expected.AsMemory(pos, cluster), default);
+            else
+                data.RawBuffer.Write(pos, expected, pos, cluster);
+
+            mappings[target] = data.OffsetToAbsolutePos(pos);
+            Assert.InRange(mappings[target], 0L, (fs.TotalClusters - 1) * cluster);
+            int lcn = (int)(mappings[target] / cluster);
+            Assert.False(bitmap[lcn]);
+            Assert.True(fs.IsClusterInUse(lcn));
+            Assert.Equal(mappings, Mappings(data));
+            Assert.Equal(expected, fs.ReadAllBytes("file"));
+            Assert.Equal(stored + cluster, data.CompressedDataSize);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(mappings, Mappings(Data(reopened)));
+        Assert.Equal(expected, reopened.ReadAllBytes("file"));
+        Assert.Equal(stored + cluster, Data(reopened).CompressedDataSize);
+        Assert.True(reopened.IsClusterInUse(mappings[target] / cluster));
+        using var report = new StringWriter();
+        Assert.True(new NtfsFileSystemChecker(image).Check(report, ReportLevels.Errors), report.ToString());
+    }
 }
