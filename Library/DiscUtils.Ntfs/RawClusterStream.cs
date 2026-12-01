@@ -339,7 +339,7 @@ internal sealed class RawClusterStream : ClusterStream
 
             if (run.IsSparse)
             {
-                focus += run.Length;
+                focus = run.StartVcn + run.Length;
             }
             else
             {
@@ -382,7 +382,7 @@ internal sealed class RawClusterStream : ClusterStream
 
             if (run.IsSparse)
             {
-                focus += run.Length;
+                focus = run.StartVcn + run.Length;
             }
             else
             {
