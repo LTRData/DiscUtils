@@ -1196,7 +1196,7 @@ internal class File
             RemoveAttributeExtents(attr);
 
             _attributes.Remove(attr);
-
+            MarkMftRecordDirty();
             UpdateAttributeList();
         }
     }

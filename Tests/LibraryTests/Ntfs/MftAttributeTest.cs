@@ -69,4 +69,63 @@ public class MftAttributeTest
         cold.DeleteFile("file");
         Assert.All(mappings, r => Assert.False(cold.IsClusterInUse(r.Offset)));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(600)]
+    public void DeleteNamedDataPersistsAndReleasesOnlyItsAllocation(int blocks)
+    {
+        using var image = new SparseMemoryStream();
+        long[] clusters;
+        long id;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("file", new byte[] { 13 });
+            fs.WriteAllBytes("file:keep", new byte[] { 17 });
+            fs.CreateHardLink("file", "link");
+            id = fs.GetFileId("file");
+            var file = fs.GetFile(fs.GetDirectoryEntry("file")!.Value.Reference);
+            using (var stream = fs.OpenFile("file:drop", FileMode.Create))
+            {
+                if (blocks > 1)
+                    file.GetAttribute(AttributeType.Data, "drop").Flags |= AttributeFlags.Sparse;
+                stream.WriteByte(9);
+                var block = new byte[fs.ClusterSize];
+                for (int i = 0; i < blocks; i++)
+                {
+                    stream.Position = 2L * i * block.Length;
+                    stream.Write(block, 0, block.Length);
+                }
+            }
+
+            var data = file.GetAttribute(AttributeType.Data, "drop");
+            Assert.Equal(blocks != 0, data.IsNonResident);
+            if (blocks > 1)
+                Assert.True(data.Records.Count > 1);
+            clusters = fs.PathToClusters("file:drop").SelectMany(r =>
+                Enumerable.Range(0, (int)r.Count).Select(i => r.Offset + i)).ToArray();
+        }
+        void Verify(NtfsFileSystem fs)
+        {
+            Assert.Equal(new[] { "keep" }, fs.GetAlternateDataStreams("file"));
+            Assert.Throws<FileNotFoundException>(() => fs.OpenFile("link:drop:$DATA", FileMode.Open));
+            Assert.Equal(id, fs.GetFileId("link"));
+            Assert.Equal(2, fs.GetHardLinkCount("file"));
+            Assert.Equal(new byte[] { 17 }, fs.ReadAllBytes("link:keep"));
+            Assert.Equal(new byte[] { 13 }, fs.ReadAllBytes("file"));
+            Assert.All(clusters, c => Assert.False(fs.IsClusterInUse(c)));
+        }
+        using (var fs = new NtfsFileSystem(image))
+        {
+            fs.DeleteFile("link:drop:$DATA");
+            // Remount before any other file access could cause a metadata flush.
+            Assert.DoesNotContain("drop", fs.GetAlternateDataStreams("file"));
+            Assert.All(clusters, c => Assert.False(fs.IsClusterInUse(c)));
+        }
+        using var reopened = new NtfsFileSystem(image);
+        Verify(reopened);
+        using var report = new StringWriter();
+        Assert.True(new NtfsFileSystemChecker(image).Check(report, ReportLevels.Errors), report.ToString());
+    }
 }

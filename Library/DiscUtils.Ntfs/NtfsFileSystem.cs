@@ -527,6 +527,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     ?? throw new FileNotFoundException($"No such attribute: {attributeName}", path);
 
                 file.RemoveStream(attrStream);
+                file.UpdateRecordInMft();
             }
         }
     }
