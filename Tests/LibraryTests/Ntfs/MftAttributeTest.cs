@@ -130,7 +130,9 @@ public class MftAttributeTest
     }
 
     [Theory]
+    [InlineData(6, false, 64)]  // The volume-based limit is below the minimum batch.
     [InlineData(8, false, 64)]
+    [InlineData(9, false, 128)] // The volume-based limit falls between two whole batches.
     [InlineData(32, false, 128)]
     [InlineData(32, true, 64)]
     public void MftGrowthUsesVolumeCapacityAndFreeSpace(int volumeMiB, bool nearlyFull, int expectedGrowth)

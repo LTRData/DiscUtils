@@ -271,7 +271,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         return _self;
     }
 
-    // Note: 64 is significant, since bitmap extends by a multiple of 8 bytes (=64 bits) at a time.
+    // The MFT bitmap grows in multiples of eight bytes, or 64 records.
     private const long MinimumMftGrowthRecords = 64;
 
     private const long MaximumMftGrowthBytes = 4 * Sizes.OneMiB;
@@ -281,6 +281,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         var bitmap = _self.Context.ClusterBitmap;
         var currentRecords = _recordStream.Length / RecordSize;
         var volumeBytes = bitmap.TotalClusters * BytesPerCluster;
+        // Rounding up to a whole bitmap batch can exceed the nominal volume-based limit by up to 63 records.
         var maximumGrowthBytes = Math.Min(MaximumMftGrowthBytes, volumeBytes / 128);
         var growthRecords = Math.Min(currentRecords / 8, maximumGrowthBytes / RecordSize);
         if (growthRecords <= MinimumMftGrowthRecords)
@@ -288,8 +289,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             return MinimumMftGrowthRecords;
         }
 
-        // Keep the 64-record bitmap granularity without asking for a larger batch
-        // than the remaining space can hold.
+        // Free space limits enlarged batches. The minimum request is still 64 records, even if fewer fit.
         var availableBytes = (bitmap.TotalClusters - bitmap.GetUsedClustersCount()) * BytesPerCluster;
         var availableRecords = MathUtilities.RoundDown(availableBytes / RecordSize, MinimumMftGrowthRecords);
         return Math.Max(MinimumMftGrowthRecords,
