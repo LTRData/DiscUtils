@@ -48,6 +48,11 @@ internal class ClusterBitmap : IDisposable
                 file.Context.BiosParameterBlock.SectorsPerCluster));
     }
 
+    // Only whole clusters before the backup boot sector belong to this volume.
+    private long TotalClusters => Math.Min(
+        _file.Context.BiosParameterBlock.TotalSectors64 / _file.Context.BiosParameterBlock.SectorsPerCluster,
+        _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster);
+
     internal Bitmap Bitmap { get; private set; }
 
     public long GetUsedClustersCount()
@@ -103,7 +108,7 @@ internal class ClusterBitmap : IDisposable
 
         long numFound = 0;
 
-        var totalClusters = _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster;
+        var totalClusters = TotalClusters;
 
         if (isMft)
         {
@@ -195,7 +200,7 @@ internal class ClusterBitmap : IDisposable
 
         long numFound = 0;
 
-        var totalClusters = _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster;
+        var totalClusters = TotalClusters;
 
         if (isMft)
         {
@@ -334,7 +339,7 @@ internal class ClusterBitmap : IDisposable
     private long ExtendRun(long count, List<Range<long, long>> result, long start, long end)
     {
         var focusCluster = start;
-        while (!Bitmap.IsPresent(focusCluster) && focusCluster < end && focusCluster - start < count)
+        while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
         {
             ++focusCluster;
         }
@@ -354,7 +359,7 @@ internal class ClusterBitmap : IDisposable
     private async ValueTask<long> ExtendRunAsync(long count, List<Range<long, long>> result, long start, long end, CancellationToken cancellationToken)
     {
         var focusCluster = start;
-        while (!Bitmap.IsPresent(focusCluster) && focusCluster < end && focusCluster - start < count)
+        while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
         {
             ++focusCluster;
         }
@@ -413,7 +418,7 @@ internal class ClusterBitmap : IDisposable
                 var runStart = focusCluster;
                 ++focusCluster;
 
-                while (!Bitmap.IsPresent(focusCluster) && focusCluster - runStart < count - numFound)
+                while (focusCluster < end && focusCluster - runStart < count - numFound && !Bitmap.IsPresent(focusCluster))
                 {
                     ++focusCluster;
                     ++numInspected;
@@ -489,7 +494,7 @@ internal class ClusterBitmap : IDisposable
                 var runStart = focusCluster;
                 ++focusCluster;
 
-                while (!Bitmap.IsPresent(focusCluster) && focusCluster - runStart < count - numFound)
+                while (focusCluster < end && focusCluster - runStart < count - numFound && !Bitmap.IsPresent(focusCluster))
                 {
                     ++focusCluster;
                     ++numInspected;
