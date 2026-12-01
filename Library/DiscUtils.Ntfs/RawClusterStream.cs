@@ -137,38 +137,63 @@ internal sealed class RawClusterStream : ClusterStream
 
     public override void ExpandToClusters(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate)
     {
-        var totalVirtualClusters = _cookedRuns.NextVirtualCluster;
-        if (totalVirtualClusters < numVirtualClusters)
+        var startVcn = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters <= startVcn)
         {
-            var realExtent = extent ?? _cookedRuns.Last.AttributeExtent;
-            var newRun = new DataRun(0, numVirtualClusters - totalVirtualClusters, true);
-            realExtent.DataRuns.Add(newRun);
-            _cookedRuns.Append(newRun, extent);
-            realExtent.LastVcn = numVirtualClusters - 1;
+            return;
         }
 
+        extent ??= _cookedRuns.Last.AttributeExtent;
+        var index = AppendSparseRun(numVirtualClusters - startVcn, extent);
         if (allocate)
         {
-            AllocateClusters(totalVirtualClusters, (int)(numVirtualClusters - totalVirtualClusters));
+            try
+            {
+                AllocateClusters(startVcn, checked((int)(numVirtualClusters - startVcn)));
+            }
+            catch
+            {
+                _cookedRuns.TruncateAt(index);
+                throw;
+            }
         }
+
+        extent.LastVcn = numVirtualClusters - 1;
     }
 
     public override async ValueTask ExpandToClustersAsync(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate, CancellationToken cancellationToken)
     {
-        var totalVirtualClusters = _cookedRuns.NextVirtualCluster;
-        if (totalVirtualClusters < numVirtualClusters)
+        var startVcn = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters <= startVcn)
         {
-            var realExtent = extent ?? _cookedRuns.Last.AttributeExtent;
-            var newRun = new DataRun(0, numVirtualClusters - totalVirtualClusters, true);
-            realExtent.DataRuns.Add(newRun);
-            _cookedRuns.Append(newRun, extent);
-            realExtent.LastVcn = numVirtualClusters - 1;
+            return;
         }
 
+        extent ??= _cookedRuns.Last.AttributeExtent;
+        var index = AppendSparseRun(numVirtualClusters - startVcn, extent);
         if (allocate)
         {
-            await AllocateClustersAsync(totalVirtualClusters, (int)(numVirtualClusters - totalVirtualClusters), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await AllocateClustersAsync(startVcn, checked((int)(numVirtualClusters - startVcn)), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _cookedRuns.TruncateAt(index);
+                throw;
+            }
         }
+
+        extent.LastVcn = numVirtualClusters - 1;
+    }
+
+    private int AppendSparseRun(long count, NonResidentAttributeRecord extent)
+    {
+        var index = _cookedRuns.Count;
+        var run = new DataRun(0, count, true);
+        extent.DataRuns.Add(run);
+        _cookedRuns.Append(run, extent);
+        return index;
     }
 
     public override void TruncateToClusters(long numVirtualClusters)

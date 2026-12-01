@@ -319,8 +319,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <summary>
     /// Gets the total number of clusters managed by the file system.
     /// </summary>
-    public long TotalClusters => MathUtilities.Ceil(_context.BiosParameterBlock.TotalSectors64,
-                _context.BiosParameterBlock.SectorsPerCluster);
+    public long TotalClusters => _context.ClusterBitmap.TotalClusters;
 
     public long TotalSectors => _context.BiosParameterBlock.TotalSectors64;
 

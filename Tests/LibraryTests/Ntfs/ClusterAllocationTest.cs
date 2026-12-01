@@ -64,6 +64,7 @@ public class ClusterAllocationTest
         using (var fs = Format(image))
         {
             fs.WriteAllBytes("file", new byte[ClusterBytes]);
+            long used = fs.UsedSpace;
             requested = Enumerable.Range(0, Clusters).Count(i => !fs.IsClusterInUse(i)) - 4;
             using var stream = NtfsTestVolume.OpenData(fs, "file", out var buffer);
             var contents = new byte[requested * ClusterBytes];
@@ -72,6 +73,7 @@ public class ClusterAllocationTest
                 await buffer.WriteAsync(ClusterBytes, contents, default);
             else
                 buffer.Write(ClusterBytes, contents, 0, contents.Length);
+            Assert.Equal(used + (long)requested * ClusterBytes, fs.UsedSpace);
         }
 
         using var reopened = new NtfsFileSystem(image);
@@ -81,5 +83,56 @@ public class ClusterAllocationTest
         Assert.Contains(ranges, r => r.Offset < Clusters / 32);
         Assert.Contains(ranges, r => r.Offset >= Clusters / 8);
         Assert.Equal(77, reopened.ReadAllBytes("file").Last());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CachedUsedSpaceSurvivesExtensionRollbackAndRelease(bool asyncIo)
+    {
+        using var image = new SparseMemoryStream();
+        long baseline;
+        using (var fs = Format(image))
+        {
+            fs.WriteAllBytes("file", new byte[ClusterBytes]);
+            baseline = fs.UsedSpace;
+            using var stream = NtfsTestVolume.OpenData(fs, "file", out var raw);
+            var buffer = Assert.IsType<NonResidentAttributeBuffer>(raw);
+            if (asyncIo)
+            {
+                await buffer.SetCapacityAsync(4 * ClusterBytes, default);
+                await Assert.ThrowsAsync<IOException>(async () =>
+                    await buffer.SetCapacityAsync((Clusters + 10L) * ClusterBytes, default));
+            }
+            else
+            {
+                buffer.SetCapacity(4 * ClusterBytes);
+                Assert.Throws<IOException>(() => buffer.SetCapacity((Clusters + 10L) * ClusterBytes));
+            }
+            Assert.Equal(baseline + 3 * ClusterBytes, fs.UsedSpace);
+            Assert.Equal(4 * ClusterBytes, buffer.Capacity);
+            Assert.Equal(4, buffer.VirtualClusterCount);
+            buffer.SetCapacity(5 * ClusterBytes);
+            Assert.Equal(baseline + 4 * ClusterBytes, fs.UsedSpace);
+            buffer.SetCapacity(2 * ClusterBytes);
+            Assert.Equal(baseline + ClusterBytes, fs.UsedSpace);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(baseline + ClusterBytes, reopened.UsedSpace);
+        Assert.Equal(2, reopened.GetAllocatedClustersCount("file"));
+    }
+
+    [Fact]
+    public void UsedSpaceCountsOnlyClustersInTheVolume()
+    {
+        using var image = new SparseMemoryStream();
+        const int clusters = Clusters + 3;
+        long sectors = clusters * 8 + 4;
+        using var fs = NtfsFileSystem.Format(image, "", Geometry.FromCapacity(sectors * 512), 0, sectors);
+        long inUse = Enumerable.Range(0, clusters).Count(i => fs.IsClusterInUse(i));
+        Assert.Equal(clusters, fs.TotalClusters);
+        Assert.Equal(inUse * ClusterBytes, fs.UsedSpace);
+        Assert.Equal((clusters - inUse) * ClusterBytes, fs.AvailableSpace);
     }
 }
