@@ -392,7 +392,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
         var totalAllocated = 0;
 
-        var result = compressor.TryCompress(buffer[(_attr.CompressionUnitSize * _bytesPerCluster)..], _ioBuffer,
+        var result = compressor.TryCompress(buffer[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
         if (result == CompressionResult.AllZeros)
         {
@@ -423,7 +423,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
         var totalAllocated = 0;
 
-        var result = compressor.TryCompress(buffer.Span[(_attr.CompressionUnitSize * _bytesPerCluster)..], _ioBuffer,
+        var result = compressor.TryCompress(buffer.Span[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
         if (result == CompressionResult.AllZeros)
         {
