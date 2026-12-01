@@ -34,10 +34,28 @@ public class NumberRangeTest
         Assert.True(Numbers<T>.LessThanOrEqual(N(3), N(3)));
         Assert.True(Numbers<T>.Equal(N(3), N(3)));
         Assert.True(Numbers<T>.NotEqual(N(7), N(3)));
+    }
 
-        Range<T, T> R(int start, int count) => new(N(start), N(count));
-        Assert.Empty(Range<T, T>.Chunked(new[] { R(7, 0) }, N(4)));
+    [Fact]
+    public void ChunkedMergesCoveredChunksAndSkipsEmptyRanges()
+    {
+        VerifyChunked<int>();
+        VerifyChunked<long>();
+    }
+
+    private static void VerifyChunked<T>() where T : struct, IEquatable<T>, IComparable<T>
+    {
+        Range<T, T> R(int start, int count) => new(Numbers<T>.ConvertInt(start), Numbers<T>.ConvertInt(count));
+        var chunkSize = Numbers<T>.ConvertInt(4);
+        Assert.Empty(Range<T, T>.Chunked(Array.Empty<Range<T, T>>(), chunkSize));
+        Assert.Empty(Range<T, T>.Chunked(new[] { R(7, 0) }, chunkSize));
         Assert.Equal(new[] { R(8, 12), R(24, 4) },
-            Range<T, T>.Chunked(new[] { R(9, 8), R(10, 1), R(18, 2), R(25, 1) }, N(4)));
+            Range<T, T>.Chunked(new[] { R(9, 8), R(10, 1), R(18, 2), R(25, 1) }, chunkSize));
+
+        // The aligned ranges [64, 68) and [68, 72) touch. Empty ranges cannot bridge the gap to [80, 84).
+        Assert.Equal(new[] { R(64, 8), R(80, 4) }, Range<T, T>.Chunked(new[]
+        {
+            R(1, 0), R(65, 1), R(69, 3), R(72, 0), R(78, 0), R(80, 4), R(84, 0)
+        }, chunkSize));
     }
 }
