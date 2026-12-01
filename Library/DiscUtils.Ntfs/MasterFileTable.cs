@@ -278,23 +278,22 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     private long GetMftGrowthRecords()
     {
-        const long minimumGrowthRecords = 64;
-
+        var bitmap = _self.Context.ClusterBitmap;
         var currentRecords = _recordStream.Length / RecordSize;
-        var maximumByBytes = Math.Max(minimumGrowthRecords, 4 * Sizes.OneMiB / RecordSize);
+        var volumeBytes = bitmap.TotalClusters * BytesPerCluster;
+        var maximumGrowthBytes = Math.Min(MaximumMftGrowthBytes, volumeBytes / 128);
+        var growthRecords = Math.Min(currentRecords / 8, maximumGrowthBytes / RecordSize);
+        if (growthRecords <= MinimumMftGrowthRecords)
+        {
+            return MinimumMftGrowthRecords;
+        }
 
-        var totalClusters = _recordStream.Length / BytesPerCluster;
-
-        // Never reserve more than about 1/128 of the volume in one MFT extension.
-        var maximumGrowthBytesByVolume = totalClusters * BytesPerCluster / 128;
-
-        var maximumByVolume = Math.Max(minimumGrowthRecords, maximumGrowthBytesByVolume / RecordSize);
-
-        var maximumGrowthRecords = Math.Min(maximumByBytes, maximumByVolume);
-
-        var growthRecords = Math.Max(minimumGrowthRecords, Math.Min(currentRecords / 8, maximumGrowthRecords));
-
-        return MathUtilities.RoundUp(growthRecords, minimumGrowthRecords);
+        // Keep the 64-record bitmap granularity without asking for a larger batch
+        // than the remaining space can hold.
+        var availableBytes = (bitmap.TotalClusters - bitmap.GetUsedClustersCount()) * BytesPerCluster;
+        var availableRecords = MathUtilities.RoundDown(availableBytes / RecordSize, MinimumMftGrowthRecords);
+        return Math.Max(MinimumMftGrowthRecords,
+            Math.Min(MathUtilities.RoundUp(growthRecords, MinimumMftGrowthRecords), availableRecords));
     }
 
     public FileRecord AllocateRecord(FileRecordFlags flags, bool isMft)

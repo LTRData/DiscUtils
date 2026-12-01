@@ -128,4 +128,37 @@ public class MftAttributeTest
         using var report = new StringWriter();
         Assert.True(new NtfsFileSystemChecker(image).Check(report, ReportLevels.Errors), report.ToString());
     }
+
+    [Theory]
+    [InlineData(8, false, 64)]
+    [InlineData(32, false, 128)]
+    [InlineData(32, true, 64)]
+    public void MftGrowthUsesVolumeCapacityAndFreeSpace(int volumeMiB, bool nearlyFull, int expectedGrowth)
+    {
+        using var image = new SparseMemoryStream();
+        var geometry = Geometry.FromCapacity(volumeMiB * 1024L * 1024);
+        long end;
+        using (var fs = NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong))
+        {
+            var mft = fs.GetFile(0).Context.Mft;
+            long Records() => mft.DataAttribute.Length / mft.RecordSize;
+            int next = 0;
+            while (Records() < 576)
+                fs.OpenFile($"f{next++}", FileMode.CreateNew).Dispose();
+            Assert.Equal(576, Records());
+
+            if (nearlyFull)
+            {
+                using var filler = fs.OpenFile("filler", FileMode.CreateNew);
+                filler.SetLength(fs.AvailableSpace - 96 * mft.RecordSize);
+            }
+            while (Records() == 576)
+                fs.OpenFile($"f{next++}", FileMode.CreateNew).Dispose();
+            end = Records();
+            Assert.Equal(576 + expectedGrowth, end);
+        }
+        using var reopened = new NtfsFileSystem(image);
+        var table = reopened.GetFile(0).Context.Mft;
+        Assert.Equal(end * table.RecordSize, table.DataAttribute.Length);
+    }
 }
