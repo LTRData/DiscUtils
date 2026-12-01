@@ -1,5 +1,6 @@
 bin/
 obj/
+obj
 Build/
 Debug/
 Release/
