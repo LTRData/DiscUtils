@@ -359,28 +359,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            var destDirEntry = destParentDir.GetEntryByName(Utilities.GetFileFromPath(destinationFile));
-            if (destDirEntry != null && !destDirEntry.Value.IsDirectory)
-            {
-                if (overwrite)
-                {
-                    if (destDirEntry.Value.Reference.MftIndex == sourceEntry.Value.Reference.MftIndex)
-                    {
-                        throw new IOException("Destination file already exists and is the source file");
-                    }
-
-                    var oldFile = GetFile(destDirEntry.Value.Reference);
-                    destParentDir.RemoveEntry(destDirEntry.Value);
-                    if (oldFile.HardLinkCount == 0)
-                    {
-                        oldFile.Delete();
-                    }
-                }
-                else
-                {
-                    throw new IOException("Destination file already exists");
-                }
-            }
+            PrepareFileDestination(destParentDir, Utilities.GetFileFromPath(destinationFile), sourceEntry.Value.Reference, overwrite);
 
             var newFile = File.CreateNew(_context, destParentDir.StandardInformation.FileAttributes);
             foreach (var origStream in origFile.AllStreams)
@@ -824,28 +803,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            var destDirEntry = destParentDir.GetEntryByName(Utilities.GetFileFromPath(destinationName));
-            if (destDirEntry != null && !destDirEntry.Value.IsDirectory)
-            {
-                if (overwrite)
-                {
-                    if (destDirEntry.Value.Reference.MftIndex == sourceEntry.Value.Reference.MftIndex)
-                    {
-                        throw new IOException("Destination file already exists and is the source file");
-                    }
-
-                    var oldFile = GetFile(destDirEntry.Value.Reference);
-                    destParentDir.RemoveEntry(destDirEntry.Value);
-                    if (oldFile.HardLinkCount == 0)
-                    {
-                        oldFile.Delete();
-                    }
-                }
-                else
-                {
-                    throw new IOException("Destination file already exists");
-                }
-            }
+            PrepareFileDestination(destParentDir, Utilities.GetFileFromPath(destinationName), sourceEntry.Value.Reference, overwrite);
 
             RemoveFileFromDirectory(sourceParentDir, file, sourceEntry.Value.Details.FileName);
             AddFileToDirectory(file, destParentDir, Utilities.GetFileFromPath(destinationName), options: default);
@@ -2271,6 +2229,36 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         base.Dispose(disposing);
+    }
+
+    private void PrepareFileDestination(Directory parent, string name, FileRecordReference source, bool overwrite)
+    {
+        if (parent.GetEntryByName(name) is not { } entry)
+        {
+            return;
+        }
+
+        if (entry.IsDirectory)
+        {
+            throw new IOException("Destination is a directory");
+        }
+
+        if (!overwrite)
+        {
+            throw new IOException("Destination file already exists");
+        }
+
+        if (entry.Reference == source)
+        {
+            throw new IOException("Destination file already exists and is the source file");
+        }
+
+        var oldFile = GetFile(entry.Reference);
+        parent.RemoveEntry(entry);
+        if (oldFile.HardLinkCount == 0)
+        {
+            oldFile.Delete();
+        }
     }
 
     private static void RemoveFileFromDirectory(Directory dir, File file, string name)
