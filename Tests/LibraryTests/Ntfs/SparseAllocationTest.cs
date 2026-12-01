@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using DiscUtils;
 using DiscUtils.Ntfs;
 using DiscUtils.Streams;
 
@@ -59,5 +60,122 @@ public class SparseAllocationTest
         Assert.Equal(expected, reopened.ReadAllBytes("file"));
         Assert.Equal(truncate ? 1 : 2, reopened.GetAllocatedClustersCount("file"));
         Assert.All(released, cluster => Assert.False(reopened.IsClusterInUse(cluster)));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    [InlineData(false, 1)]
+    public void TruncatePersistsRunAndSizeFields(bool compressed, int extra)
+    {
+        using var image = new SparseMemoryStream();
+        int retained;
+        byte[] expected;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            int cluster = (int)fs.ClusterSize;
+            retained = 19 * cluster + extra;
+            expected = new byte[48 * cluster];
+            using var stream = fs.OpenFile("file", FileMode.CreateNew, FileAccess.ReadWrite,
+                new NewFileOptions(compressed, false, null));
+            if (!compressed)
+                fs.SetAttributes("file", fs.GetAttributes("file") | FileAttributes.SparseFile);
+            var block = Enumerable.Repeat((byte)39, cluster).ToArray();
+            foreach (int i in new[] { 0, 3, 18, 47 })
+            {
+                block.CopyTo(expected, i * cluster);
+                stream.Position = i * cluster;
+                stream.Write(block, 0, block.Length);
+            }
+            stream.SetLength(retained);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(expected.Take(retained), reopened.ReadAllBytes("file"));
+        var file = reopened.GetFile(reopened.GetFileId("file") & 0x0000ffffffffffffL);
+        var record = (NonResidentAttributeRecord)file.GetAttribute(AttributeType.Data, null).PrimaryRecord;
+        Assert.Equal(31, record.LastVcn);
+        Assert.Equal(32 * reopened.ClusterSize, record.AllocatedLength);
+        Assert.Equal(retained, record.DataLength);
+        Assert.Equal(retained, record.InitializedDataLength);
+        Assert.Equal(record.DataRuns.Sum(r => r.RunLength), record.LastVcn + 1);
+        Assert.Equal(reopened.GetAllocatedClustersCount("file") * reopened.ClusterSize, record.CompressedDataSize);
+        using var report = new StringWriter();
+        Assert.True(new NtfsFileSystemChecker(image).Check(report, ReportLevels.Errors), report.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TruncateAcrossAttributeExtents(bool keepSecondExtent)
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        using (var file = fs.OpenFile("file", FileMode.Create))
+        {
+            fs.SetAttributes("file", fs.GetAttributes("file") | FileAttributes.SparseFile);
+            var block = Enumerable.Repeat((byte)51, (int)fs.ClusterSize).ToArray();
+            for (int i = 0; i < 800; i += 2)
+            {
+                file.Position = i * fs.ClusterSize;
+                file.Write(block, 0, block.Length);
+            }
+        }
+
+        long retained;
+        using (var fs = new NtfsFileSystem(image))
+        {
+            var attr = fs.GetFile(fs.GetFileId("file") & 0x0000ffffffffffffL).GetAttribute(AttributeType.Data, null);
+            Assert.True(attr.Records.Count > 1);
+            retained = (keepSecondExtent ? attr.Records[1].StartVcn + 8 : 20) * fs.ClusterSize - 1;
+            using var handle = fs.OpenFile("file", FileMode.Open);
+            handle.SetLength(retained);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        var data = reopened.GetFile(reopened.GetFileId("file") & 0x0000ffffffffffffL).GetAttribute(AttributeType.Data, null);
+        Assert.Equal(keepSecondExtent ? 2 : 1, data.Records.Count);
+        long end = 0;
+        foreach (NonResidentAttributeRecord extent in data.Records)
+        {
+            Assert.Equal(end, extent.StartVcn);
+            end += extent.DataRuns.Sum(run => run.RunLength);
+            Assert.Equal(end - 1, extent.LastVcn);
+        }
+        Assert.Equal(end * reopened.ClusterSize, data.PrimaryRecord.AllocatedLength);
+        Assert.Equal(reopened.GetAllocatedClustersCount("file") * reopened.ClusterSize, data.CompressedDataSize);
+        var expected = new byte[retained];
+        for (int i = 0; i < expected.Length; i++)
+            expected[i] = i / reopened.ClusterSize % 2 == 0 ? (byte)51 : (byte)0;
+        Assert.Equal(expected, reopened.ReadAllBytes("file"));
+    }
+
+    [Fact]
+    public void EmptyNonresidentAttributeCanGrowAgain()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("file", new byte[4 * fs.ClusterSize]);
+            fs.SetAttributes("file", fs.GetAttributes("file") | FileAttributes.SparseFile);
+            using var stream = NtfsTestVolume.OpenData(fs, "file", out var raw);
+            raw.SetCapacity(0);
+        }
+
+        using (var fs = new NtfsFileSystem(image))
+        {
+            var data = fs.GetFile(fs.GetFileId("file") & 0x0000ffffffffffffL).GetAttribute(AttributeType.Data, null);
+            var extent = Assert.IsType<NonResidentAttributeRecord>(Assert.Single(data.Records));
+            Assert.Empty(extent.DataRuns);
+            Assert.Equal(-1, extent.LastVcn);
+            Assert.Equal(0, extent.CompressedDataSize);
+            using var stream = fs.OpenFile("file", FileMode.Open);
+            stream.Position = 8192;
+            stream.WriteByte(6);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(new byte[8192].Concat(new byte[] { 6 }), reopened.ReadAllBytes("file"));
     }
 }
