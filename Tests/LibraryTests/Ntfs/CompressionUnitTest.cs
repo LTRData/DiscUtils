@@ -184,4 +184,50 @@ public class CompressionUnitTest
         Assert.Equal(expected, reopened.ReadAllBytes("file"));
         Assert.Equal(2, reopened.GetAllocatedClustersCount("file"));
     }
+
+    [Theory]
+    [InlineData("raw", false)]
+    [InlineData("raw", true)]
+    [InlineData("compressed", false)]
+    [InlineData("compressed", true)]
+    [InlineData("sparse", false)]
+    [InlineData("sparse", true)]
+    public void TruncateAndExpandRetainsUnitContents(string storage, bool boundary)
+    {
+        using var image = new SparseMemoryStream();
+        byte[] expected;
+        int retained;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            int unit = (int)fs.ClusterSize * 16;
+            expected = new byte[2 * unit];
+            new Random(313).NextBytes(expected);
+            if (storage != "raw")
+            {
+                for (int i = 0; i < unit; i++)
+                    expected[i] = storage == "sparse" ? (byte)0 : (byte)45;
+            }
+
+            retained = boundary ? unit : unit / 2 - 7;
+            CreateCompressed(fs, expected.Length);
+            using var stream = fs.OpenFile("file", FileMode.Open);
+            stream.Write(expected, 0, expected.Length);
+            stream.SetLength(retained);
+        }
+
+        using (var fs = new NtfsFileSystem(image))
+        {
+            Assert.Equal(expected.Take(retained), fs.ReadAllBytes("file"));
+            using var stream = fs.OpenFile("file", FileMode.Open);
+            stream.SetLength(expected.Length);
+            Array.Clear(expected, retained, expected.Length - retained);
+            Assert.Equal(expected, fs.ReadAllBytes("file"));
+            stream.Position = expected.Length - 1;
+            stream.WriteByte(101);
+            expected[expected.Length - 1] = 101;
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(expected, reopened.ReadAllBytes("file"));
+    }
 }

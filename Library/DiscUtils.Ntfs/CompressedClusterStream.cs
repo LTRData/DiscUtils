@@ -79,12 +79,9 @@ internal sealed class CompressedClusterStream : ClusterStream
             _cacheBufferVcn = -1;
         }
 
-        var alignedNum = MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize);
-        _rawStream.TruncateToClusters(alignedNum);
-        if (alignedNum != numVirtualClusters)
-        {
-            _rawStream.ReleaseClusters(numVirtualClusters, (int)(alignedNum - numVirtualClusters));
-        }
+        // A sparse suffix distinguishes a compressed unit from a raw one. Keep the final
+        // unit intact. InitializedDataLength bounds reads and gap initialization on regrowth.
+        _rawStream.TruncateToClusters(MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize));
     }
 
     public override void ReadClusters(long startVcn, int count, byte[] buffer, int offset)
