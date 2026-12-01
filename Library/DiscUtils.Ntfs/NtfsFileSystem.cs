@@ -2067,19 +2067,16 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
             var entry = GetDirectoryEntry(dirEntryPath);
+            bool baseFileExists = entry.HasValue;
 
             if (entry == null)
             {
-                if (mode == FileMode.Open)
+                if (mode is FileMode.Open or FileMode.Truncate)
                 {
                     throw new FileNotFoundException("No such file", path);
                 }
 
                 entry = CreateNewFile(dirEntryPath, options);
-            }
-            else if (mode == FileMode.CreateNew)
-            {
-                throw new IOException("File already exists");
             }
 
             if (string.IsNullOrWhiteSpace(attributeName) &&
@@ -2093,17 +2090,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 ?? throw new FileNotFoundException("File not found", path);
 
             var ntfsStream = file.GetStream(attributeType, attributeName);
-
             if (ntfsStream == null)
             {
-                if (mode is FileMode.Create or FileMode.OpenOrCreate)
-                {
-                    ntfsStream = file.CreateStream(attributeType, attributeName);
-                }
-                else
+                if (mode is FileMode.Open or FileMode.Truncate)
                 {
                     throw new FileNotFoundException("No such attribute on file", path);
                 }
+
+                file.CreateStream(attributeType, attributeName);
+            }
+            else if (baseFileExists && mode == FileMode.CreateNew)
+            {
+                throw new IOException("File or stream already exists");
             }
 
             var stream = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, access)
@@ -2112,6 +2110,10 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             if (mode is FileMode.Create or FileMode.Truncate)
             {
                 stream.SetLength(0);
+            }
+            else if (mode == FileMode.Append)
+            {
+                stream.Position = stream.Length;
             }
 
             return stream;
