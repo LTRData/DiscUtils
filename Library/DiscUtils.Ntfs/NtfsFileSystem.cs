@@ -763,6 +763,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new IOException("Destination directory already exists");
                 }
 
+                CheckMoveAncestry(sourceEntry.Value.Reference, destParentDir.MftReference);
                 RemoveFileFromDirectory(sourceParentDir, file, sourceEntry.Value.Details.FileName);
                 AddFileToDirectory(file, destParentDir, Utilities.GetFileFromPath(destinationDirectoryName), options: default);
             }
@@ -2229,6 +2230,32 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         base.Dispose(disposing);
+    }
+
+    private void CheckMoveAncestry(FileRecordReference source, FileRecordReference destinationParent)
+    {
+        var pending = new Stack<FileRecordReference>();
+        var visited = new HashSet<FileRecordReference>();
+        pending.Push(destinationParent);
+        while (pending.Count != 0)
+        {
+            var current = pending.Pop();
+            if (current == source)
+            {
+                throw new IOException("Cannot move a directory into its own hierarchy");
+            }
+
+            if (current.MftIndex == MasterFileTable.RootDirIndex || !visited.Add(current))
+            {
+                continue;
+            }
+
+            var directory = GetDirectory(current) ?? throw new IOException("Cannot resolve destination ancestry");
+            foreach (var name in directory.GetStreams(AttributeType.FileName, null))
+            {
+                pending.Push(name.GetContent<FileNameRecord>().ParentDirectory);
+            }
+        }
     }
 
     private void PrepareFileDestination(Directory parent, string name, FileRecordReference source, bool overwrite)

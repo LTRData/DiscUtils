@@ -53,4 +53,34 @@ public class NamespaceOperationTest
         Assert.Equal(!move || !overwrite, reopened.FileExists("source"));
         Assert.Equal(new byte[] { overwrite ? (byte)3 : (byte)8 }, reopened.ReadAllBytes("destination"));
     }
+
+    [Theory]
+    [InlineData("Long Parent/new")]
+    [InlineData("long parent/Child/Deep/new")]
+    [InlineData("alias")]
+    [InlineData("linked child/deep/new")]
+    public void MovingDirectoryRejectsDescendantsByIdentity(string destination)
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.CreateDirectory("Long Parent/Child/Deep");
+            fs.WriteAllBytes("Long Parent/Child/Deep/file", new byte[] { 81 });
+            fs.CreateHardLink("Long Parent/Child", "linked child");
+            if (destination == "alias")
+                destination = fs.GetShortName("Long Parent") + "/Child/new";
+            Assert.Throws<IOException>(() => fs.MoveDirectory("Long Parent", destination));
+            Assert.False(fs.DirectoryExists(destination));
+        }
+        using (var fs = new NtfsFileSystem(image))
+        {
+            Assert.Equal(new byte[] { 81 }, fs.ReadAllBytes("Long Parent/Child/Deep/file"));
+            fs.CreateDirectory("sibling");
+            fs.MoveDirectory("Long Parent", "sibling/moved");
+        }
+        using var reopened = new NtfsFileSystem(image);
+        Assert.False(reopened.DirectoryExists("Long Parent"));
+        Assert.Equal(new byte[] { 81 }, reopened.ReadAllBytes("sibling/moved/Child/Deep/file"));
+    }
 }
