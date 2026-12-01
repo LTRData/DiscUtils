@@ -359,7 +359,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            PrepareFileDestination(destParentDir, Utilities.GetFileFromPath(destinationFile), sourceEntry.Value.Reference, overwrite);
+            var name = Utilities.GetFileFromPath(destinationFile);
+            var replaced = PrepareFileDestination(destParentDir, name, sourceEntry.Value.Reference, overwrite);
 
             var newFile = File.CreateNew(_context, destParentDir.StandardInformation.FileAttributes);
             foreach (var origStream in origFile.AllStreams)
@@ -386,7 +387,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 }
             }
 
-            AddFileToDirectory(newFile, destParentDir, Utilities.GetFileFromPath(destinationFile), options: default);
+            LinkFileDestination(newFile, destParentDir, name, replaced);
             destParentDirEntry.Value.UpdateFrom(destParentDir);
         }
     }
@@ -817,10 +818,15 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            PrepareFileDestination(destParentDir, Utilities.GetFileFromPath(destinationName), sourceEntry.Value.Reference, overwrite);
+            var sourceNames = GetFileNameEntries(sourceParentDir, file, sourceEntry.Value);
+            var name = Utilities.GetFileFromPath(destinationName);
+            var replaced = PrepareFileDestination(destParentDir, name, sourceEntry.Value.Reference, overwrite);
 
-            RemoveFileFromDirectory(sourceParentDir, file, sourceEntry.Value.Details.FileName);
-            AddFileToDirectory(file, destParentDir, Utilities.GetFileFromPath(destinationName), options: default);
+            foreach (var entry in sourceNames)
+            {
+                sourceParentDir.RemoveEntry(entry);
+            }
+            LinkFileDestination(file, destParentDir, name, replaced);
         }
     }
 
@@ -2271,11 +2277,11 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
     }
 
-    private void PrepareFileDestination(Directory parent, string name, FileRecordReference source, bool overwrite)
+    private DirectoryEntry[] PrepareFileDestination(Directory parent, string name, FileRecordReference source, bool overwrite)
     {
         if (parent.GetEntryByName(name) is not { } entry)
         {
-            return;
+            return [];
         }
 
         if (entry.IsDirectory)
@@ -2294,45 +2300,70 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         var oldFile = GetFile(entry.Reference);
-        parent.RemoveEntry(entry);
+        var names = RemoveFileFromDirectory(parent, oldFile, entry.Details.FileName);
         if (oldFile.HardLinkCount == 0)
         {
             oldFile.Delete();
         }
+
+        return names;
     }
 
-    private static void RemoveFileFromDirectory(Directory dir, File file, string name)
+    private void LinkFileDestination(File file, Directory parent, string name, DirectoryEntry[] replaced)
     {
-        var aliases = GetAliases(dir, file, name).ToArray();
-
-        foreach (var alias in aliases)
+        if (replaced.Length == 0)
         {
-            var de = dir.GetEntryByName(alias).Value;
-            dir.RemoveEntry(de);
+            AddFileToDirectory(file, parent, name, options: default);
+            return;
+        }
+
+        foreach (var entry in replaced)
+        {
+            parent.AddEntry(file, entry.Details.FileName, entry.Details.FileNameNamespace);
         }
     }
 
-    private static IEnumerable<string> GetAliases(Directory dir, File file, string name)
+    private static DirectoryEntry[] RemoveFileFromDirectory(Directory dir, File file, string name)
     {
-        var dirEntry = dir.GetEntryByName(name);
-        if (dirEntry.Value.Details.FileNameNamespace is FileNameNamespace.Dos
-            or FileNameNamespace.Win32)
+        var entries = GetFileNameEntries(dir, file, dir.GetEntryByName(name).Value);
+        foreach (var entry in entries)
         {
-            foreach (var fnStream in file.GetStreams(AttributeType.FileName, null))
-            {
-                var fnr = fnStream.GetContent<FileNameRecord>();
-                if ((fnr.FileNameNamespace == FileNameNamespace.Win32 ||
-                     fnr.FileNameNamespace == FileNameNamespace.Dos)
-                    && fnr.ParentDirectory.Value == dir.MftReference.Value)
-                {
-                    yield return fnr.FileName;
-                }
-            }
+            dir.RemoveEntry(entry);
         }
-        else
+        return entries;
+    }
+
+    private static DirectoryEntry[] GetFileNameEntries(Directory dir, File file, DirectoryEntry entry)
+    {
+        var ns = entry.Details.FileNameNamespace;
+        if (ns is not (FileNameNamespace.Dos or FileNameNamespace.Win32))
         {
-            yield return name;
+            return [entry];
         }
+
+        var names = file.GetStreams(AttributeType.FileName, null)
+            .Select(stream => stream.GetContent<FileNameRecord>())
+            .Where(record => record.ParentDirectory == dir.MftReference &&
+                record.FileNameNamespace is FileNameNamespace.Win32 or FileNameNamespace.Dos)
+            .ToArray();
+        var partner = names.Where(record => record.FileNameNamespace != ns).ToArray();
+        if (partner.Length == 0)
+        {
+            return [entry];
+        }
+
+        // FILE_NAME has no explicit identifier pairing a DOS name with a Win32 name.
+        if (names.Length != 2 || partner.Length != 1)
+        {
+            throw new IOException("Cannot identify a unique long and short filename pair");
+        }
+
+        var other = dir.GetEntryByName(partner[0].FileName);
+        if (other == null || other.Value.Reference != entry.Reference)
+        {
+            throw new IOException("Filename alias does not reference the same file");
+        }
+        return [entry, other.Value];
     }
 
     private static void SplitPath(string path, out string plainPath, out string attributeName)

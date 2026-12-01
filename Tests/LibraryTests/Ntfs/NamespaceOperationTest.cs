@@ -112,4 +112,93 @@ public class NamespaceOperationTest
         Assert.False(reopened.DirectoryExists(shortName));
         Assert.Equal(new byte[] { 15 }, reopened.ReadAllBytes("keep"));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void OverwriteReplacesFilenamePairAndPreservesHardLinks(bool move, bool keepLinks)
+    {
+        const string destination = "Destination long name.bin";
+        using var image = new SparseMemoryStream();
+        string alias;
+        long sourceId, oldId;
+        long[] oldClusters;
+        var oldContent = Enumerable.Repeat((byte)85, 9000).ToArray();
+        byte[] replacement = { 9, 3 };
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.WriteAllBytes("source", replacement);
+            fs.WriteAllBytes(destination, oldContent);
+            alias = fs.GetShortName(destination);
+            Assert.False(string.IsNullOrEmpty(alias));
+            oldId = fs.GetFileId(destination);
+            sourceId = fs.GetFileId("source");
+            oldClusters = fs.PathToClusters(destination).SelectMany(r =>
+                Enumerable.Range(0, (int)r.Count).Select(i => r.Offset + i)).ToArray();
+            Assert.NotEmpty(oldClusters);
+            if (keepLinks)
+            {
+                fs.CreateHardLink(destination, "other name");
+                fs.CreateDirectory("dir");
+                fs.CreateHardLink(destination, "dir/other");
+            }
+
+            string path = keepLinks ? alias : destination;
+            if (move)
+                fs.MoveFile("source", path, true);
+            else
+                fs.CopyFile("source", path, true);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        long newId = reopened.GetFileId(destination);
+        Assert.NotEqual(oldId, newId);
+        Assert.Equal(move, newId == sourceId);
+        Assert.Equal(!move, reopened.FileExists("source"));
+        Assert.Equal(alias, reopened.GetShortName(destination));
+        Assert.Equal(newId, reopened.GetFileId(alias));
+        Assert.Equal(replacement, reopened.ReadAllBytes(destination));
+        Assert.Equal(replacement, reopened.ReadAllBytes(alias));
+        Assert.All(oldClusters, c => Assert.Equal(keepLinks, reopened.IsClusterInUse(c)));
+        if (keepLinks)
+        {
+            Assert.Equal(oldId, reopened.GetFileId("other name"));
+            Assert.Equal(oldId, reopened.GetFileId("dir/other"));
+            Assert.Equal(oldContent, reopened.ReadAllBytes("other name"));
+            Assert.Equal(2, reopened.GetHardLinkCount("dir/other"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AmbiguousFilenamePairsPreserveEveryLink(bool move)
+    {
+        using var image = new SparseMemoryStream();
+        const string first = "First long destination";
+        const string second = "Second long destination";
+        string firstAlias;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.WriteAllBytes("source", new byte[] { 1 });
+            fs.WriteAllBytes(first, new byte[] { 2 });
+            firstAlias = fs.GetShortName(first);
+            fs.CreateHardLink(first, "link");
+            fs.MoveFile("link", second, false);
+            if (move)
+                Assert.Throws<IOException>(() => fs.MoveFile("source", first, true));
+            else
+                Assert.Throws<IOException>(() => fs.CopyFile("source", first, true));
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("source"));
+        Assert.Equal(new byte[] { 2 }, reopened.ReadAllBytes(first));
+        Assert.Equal(reopened.GetFileId(first), reopened.GetFileId(firstAlias));
+        Assert.Equal(reopened.GetFileId(first), reopened.GetFileId(second));
+    }
 }
