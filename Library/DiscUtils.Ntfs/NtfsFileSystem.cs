@@ -459,16 +459,29 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     {
         if (recursive)
         {
-            foreach (var dir in DoSearch(path, null, subFolders: true, dirs: true, files: false,
-                static entry => entry.Key.FileNameNamespace != FileNameNamespace.Dos).ToArray())
+            var entry = GetDirectoryEntry(path ?? string.Empty);
+            if (entry == null || !entry.Value.IsDirectory)
             {
-                DeleteDirectory(dir, true);
+                throw new DirectoryNotFoundException($"No such directory: {path}");
             }
 
-            foreach (var file in DoSearch(path, null, subFolders: true, dirs: false, files: true,
-                static entry => entry.Key.FileNameNamespace != FileNameNamespace.Dos).ToArray())
+            if (entry.Value.Reference.MftIndex == MasterFileTable.RootDirIndex)
             {
-                DeleteFile(file);
+                throw new IOException("Unable to delete root directory");
+            }
+
+            var directory = GetDirectory(entry.Value.Reference);
+            foreach (var child in directory.GetAllEntries(static e => e.Key.FileNameNamespace != FileNameNamespace.Dos).ToArray())
+            {
+                var childPath = Utilities.CombinePaths(path, child.Details.FileName);
+                if (child.IsDirectory)
+                {
+                    DeleteDirectory(childPath, true);
+                }
+                else
+                {
+                    DeleteFile(childPath);
+                }
             }
         }
 
