@@ -85,39 +85,30 @@ public readonly struct Range<TOffset, TCount> : IEquatable<Range<TOffset, TCount
     public static IEnumerable<Range<T, T>> Chunked<T>(IEnumerable<Range<T, T>> ranges, T chunkSize)
         where T : struct, IEquatable<T>, IComparable<T>
     {
-        T? chunkStart = Numbers<T>.Zero;
-        var chunkLength = Numbers<T>.Zero;
-
+        T? chunkStart = null;
+        var chunkEnd = Numbers<T>.Zero;
         foreach (var range in ranges)
         {
-            if (Numbers<T>.NotEqual(range.Count, Numbers<T>.Zero))
+            if (Numbers<T>.Equal(range.Count, Numbers<T>.Zero))
+                continue;
+
+            var start = Numbers<T>.RoundDown(range.Offset, chunkSize);
+            var end = Numbers<T>.RoundUp(Numbers<T>.Add(range.Offset, range.Count), chunkSize);
+            if (!chunkStart.HasValue || Numbers<T>.GreaterThan(start, chunkEnd))
             {
-                var rangeStart = Numbers<T>.RoundDown(range.Offset, chunkSize);
-                var rangeNext = Numbers<T>.RoundUp(Numbers<T>.Add(range.Offset, range.Count), chunkSize);
-
-                if (chunkStart.HasValue &&
-                    Numbers<T>.GreaterThan(rangeStart, Numbers<T>.Add(chunkStart.Value, chunkLength)))
-                {
-                    // This extent is non-contiguous (in terms of blocks), so write out the last range and start new
-                    yield return new Range<T, T>(chunkStart.Value, chunkLength);
-                    chunkStart = rangeStart;
-                }
-                else if (!chunkStart.HasValue)
-                {
-                    // First extent, so start first range
-                    chunkStart = rangeStart;
-                }
-
-                // Set the length of the current range, based on the end of this extent
-                chunkLength = Numbers<T>.Subtract(rangeNext, chunkStart.Value);
+                if (chunkStart.HasValue)
+                    yield return new Range<T, T>(chunkStart.Value, Numbers<T>.Subtract(chunkEnd, chunkStart.Value));
+                chunkStart = start;
+                chunkEnd = end;
+            }
+            else if (Numbers<T>.GreaterThan(end, chunkEnd))
+            {
+                chunkEnd = end;
             }
         }
 
-        // Final range (if any ranges at all) hasn't been returned yet, so do that now
         if (chunkStart.HasValue)
-        {
-            yield return new Range<T, T>(chunkStart.Value, chunkLength);
-        }
+            yield return new Range<T, T>(chunkStart.Value, Numbers<T>.Subtract(chunkEnd, chunkStart.Value));
     }
 
     /// <summary>
