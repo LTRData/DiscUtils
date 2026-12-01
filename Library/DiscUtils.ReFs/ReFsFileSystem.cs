@@ -1,5 +1,6 @@
 using DiscUtils.Core.WindowsSecurity.AccessControl;
 using DiscUtils.ReFs.Diagnostics;
+using DiscUtils.ReFs.Entries;
 using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.Vfs;
 
@@ -136,9 +137,17 @@ public sealed class ReFsFileSystem : VfsFileSystemFacade, IWindowsFileSystem, De
     public void SetFileStandardInformation(string path, WindowsFileInformation info) => throw new NotSupportedException();
 
     /// <summary>
-    /// Gets the object id of a directory or the file number of a file. File numbers repeat between directories.
+    /// Gets the 64-bit file id Windows reports for the file or directory (<c>GetFileInformationByHandle</c>, <c>FileInternalInformation</c>):
+    /// the 128-bit id of <see cref="GetFileId128"/> packed as Windows packs it (<see cref="ReFsFileId.ToInt64"/>). Unique on the volume and shared
+    /// by all hard links of a file; -1 when the 128-bit id does not fit in 64 bits.
     /// </summary>
     public long GetFileId(string path) => Real.GetFileId(path);
+
+    /// <summary>
+    /// Gets the 128-bit file id Windows reports for the file or directory (<c>FILE_ID_INFO</c>, <c>fsutil file queryFileID</c>): the directory whose
+    /// table holds the record and the file's number there. Unique on the volume and shared by all hard links of a file.
+    /// </summary>
+    public ReFsFileId GetFileId128(string path) => Real.GetFileId128(path);
 
     internal static bool Detect(Stream stream) => ReFsBootSector.Detect(stream);
 }

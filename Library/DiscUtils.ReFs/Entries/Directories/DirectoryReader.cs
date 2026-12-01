@@ -82,8 +82,8 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     {
         cancellationToken.ThrowIfCancellationRequested();
         Logs.DirectoryListed(logger, directoryObjectId, overlay.TryGetTable(directoryObjectId, out _) ? " (merged with the replayed redo log)" : string.Empty);
-        var stored = TryGetStoredRoot(directoryObjectId, out var root, cancellationToken) ? EnumerateStored(root, cancellationToken) : [];
-        return overlay.TryGetTable(directoryObjectId, out var table) ? MergeReplayed(stored, table!, cancellationToken) : stored;
+        var stored = TryGetStoredRoot(directoryObjectId, out var root, cancellationToken) ? EnumerateStored(directoryObjectId, root, cancellationToken) : [];
+        return overlay.TryGetTable(directoryObjectId, out var table) ? MergeReplayed(directoryObjectId, stored, table!, cancellationToken) : stored;
     }
 
     /// <summary>The directory's own metadata (key 0x10 row).</summary>
@@ -91,7 +91,10 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     {
         var s = StandardInformation.Parse(new EmbeddedTable(ReadOwnRowValue(directoryObjectId)).Payload, tree.StandardInformationMinimumLength);
         return new ReFsEntry(name, ReFsEntryKind.Directory, directoryObjectId, directoryObjectId, s.Attributes | ReFsAttributes.Directory,
-            0, 0, s.Created, s.Modified, s.Changed, s.Accessed, []);
+            0, 0, s.Created, s.Modified, s.Changed, s.Accessed, [])
+        {
+            Id = new ReFsFileId(directoryObjectId, 0)
+        };
     }
 
     /// <summary>The value (an embedded table) of the directory's own metadata row, copied out of its page (or the replayed row).</summary>
@@ -162,7 +165,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     private static bool IsEntryKey(ReadOnlySpan<byte> key) => key.Length >= 4 && key[0] == EntryType && key[1] == 0 && (key.Length & 1) == 0;
 
     /// <summary>Merges replayed rows by folded name then raw spelling; only an exact replaced or deleted key hides a stored row.</summary>
-    private IEnumerable<ReFsEntry> MergeReplayed(IEnumerable<ReFsEntry> stored, TableOverlay table, CancellationToken cancellationToken)
+    private IEnumerable<ReFsEntry> MergeReplayed(ulong directoryObjectId, IEnumerable<ReFsEntry> stored, TableOverlay table, CancellationToken cancellationToken)
     {
         var fold = upcase.Value;
         List<(string Upper, ReFsEntry Entry)> added = [];
@@ -171,7 +174,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (IsEntryKey(key) && row.Value is not null && ParseReplayedRow(key, row) is { } entry)
+            if (IsEntryKey(key) && row.Value is not null && ParseReplayedRow(directoryObjectId, key, row) is { } entry)
             {
                 added.Add((fold.Upper(entry.Name), entry));
             }
@@ -213,14 +216,14 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         }
     }
 
-    private ReFsEntry? ParseReplayedRow(byte[] key, OverlayRow row)
+    private ReFsEntry? ParseReplayedRow(ulong directoryObjectId, byte[] key, OverlayRow row)
     {
         var name = Encoding.Unicode.GetString(key.AsSpan(4));
         var location = EntryLocation.Replayed(key, row.Value!, row.Incomplete);
         var state = row.Incomplete is null ? ReFsReplayState.Replayed : ReFsReplayState.Partial;
         var entry = key.AsSpan().U16(2) switch
         {
-            (ushort)ReFsEntryKind.File => ParseFile(name, row.Value!) with { Location = location },
+            (ushort)ReFsEntryKind.File => ParseFile(name, row.Value!, directoryObjectId) with { Location = location },
             (ushort)ReFsEntryKind.Directory => ParseKindTwo(name, row.Value!, location),
             _ => null
         };
@@ -237,10 +240,10 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             : entry with { Replay = state, Streams = [new ReFsStreamInfo(string.Empty, entry.Length, false)] };
     }
 
-    private IEnumerable<ReFsEntry> EnumerateStored(PageRef root, CancellationToken cancellationToken)
+    private IEnumerable<ReFsEntry> EnumerateStored(ulong directoryObjectId, PageRef root, CancellationToken cancellationToken)
     {
         foreach (var page in tree.LeafPages(root, cancellationToken))
-        foreach (var entry in ParseLeaf(page, cancellationToken))
+        foreach (var entry in ParseLeaf(directoryObjectId, page, cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             yield return entry;
@@ -274,11 +277,11 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         tree.TryFind(
             storedRoot,
             entryKey => DirectoryKeyOrder.Compare(entryKey, upper, table, name),
-            (entry, page, slot) => found = ParseRow(entry, page, slot));
+            (entry, page, slot) => found = ParseRow(directoryObjectId, entry, page, slot));
 
         if (found is null && !IsCaseSensitive(directoryObjectId))
         {
-            tree.TryFind(storedRoot, entryKey => DirectoryKeyOrder.Compare(entryKey, upper, table), (entry, page, slot) => found = ParseRow(entry, page, slot));
+            tree.TryFind(storedRoot, entryKey => DirectoryKeyOrder.Compare(entryKey, upper, table), (entry, page, slot) => found = ParseRow(directoryObjectId, entry, page, slot));
         }
 
         child = found;
@@ -340,7 +343,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             }
 
             var page = rows.Page ?? throw new ReFsFormatException("A directory row has no backing page.");
-            var candidate = ParseRow(row, page, rows.Slot);
+            var candidate = ParseRow(directoryObjectId, row, page, rows.Slot);
 
             if (exact)
             {
@@ -353,7 +356,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         return insensitive;
     }
 
-    private List<ReFsEntry> ParseLeaf(MetadataPage page, CancellationToken cancellationToken)
+    private List<ReFsEntry> ParseLeaf(ulong directoryObjectId, MetadataPage page, CancellationToken cancellationToken)
     {
         List<ReFsEntry> result = [];
         var node = page.Node;
@@ -362,7 +365,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (ParseRow(node[i], page, i) is { } entry)
+            if (ParseRow(directoryObjectId, node[i], page, i) is { } entry)
             {
                 result.Add(entry);
             }
@@ -372,7 +375,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     }
 
     /// <summary>Returns the file or directory entry for a leaf row, or null for other row types.</summary>
-    private ReFsEntry? ParseRow(EntryView entry, MetadataPage page, int slot)
+    private ReFsEntry? ParseRow(ulong directoryObjectId, EntryView entry, MetadataPage page, int slot)
     {
         var key = entry.Key;
 
@@ -384,7 +387,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         var name = Encoding.Unicode.GetString(key[4..]);
         var parsed = key.U16(2) switch
         {
-            (ushort)ReFsEntryKind.File => ParseFile(name, entry.Value) with { Location = new EntryLocation(page.Source, slot) },
+            (ushort)ReFsEntryKind.File => ParseFile(name, entry.Value, directoryObjectId) with { Location = new EntryLocation(page.Source, slot) },
             (ushort)ReFsEntryKind.Directory => ParseKindTwo(name, entry.Value, new EntryLocation(page.Source, slot)),
             _ => null
         };
@@ -445,14 +448,16 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             return WithOwnRow(ParseDirectory(name, value)) with { Location = location };
         }
 
-        var fileId = value.U64(0);
-        var holderDirectory = value.U64(8);
+        // The link row starts with the record's pair {number, holder directory}.
+        var record = ReFsFileId.FromBytes(value);
 
-        if (TryFindLinkedRecord(name, fileId, holderDirectory, out var linked))
+        if (TryFindLinkedRecord(name, record, out var linked))
         {
             return linked with
             {
-                HolderDirectory = holderDirectory,
+                // A record without an older id: the name's id is the link row's pair.
+                Id = linked.KeptFileId ?? record,
+                HolderDirectory = record.Directory,
                 Attributes = ((ReFsAttributes)value.U32(AttributesOffset)).AsListed(),
                 Length = value.U64(SizeOffset),
                 AllocatedLength = value.U64(AllocatedOffset),
@@ -466,7 +471,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         return new ReFsEntry(
             name,
             ReFsEntryKind.File,
-            fileId,
+            record.Index,
             0,
             ((ReFsAttributes)value.U32(AttributesOffset)).AsListed(),
             value.U64(SizeOffset),
@@ -475,24 +480,28 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             value.FileTime(0x18),
             value.FileTime(0x20),
             value.FileTime(0x28),
-            [new ReFsStreamInfo(string.Empty, value.U64(SizeOffset), false)]);
+            [new ReFsStreamInfo(string.Empty, value.U64(SizeOffset), false)])
+        {
+            // Unresolved: no Location, so streams and data stay unavailable, but the id still names the holder's record.
+            Id = record,
+            HolderDirectory = record.Directory
+        };
     }
 
     /// <summary>
-    ///     Finds the file record of a hard-linked file: row key {u32 0x80000040, u32 0, u64 fileId, u64 holder directory}
-    ///     in the holder directory's table. Searches by key and falls back to a scan.
+    ///     Finds the file record of a hard-linked file: row key {u32 0x80000040, u32 0, then the record's <c>FILE_ID_128</c> (u64 number, u64 holder
+    ///     directory)} in the holder directory's table. Searches by key and falls back to a scan.
     /// </summary>
-    private bool TryFindLinkedRecord(string name, ulong fileId, ulong holderDirectory, [NotNullWhen(true)] out ReFsEntry? linked)
+    private bool TryFindLinkedRecord(string name, ReFsFileId record, [NotNullWhen(true)] out ReFsEntry? linked)
     {
         linked = null;
 
         // A link record the log wrote (or moved) lives in the overlay of its holder directory.
         var linkKey = new byte[24];
         BitConverter.TryWriteBytes(linkKey.AsSpan(0), (uint)RowType.LinkRecord);
-        BitConverter.TryWriteBytes(linkKey.AsSpan(8), fileId);
-        BitConverter.TryWriteBytes(linkKey.AsSpan(16), holderDirectory);
+        record.ToByteArray().CopyTo(linkKey, 8);
 
-        if (overlay.TryGetTable(holderDirectory, out var replayed) && replayed!.TryGet(linkKey, out var linkRow))
+        if (overlay.TryGetTable(record.Directory, out var replayed) && replayed!.TryGet(linkKey, out var linkRow))
         {
             // The overlay knows the row: either its replayed value, or that the log deleted it.
             if (linkRow?.Value is null)
@@ -500,11 +509,11 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
                 return false;
             }
 
-            linked = ParseFile(name, linkRow.Value) with { Location = EntryLocation.Replayed(linkKey, linkRow.Value, linkRow.Incomplete) };
+            linked = ParseFile(name, linkRow.Value, record.Directory) with { Location = EntryLocation.Replayed(linkKey, linkRow.Value, linkRow.Incomplete) };
             return true;
         }
 
-        if (!TryGetStoredRoot(holderDirectory, out var root))
+        if (!TryGetStoredRoot(record.Directory, out var root))
         {
             return false;
         }
@@ -512,8 +521,8 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         ReFsEntry? found = null;
         tree.TryFind(
             root,
-            rowKey => DirectoryKeyOrder.CompareLinkRecord(rowKey, fileId, holderDirectory),
-            (entry, page, slot) => found = ParseFile(name, entry.Value) with { Location = new EntryLocation(page.Source, slot) });
+            rowKey => DirectoryKeyOrder.CompareLinkRecord(rowKey, record),
+            (entry, page, slot) => found = ParseFile(name, entry.Value, record.Directory) with { Location = new EntryLocation(page.Source, slot) });
 
         if (found is null)
         {
@@ -523,7 +532,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             {
                 var entry = rows.Current;
 
-                if (DirectoryKeyOrder.CompareLinkRecord(entry.Key, fileId, holderDirectory) != 0)
+                if (DirectoryKeyOrder.CompareLinkRecord(entry.Key, record) != 0)
                 {
                     continue;
                 }
@@ -531,7 +540,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
                 var page = rows.Page
                            ?? throw new ReFsFormatException($"Linked record for '{name}' has no metadata page.");
 
-                found = ParseFile(name, entry.Value) with { Location = new EntryLocation(page.Source, rows.Slot) };
+                found = ParseFile(name, entry.Value, record.Directory) with { Location = new EntryLocation(page.Source, rows.Slot) };
                 break;
             }
         }
@@ -623,10 +632,13 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             value.FileTime(0x18),
             value.FileTime(0x20),
             value.FileTime(0x28),
-            []);
+            [])
+        {
+            Id = new ReFsFileId(objectId, 0)
+        };
     }
 
-    private ReFsEntry ParseFile(string name, ReadOnlySpan<byte> value)
+    private ReFsEntry ParseFile(string name, ReadOnlySpan<byte> value, ulong directoryObjectId)
     {
         var record = new FileRecord(tree, value);
         var info = record.Info;
@@ -648,7 +660,9 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
         {
             Reparse = reparse,
             SecurityId = info.SecurityId,
-            KeptFileId = info.ExternalFileId3 != 0 ? (info.ExternalFileId3, info.ExternalFileId2) : default
+            KeptFileId = info.KeptFileId,
+            Id = info.KeptFileId ?? new ReFsFileId(directoryObjectId, info.ChildOrdinal)
+
         };
     }
 }

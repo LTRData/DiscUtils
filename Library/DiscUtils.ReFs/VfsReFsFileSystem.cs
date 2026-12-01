@@ -132,15 +132,11 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
 
     public void SetFileStandardInformation(string path, WindowsFileInformation info) => throw new NotSupportedException();
 
-    /// <summary>
-    /// The object id of a directory or the file number of a file. File numbers are unique only within one directory,
-    /// except for hard-linked files, whose number identifies the backing record.
-    /// </summary>
-    public long GetFileId(string path)
-    {
-        var entry = Resolve(path).Entry;
-        return unchecked((long)(entry.IsDirectory ? entry.ObjectId : entry.FileId));
-    }
+    /// <summary>The 64-bit file id Windows reports (<see cref="ReFsFileId.ToInt64"/>); -1 when the 128-bit id does not pack.</summary>
+    public long GetFileId(string path) => GetFileId128(path).ToInt64();
+
+    /// <summary>The 128-bit id Windows reports for <paramref name="path"/> (<see cref="ReFsEntry.Id"/>, set when the directory row is parsed).</summary>
+    public ReFsFileId GetFileId128(string path) => Resolve(path).Entry.Id;
 
     internal Validation.ValidationReport Validate(bool verifyFileData, IProgress<Validation.ValidationProgress>? progress, CancellationToken cancellationToken)
         => Volume.Validate(verifyFileData, progress, Context.Opener, cancellationToken);

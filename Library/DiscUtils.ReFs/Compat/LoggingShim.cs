@@ -4,6 +4,7 @@ using System.Diagnostics;
 using DiscUtils.ReFs.BTree.Enums;
 using DiscUtils.ReFs.Checksums;
 using DiscUtils.ReFs.Compression.Enums;
+using DiscUtils.ReFs.Entries;
 using DiscUtils.ReFs.Mount.Enums;
 using DiscUtils.ReFs.Replay.Enums;
 using DiscUtils.ReFs.SystemTables.Enums;
@@ -83,7 +84,7 @@ internal static class Logs
     public static void DirectoryListed(ILogger logger, ulong objectId, string replay) { }
 
     [Conditional("REFS_LOGGING")]
-    public static void FileOpened(ILogger logger, string name, ulong fileId, ulong length, int runs, long clusters, int integrityRuns, string replay) { }
+    public static void FileOpened(ILogger logger, string name, ReFsFileId fileId, ulong length, int runs, long clusters, int integrityRuns, string replay) { }
 
     [Conditional("REFS_LOGGING")]
     public static void RunListed(ILogger logger, int index, ulong vcn, uint count, ulong lcn, EntryProperties flags) { }

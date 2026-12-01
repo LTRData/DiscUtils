@@ -180,7 +180,7 @@ internal sealed class FileReader(
         // Guard kept: the arguments (a LINQ sum and count over the runs) are computed before the generated method can check the level.
         if (logger.IsEnabled(LogLevel.Debug))
         {
-            Logs.FileOpened(logger, entry.Name, entry.FileId, length, runs.Count, runs.Sum(r => r.Count), runs.Count(r => r.Checksums is not null),
+            Logs.FileOpened(logger, entry.Name, entry.Id, length, runs.Count, runs.Sum(r => r.Count), runs.Count(r => r.Checksums is not null),
                 entry.Replay == ReFsReplayState.None ? string.Empty : " (changed by the replayed redo log)");
 
             // Guard kept: it also skips the loop over every run.

@@ -2,6 +2,7 @@ using System.Globalization;
 using DiscUtils;
 using DiscUtils.ReFs;
 using DiscUtils.ReFs.Diagnostics.Enums;
+using DiscUtils.ReFs.Entries;
 using DiscUtils.ReFs.Entries.Enums;
 using LTRData.Extensions.Formatting;
 using Spectre.Console;
@@ -134,7 +135,13 @@ internal static class Details
         if (fs is ReFsFileSystem refs)
         {
             var entry = refs.GetEntryDetails(path);
-            rows.Add(directory ? ("Object id", $"0x{entry.ObjectId:X}") : ("File id", $"0x{entry.FileId:X}"));
+            rows.Add(directory ? ("Object id", $"0x{entry.ObjectId:X}") : ("Number", $"0x{entry.FileId:X}"));
+
+            // As fsutil file queryFileID prints it, and the 64-bit form GetFileInformationByHandle gives (-1 when it does not pack).
+            var id = refs.GetFileId128(path);
+            var packed = id.ToInt64();
+            rows.Add(("File id", $"{id}"));
+            rows.Add(("Packed id", packed == ReFsFileId.Invalid ? "invalid (-1)" : $"0x{packed:X16}"));
 
             if (!directory)
             {

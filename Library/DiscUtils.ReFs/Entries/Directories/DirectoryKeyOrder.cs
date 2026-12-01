@@ -53,10 +53,11 @@ internal static class DirectoryKeyOrder
     }
 
     /// <summary>
-    ///     Compares a row key with a hard-link record key {u32 0x80000040, u32 0, u64 fileId, u64 holder directory}:
+    ///     Compares a row key with a hard-link record key {u32 0x80000040, u32 0, u64 file number, u64 holder directory} (bytes 8 to 23 are the
+    ///     record's <c>FILE_ID_128</c>, <see cref="ReFsFileId.ToByteArray" />):
     ///     sign of (row - target). Rows of other types order by their first byte.
     /// </summary>
-    public static int CompareLinkRecord(ReadOnlySpan<byte> rowKey, ulong fileId, ulong holderDirectory)
+    public static int CompareLinkRecord(ReadOnlySpan<byte> rowKey, ReFsFileId record)
     {
         if (rowKey.Length < 4)
         {
@@ -75,8 +76,8 @@ internal static class DirectoryKeyOrder
             return -1;
         }
 
-        var byFile = rowKey.U64(8).CompareTo(fileId);
-        return byFile != 0 ? byFile : rowKey.U64(16).CompareTo(holderDirectory);
+        var byFile = rowKey.U64(8).CompareTo(record.Index);
+        return byFile != 0 ? byFile : rowKey.U64(16).CompareTo(record.Directory);
     }
 
     private static int CompareName(ReadOnlySpan<byte> utf16Name, string upperTarget, UpcaseTable upcase)

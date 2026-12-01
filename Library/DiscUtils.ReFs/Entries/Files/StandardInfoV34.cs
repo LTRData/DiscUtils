@@ -48,5 +48,8 @@ internal record StandardInfoV34 : StandardInformation
 
     public ulong ExternalFileId3 { get; }
 
+    /// <summary>The id the record keeps from before a move ({<see cref="ExternalFileId3" />, <see cref="ExternalFileId2" />}); null when 0x68 is 0.</summary>
+    public ReFsFileId? KeptFileId => ExternalFileId3 != 0 ? new ReFsFileId(ExternalFileId3, ExternalFileId2) : null;
+
     public uint LinkCount { get; }
 }
