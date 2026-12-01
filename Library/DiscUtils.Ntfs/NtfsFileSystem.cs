@@ -1201,21 +1201,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// clusters.  Only dedicated clusters will be returned.</remarks>
     public IEnumerable<Range<long, long>> PathToClusters(string path)
     {
-        SplitPath(path, out var plainPath, out var attributeName);
-
-        var dirEntry = GetDirectoryEntry(plainPath);
-        if (dirEntry == null || dirEntry.Value.IsDirectory)
-        {
-            throw new FileNotFoundException("No such file", path);
-        }
-
-        var file = GetFile(dirEntry.Value.Reference);
-
-        var stream = file.GetStream(AttributeType.Data, attributeName)
-            ?? throw new FileNotFoundException(
-                $"File does not contain '{attributeName}' data attribute", path);
-
-        return stream.GetClusters();
+        return GetStreamForMapping(path).GetClusters();
     }
 
     /// <summary>
@@ -1230,21 +1216,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// not what's stored.  To access the contents of a file, use OpenFile.</remarks>
     public IEnumerable<StreamExtent> PathToExtents(string path)
     {
-        SplitPath(path, out var plainPath, out var attributeName);
-
-        var dirEntry = GetDirectoryEntry(plainPath);
-        if (dirEntry == null || dirEntry.Value.IsDirectory)
-        {
-            throw new FileNotFoundException("No such file", path);
-        }
-
-        var file = GetFile(dirEntry.Value.Reference);
-
-        var stream = file.GetStream(AttributeType.Data, attributeName)
-            ?? throw new FileNotFoundException(
-                $"File does not contain '{attributeName}' data attribute", path);
-
-        return stream.GetAbsoluteExtents();
+        return GetStreamForMapping(path).GetAbsoluteExtents();
     }
 
     /// <summary>
@@ -1254,21 +1226,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Number of clusters allocated</returns>
     public long GetAllocatedClustersCount(string path)
     {
-        SplitPath(path, out var plainPath, out var attributeName);
-
-        var dirEntry = GetDirectoryEntry(plainPath);
-        if (dirEntry == null || dirEntry.Value.IsDirectory)
-        {
-            throw new FileNotFoundException("No such file", path);
-        }
-
-        var file = GetFile(dirEntry.Value.Reference);
-
-        var stream = file.GetStream(AttributeType.Data, attributeName)
-            ?? throw new FileNotFoundException(
-                $"File does not contain '{attributeName}' data attribute", path);
-
-        return stream.GetAllocatedClustersCount();
+        return GetStreamForMapping(path).GetAllocatedClustersCount();
     }
 
     /// <summary>
@@ -2359,18 +2317,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         return [entry, other.Value];
     }
 
-    private static void SplitPath(string path, out string plainPath, out string attributeName)
+    private NtfsStream GetStreamForMapping(string path)
     {
-        plainPath = path;
-        var fileName = Utilities.GetFileFromPath(path);
-        attributeName = null;
-
-        var streamSepPos = fileName.IndexOf(':');
-        if (streamSepPos >= 0)
+        var plainPath = ParsePath(path, out var attributeName, out var attributeType);
+        var entry = GetDirectoryEntry(plainPath);
+        if (entry == null || entry.Value.IsDirectory)
         {
-            attributeName = fileName[(streamSepPos + 1)..];
-            plainPath = plainPath[..(path.Length - (fileName.Length - streamSepPos))];
+            throw new FileNotFoundException("No such file", path);
         }
+
+        return GetFile(entry.Value.Reference).GetStream(attributeType, attributeName)
+            ?? throw new FileNotFoundException($"No such attribute '{attributeName}({attributeType})'", path);
     }
 
     private static void UpdateStandardInformation(DirectoryEntry dirEntry, File file,
