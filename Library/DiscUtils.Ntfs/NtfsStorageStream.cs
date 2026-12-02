@@ -11,9 +11,10 @@ namespace DiscUtils.Ntfs;
 // Used on both sides of the volume cache. The outer check covers cache hits,
 // the inner check covers new device calls made by an existing cache operation.
 internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Ownership ownership,
-    MappedStream mapping = null) : MappedStream
+    NtfsStorageStream cachedDevice = null) : MappedStream
 {
     private Stream _stream = stream;
+    private NtfsStorageStream _cachedDevice = cachedDevice;
 
     private Stream Storage
     {
@@ -41,14 +42,14 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
             : base.GetExtentsInRange(start, count));
 
     public override IEnumerable<StreamExtent> MapContent(long start, long length) =>
-        state.GuardEnumeration((Storage as MappedStream ?? mapping) is { } mapped ? mapped.MapContent(start, length)
+        state.GuardEnumeration((Storage as MappedStream ?? _cachedDevice) is { } mapped ? mapped.MapContent(start, length)
             : new[] { new StreamExtent(start, length) });
 
     public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
     {
         var storage = Storage;
         return ReferenceEquals(this, baseStream) || ReferenceEquals(storage, baseStream) ? virtualPosition
-            : (mapping ?? storage).GetPositionInBaseStream(baseStream, virtualPosition);
+            : (_cachedDevice ?? storage).GetPositionInBaseStream(baseStream, virtualPosition);
     }
 
     public override int Read(byte[] buffer, int offset, int count) => Storage.Read(buffer, offset, count);
@@ -76,6 +77,20 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
     public override ValueTask ClearAsync(int count, CancellationToken token) =>
         Storage is SparseStream sparse ? sparse.ClearAsync(count, token) : base.ClearAsync(count, token);
 
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        _ = Storage;
+        base.CopyTo(destination, bufferSize);
+    }
+#endif
+
+    public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        _ = Storage;
+        return base.CopyToAsync(destination, bufferSize, cancellationToken);
+    }
+
     public override void Flush() => Storage.Flush();
     public override Task FlushAsync(CancellationToken token) => Storage.FlushAsync(token);
     public override void Flush(bool flushToDisk) => FlushWrappedStream(Storage, flushToDisk);
@@ -84,6 +99,8 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
     {
         var storage = _stream;
         _stream = null;
+        var device = _cachedDevice;
+        _cachedDevice = null;
         try
         {
             if (disposing && ownership == Ownership.Dispose)
@@ -91,6 +108,8 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
         }
         finally
         {
+            if (disposing)
+                device?.Dispose();
             base.Dispose(disposing);
         }
     }

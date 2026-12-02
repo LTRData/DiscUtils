@@ -105,6 +105,7 @@ internal sealed class NtfsFileStream : SparseStream
 
     public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
     {
+        AssertOpen();
         if (ReferenceEquals(baseStream, this))
         {
             return virtualPosition;
@@ -113,18 +114,18 @@ internal sealed class NtfsFileStream : SparseStream
         return BaseStream.GetPositionInBaseStream(baseStream, virtualPosition);
     }
 
-    public override bool CanRead => BaseStream is { CanRead: true };
+    public override bool CanRead => !_file.State.IsFaulted && BaseStream is { CanRead: true };
 
-    public override bool CanSeek => BaseStream is { CanSeek: true };
+    public override bool CanSeek => !_file.State.IsFaulted && BaseStream is { CanSeek: true };
 
-    public override bool CanWrite => BaseStream is { CanWrite: true };
+    public override bool CanWrite => !_file.State.IsFaulted && BaseStream is { CanWrite: true };
 
     public override IEnumerable<StreamExtent> Extents
     {
         get
         {
             AssertOpen();
-            return BaseStream.Extents;
+            return _file.State.GuardEnumeration(BaseStream.Extents);
         }
     }
 
@@ -166,7 +167,7 @@ internal sealed class NtfsFileStream : SparseStream
             return;
         }
 
-        if (disposing && _file.Context.State.IsFaulted)
+        if (disposing && _file.State.IsFaulted)
         {
             var stream = BaseStream;
             BaseStream = null;
@@ -174,7 +175,7 @@ internal sealed class NtfsFileStream : SparseStream
             {
                 stream.Dispose();
             }
-            catch (IOException error) when (_file.Context.State.IsFaultRejection(error))
+            catch (IOException error) when (_file.State.IsFaultRejection(error))
             {
                 // A wrapped stream attempted ordinary publication while closing.
             }
@@ -231,6 +232,13 @@ internal sealed class NtfsFileStream : SparseStream
         {
             return BaseStream.Read(buffer);
         }
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        if (_file.State.IsFaulted)
+            AssertOpen();
+        return base.ReadAsync(buffer, offset, count, cancellationToken);
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
@@ -334,6 +342,22 @@ internal sealed class NtfsFileStream : SparseStream
         }
     }
 
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        if (_file.State.IsFaulted)
+            AssertOpen();
+        base.CopyTo(destination, bufferSize);
+    }
+#endif
+
+    public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        if (_file.State.IsFaulted)
+            AssertOpen();
+        return base.CopyToAsync(destination, bufferSize, cancellationToken);
+    }
+
     public override Task FlushAsync(CancellationToken cancellationToken)
     {
         AssertOpen();
@@ -396,7 +420,7 @@ internal sealed class NtfsFileStream : SparseStream
 
     private void UpdateMetadata()
     {
-        _file.Context.State.ThrowIfFaulted();
+        _file.State.ThrowIfFaulted();
         if (!_file.Context.ReadOnly)
         {
             // Update the standard information attribute - so it reflects the actual file state
@@ -428,5 +452,6 @@ internal sealed class NtfsFileStream : SparseStream
             throw new ObjectDisposedException(_entry.Details.FileName, "Attempt to use closed stream");
         }
 #endif
+        _file.State.ThrowIfFaulted();
     }
 }

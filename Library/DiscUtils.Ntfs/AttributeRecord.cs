@@ -92,7 +92,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
         return _attributeId - other._attributeId;
     }
 
-    public static AttributeRecord FromBytes(ReadOnlySpan<byte> buffer, out int length)
+    public static AttributeRecord FromBytes(ReadOnlySpan<byte> buffer, out int length, NtfsMountState state = null)
     {
         if (EndianUtilities.ToUInt32LittleEndian(buffer) == 0xFFFFFFFF)
         {
@@ -105,7 +105,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
             return new NonResidentAttributeRecord(buffer, out length);
         }
 
-        return new ResidentAttributeRecord(buffer, out length);
+        return new ResidentAttributeRecord(buffer, out length, state);
     }
 
     public static int CompareStartVcns(AttributeRecord x, AttributeRecord y)

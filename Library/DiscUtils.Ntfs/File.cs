@@ -50,6 +50,7 @@ internal class File
     public File(INtfsContext context, FileRecord baseRecord)
     {
         _context = context;
+        State = context.State;
         _mft = _context.Mft;
         _records = [baseRecord];
         _indexCache = new ObjectCache<string, Index>();
@@ -123,6 +124,8 @@ internal class File
 
     internal INtfsContext Context => _context;
 
+    internal NtfsMountState State { get; }
+
     public DirectoryEntry? DirectoryEntry
     {
         get
@@ -160,7 +163,11 @@ internal class File
     public ushort HardLinkCount
     {
         get => _records[0].HardLinkCount;
-        set => _records[0].HardLinkCount = value;
+        set
+        {
+            State.ThrowIfFaulted();
+            _records[0].HardLinkCount = value;
+        }
     }
 
     public bool HasWin32OrDosName
@@ -308,6 +315,7 @@ internal class File
 
     public void MarkMftRecordDirty()
     {
+        _context.State.ThrowIfFaulted();
         MftRecordIsDirty = true;
     }
 
@@ -317,6 +325,7 @@ internal class File
 
     public void UpdateRecordInMft()
     {
+        _context.State.ThrowIfFaulted();
         if (MftRecordIsDirty)
         {
             if (NtfsTransaction.CurrentFor(_context) is { } transaction)
@@ -443,6 +452,13 @@ internal class File
             $"Attributes: {attributes}");
     }
 
+    internal void ReleaseIndexes()
+    {
+        foreach (var index in _indexCache.LiveValues)
+            index.Dispose();
+        _indexCache.Clear();
+    }
+
     public Index CreateIndex(string name, AttributeType attrType, AttributeCollationRule collRule)
     {
         Index.Create(attrType, collRule, this, name);
@@ -451,6 +467,7 @@ internal class File
 
     public Index GetIndex(string name)
     {
+        State.ThrowIfFaulted();
         var idx = _indexCache[name];
 
         if (idx == null)
@@ -464,6 +481,7 @@ internal class File
 
     public void Delete()
     {
+        _context.State.ThrowIfFaulted();
         if (_records[0].HardLinkCount != 0)
         {
             throw new InvalidOperationException($"Attempt to delete in-use file: {ToString()}");
@@ -610,6 +628,7 @@ internal class File
 
     public void RemoveStream(NtfsStream stream)
     {
+        _context.State.ThrowIfFaulted();
         RemoveAttribute(stream.Attribute);
     }
 
@@ -773,6 +792,7 @@ internal class File
 
     internal void MakeAttributeNonResident(AttributeReference attrRef, int maxData)
     {
+        _context.State.ThrowIfFaulted();
         var attr = GetAttribute(attrRef);
         if (attr.IsNonResident)
         {
@@ -1145,6 +1165,7 @@ internal class File
     private NtfsAttribute CreateAttribute(AttributeType type, string name, AttributeFlags flags)
     {
         var indexed = _context.AttributeDefinitions.IsIndexed(type);
+        State.ThrowIfFaulted();
         var id = _records[0].CreateAttribute(type, name, indexed, flags);
 
         var newAttrRecord = _records[0].GetAttribute(id);
@@ -1294,6 +1315,7 @@ internal class File
 
         public FileStream(File file, NtfsAttribute attr, FileAccess access)
         {
+            file.State.ThrowIfFaulted();
             _file = file;
             _access = access;
             _attr = attr;
@@ -1321,7 +1343,7 @@ internal class File
                 attr.PrimaryRecord.InitializedDataLength = attr.PrimaryRecord.DataLength;
             }
 
-            _wrapped = attr.Open(access);
+            _wrapped = new BufferStream(attr.GetDataBuffer(), access);
             HasAttributeCursor = true;
         }
 
@@ -1331,6 +1353,7 @@ internal class File
 
         public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
         {
+            CheckMount();
             if (ReferenceEquals(baseStream, this))
             {
                 return virtualPosition;
@@ -1344,28 +1367,28 @@ internal class File
             return _attr.OffsetToAbsolutePos(virtualPosition);
         }
 
-        public override bool CanRead => !_disposed && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
+        public override bool CanRead => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
 
-        public override bool CanSeek => _wrapped.CanSeek;
+        public override bool CanSeek => !_file.State.IsFaulted && _wrapped.CanSeek;
 
-        public override bool CanWrite => !_disposed && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
+        public override bool CanWrite => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
 
-        public override IEnumerable<StreamExtent> Extents => _wrapped.Extents;
+        public override IEnumerable<StreamExtent> Extents => _file.State.GuardEnumeration(CheckedStream.Extents);
 
-        public override long Length => _wrapped.Length;
+        public override long Length => CheckedStream.Length;
 
         public override long Position
         {
-            get => _wrapped.Position;
+            get => CheckedStream.Position;
 
-            set => _wrapped.Position = value;
+            set => CheckedStream.Position = value;
         }
 
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
 
-            if (disposing && _file.Context.State.IsFaulted)
+            if (disposing && _file.State.IsFaulted)
             {
                 if (_disposed)
                     return;
@@ -1374,7 +1397,7 @@ internal class File
                 {
                     _wrapped.Dispose();
                 }
-                catch (IOException error) when (_file.Context.State.IsFaultRejection(error))
+                catch (IOException error) when (_file.State.IsFaultRejection(error))
                 {
                     // The selected handler tried to use the restricted mount during release.
                 }
@@ -1388,7 +1411,7 @@ internal class File
 
         public override void Flush()
         {
-            _wrapped.Flush();
+            CheckedStream.Flush();
         }
 
         public override int Read(byte[] buffer, int offset, int count)
@@ -1405,6 +1428,7 @@ internal class File
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
+            CheckMount();
             StreamUtilities.AssertBufferParameters(buffer, offset, count);
             AssertReadable();
             return cancellationToken.IsCancellationRequested
@@ -1422,11 +1446,12 @@ internal class File
 
         public override long Seek(long offset, SeekOrigin origin)
         {
-            return _wrapped.Seek(offset, origin);
+            return CheckedStream.Seek(offset, origin);
         }
 
         internal void TruncateOnOpen()
         {
+            CheckMount();
             if (HasAttributeCursor)
             {
                 // The open mode authorizes this initialization even for a read handle.
@@ -1519,8 +1544,22 @@ internal class File
             return _wrapped.WriteAsync(buffer, cancellationToken);
         }
 
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+        public override void CopyTo(Stream destination, int bufferSize)
+        {
+            CheckMount();
+            base.CopyTo(destination, bufferSize);
+        }
+#endif
+
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            CheckMount();
+            return base.CopyToAsync(destination, bufferSize, cancellationToken);
+        }
+
         public override Task FlushAsync(CancellationToken cancellationToken) =>
-            _wrapped.FlushAsync(cancellationToken);
+            CheckedStream.FlushAsync(cancellationToken);
 
         private void PrepareWrite(int count)
         {
@@ -1553,6 +1592,25 @@ internal class File
             await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
         }
 
+        private SparseStream CheckedStream
+        {
+            get
+            {
+                CheckMount();
+                return _wrapped;
+            }
+        }
+
+        private void CheckMount()
+        {
+            if (_file.State.IsFaulted)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FileStream));
+                _file.State.ThrowIfFaulted();
+            }
+        }
+
         private void AssertReadable()
         {
             if (_disposed)
@@ -1561,6 +1619,7 @@ internal class File
             }
             if (!CanRead)
             {
+                _file.State.ThrowIfFaulted();
                 throw new IOException("Attempt to read from write-only stream");
             }
         }
@@ -1573,6 +1632,7 @@ internal class File
             }
             if (!CanWrite)
             {
+                _file.State.ThrowIfFaulted();
                 throw new IOException("Attempt to write to read-only stream");
             }
         }

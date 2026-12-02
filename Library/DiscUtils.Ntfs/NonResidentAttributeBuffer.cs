@@ -49,14 +49,22 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         };
     }
 
-    public override bool CanWrite => _context.RawStream.CanWrite && _file != null;
+    public override bool CanWrite => !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
 
-    public override long Capacity => PrimaryAttributeRecord.DataLength;
+    public override long Capacity
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            return PrimaryAttributeRecord.DataLength;
+        }
+    }
 
     private NonResidentAttributeRecord PrimaryAttributeRecord => _attribute.PrimaryRecord as NonResidentAttributeRecord;
 
     public void AlignVirtualClusterCount()
     {
+        _context.State.ThrowIfFaulted();
         _file.MarkMftRecordDirty();
         _activeStream.ExpandToClusters(MathUtilities.Ceil(_attribute.Length, _bytesPerCluster),
             (NonResidentAttributeRecord)_attribute.LastExtent, false);
@@ -66,6 +74,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -103,6 +112,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -142,6 +152,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -220,6 +231,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -296,6 +308,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -374,6 +387,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
 
@@ -455,6 +469,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
 

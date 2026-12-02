@@ -56,11 +56,20 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
         _ioBuffer = StreamUtilities.GetUninitializedArray<byte>((int)_bytesPerCluster);
     }
 
-    public long VirtualClusterCount => _cookedRuns.NextVirtualCluster;
+    public long VirtualClusterCount
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            return _cookedRuns.NextVirtualCluster;
+        }
+    }
 
-    public override bool CanRead => _context.RawStream.CanRead;
+    public override bool CanRead => !_context.State.IsFaulted && _context.RawStream.CanRead;
 
     public override bool CanWrite => false;
+
+    public override void Flush() => _context.State.ThrowIfFaulted();
 
     public override long Capacity => VirtualClusterCount * _bytesPerCluster;
 
@@ -68,23 +77,25 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         get
         {
+            _context.State.ThrowIfFaulted();
             var extents = new List<StreamExtent>();
             foreach (var range in _activeStream.StoredClusters)
             {
                 extents.Add(new StreamExtent(range.Offset * _bytesPerCluster, range.Count * _bytesPerCluster));
             }
 
-            return StreamExtent.Intersect(extents, new StreamExtent(0, Capacity));
+            return _context.State.GuardEnumeration(StreamExtent.Intersect(extents, new StreamExtent(0, Capacity)));
         }
     }
 
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
     {
-        return StreamExtent.Intersect(Extents, new StreamExtent(start, count));
+        return _context.State.GuardEnumeration(StreamExtent.Intersect(Extents, new StreamExtent(start, count)));
     }
 
     public long MapPosition(long pos)
     {
+        _context.State.ThrowIfFaulted();
         var vcn = pos / _bytesPerCluster;
         var dataRunIdx = _cookedRuns.FindDataRun(vcn, 0);
 
@@ -101,6 +112,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -146,6 +158,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
     {
+        _context.State.ThrowIfFaulted();
         throw new NotSupportedException();
     }
 
@@ -153,6 +166,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -198,6 +212,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
+            _context.State.ThrowIfFaulted();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -241,14 +256,33 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
         return totalToRead;
     }
 
-    public override void Write(long pos, ReadOnlySpan<byte> buffer) =>
+    public override void Write(long pos, ReadOnlySpan<byte> buffer)
+    {
+        _context.State.ThrowIfFaulted();
         throw new NotSupportedException();
+    }
 
-    public override ValueTask WriteAsync(long pos, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
+    public override ValueTask WriteAsync(long pos, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        _context.State.ThrowIfFaulted();
         throw new NotSupportedException();
+    }
+
+    public override void Clear(long pos, int count)
+    {
+        _context.State.ThrowIfFaulted();
+        base.Clear(pos, count);
+    }
+
+    public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
+    {
+        _context.State.ThrowIfFaulted();
+        return base.ClearAsync(pos, count, cancellationToken);
+    }
 
     public override void SetCapacity(long value)
     {
+        _context.State.ThrowIfFaulted();
         throw new NotSupportedException();
     }
 

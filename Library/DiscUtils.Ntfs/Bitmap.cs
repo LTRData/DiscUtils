@@ -37,8 +37,11 @@ internal sealed class Bitmap : IDisposable
     private long _nextAvailable;
     private readonly Stream _stream;
 
-    public Bitmap(Stream stream, long maxIndex)
+    private readonly NtfsMountState _state;
+
+    public Bitmap(Stream stream, long maxIndex, NtfsMountState state = null)
     {
+        _state = state;
         _stream = stream;
         _maxIndex = maxIndex;
         _bitmap = new BlockCacheStream(SparseStream.FromStream(stream, Ownership.None), Ownership.None);
@@ -50,6 +53,8 @@ internal sealed class Bitmap : IDisposable
         {
             _bitmap.Dispose();
             _bitmap = null;
+            if (_state?.IsFaulted == true)
+                _stream.Dispose();
         }
     }
 
@@ -62,6 +67,7 @@ internal sealed class Bitmap : IDisposable
 
     public void MarkPresent(long index)
     {
+        _state?.ThrowIfFaulted();
         var byteIdx = index / 8;
         var mask = (byte)(1 << (byte)(index & 0x7));
 
@@ -76,6 +82,7 @@ internal sealed class Bitmap : IDisposable
 
     public void MarkPresentRange(long index, long count)
     {
+        _state?.ThrowIfFaulted();
         if (count <= 0)
         {
             return;
@@ -121,6 +128,7 @@ internal sealed class Bitmap : IDisposable
 
     public async ValueTask MarkPresentRangeAsync(long index, long count, CancellationToken cancellationToken)
     {
+        _state?.ThrowIfFaulted();
         if (count <= 0)
         {
             return;
@@ -166,6 +174,7 @@ internal sealed class Bitmap : IDisposable
 
     public void MarkAbsent(long index)
     {
+        _state?.ThrowIfFaulted();
         var byteIdx = index / 8;
         var mask = (byte)(1 << (byte)(index & 0x7));
 
@@ -182,6 +191,7 @@ internal sealed class Bitmap : IDisposable
 
     internal void MarkAbsentRange(long index, long count)
     {
+        _state?.ThrowIfFaulted();
         if (count <= 0)
         {
             return;
@@ -228,6 +238,7 @@ internal sealed class Bitmap : IDisposable
 
     internal async ValueTask MarkAbsentRangeAsync(long index, long count, CancellationToken cancellationToken)
     {
+        _state?.ThrowIfFaulted();
         if (count <= 0)
         {
             return;
@@ -292,6 +303,7 @@ internal sealed class Bitmap : IDisposable
 
     internal long SetTotalEntries(long numEntries)
     {
+        _state?.ThrowIfFaulted();
         var length = MathUtilities.RoundUp(MathUtilities.Ceil(numEntries, 8), 8);
         _stream.SetLength(length);
         return length * 8;
@@ -301,6 +313,7 @@ internal sealed class Bitmap : IDisposable
 
     internal byte GetByte(long index)
     {
+        _state?.ThrowIfFaulted();
         if (index >= _bitmap.Length)
         {
             return 0;
@@ -320,6 +333,7 @@ internal sealed class Bitmap : IDisposable
 
     internal int GetBytes(long index, byte[] buffer, int offset, int count)
     {
+        _state?.ThrowIfFaulted();
         if (index + count >= _bitmap.Length)
         {
             count = (int)(_bitmap.Length - index);
@@ -336,6 +350,7 @@ internal sealed class Bitmap : IDisposable
 
     internal ValueTask<int> GetBytesAsync(long index, Memory<byte> buffer, CancellationToken cancellationToken)
     {
+        _state?.ThrowIfFaulted();
         if (index + buffer.Length >= _bitmap.Length)
         {
             buffer = buffer[..(int)(_bitmap.Length - index)];

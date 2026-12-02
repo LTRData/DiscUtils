@@ -2,6 +2,8 @@ using DiscUtils.Ntfs;
 using DiscUtils.Streams;
 using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -61,6 +63,64 @@ public class FaultedStorageTest
         Assert.Contains("structurally faulted", error.Message);
         Assert.Equal(1, disk.Reads);
         Assert.Equal(42, bytes[0]);
+    }
+
+    [Fact]
+    public async Task HealthyFacadePreservesOverloadSelectionDurabilityAndMapping()
+    {
+        using var image = new MemoryStream(new byte[64]);
+        using var device = new DispatchStorage(image);
+        var state = new NtfsMountState();
+        using var view = new NtfsStorageStream(state, device, Ownership.None);
+        byte[] bytes = [42];
+        view.Write(bytes, 0, 1);
+        view.Write(bytes.AsSpan());
+        await view.WriteAsync(bytes, 0, 1, default);
+        await view.WriteAsync(bytes.AsMemory(), default);
+        view.Position = 0;
+        Assert.Equal(1, view.Read(bytes, 0, 1));
+        Assert.Equal(1, view.Read(bytes.AsSpan()));
+        Assert.Equal(1, await view.ReadAsync(bytes, 0, 1, default));
+        Assert.Equal(1, await view.ReadAsync(bytes.AsMemory(), default));
+        view.Flush();
+        view.Flush(true);
+        await view.FlushAsync(default);
+        Assert.Equal(new[] { "write-array", "write-span", "write-array-async", "write-memory",
+            "read-array", "read-span", "read-array-async", "read-memory", "flush", "durable", "flush-async" }, device.Calls);
+        Assert.Equal(17, view.GetPositionInBaseStream(image, 7));
+        using var map = view.MapContent(7, 2).GetEnumerator();
+        Assert.True(map.MoveNext());
+        Assert.Equal(17, map.Current.Start);
+        Assert.Equal(4, view.Extents.Single().Length);
+        state.SetFault("mapping", new IOException());
+        Assert.Throws<IOException>(() => map.MoveNext());
+        Assert.Throws<IOException>(() => view.GetPositionInBaseStream(image, 7));
+        view.Dispose();
+        Assert.True(device.CanRead);
+    }
+
+    private sealed class DispatchStorage(MemoryStream image)
+        : WrappingMappedStream<MemoryStream>(image, Ownership.None, null)
+    {
+        internal readonly List<string> Calls = [];
+        public override long? GetPositionInBaseStream(Stream baseStream, long position) => position + 10;
+        public override IEnumerable<StreamExtent> MapContent(long start, long length) => [new(start + 10, length)];
+        public override IEnumerable<StreamExtent> Extents => [new(0, 4)];
+        public override int Read(byte[] data, int offset, int count) { Calls.Add("read-array"); return count; }
+        public override int Read(Span<byte> data) { Calls.Add("read-span"); return data.Length; }
+        public override Task<int> ReadAsync(byte[] data, int offset, int count, CancellationToken token)
+        { Calls.Add("read-array-async"); return Task.FromResult(count); }
+        public override ValueTask<int> ReadAsync(Memory<byte> data, CancellationToken token)
+        { Calls.Add("read-memory"); return new(data.Length); }
+        public override void Write(byte[] data, int offset, int count) => Calls.Add("write-array");
+        public override void Write(ReadOnlySpan<byte> data) => Calls.Add("write-span");
+        public override Task WriteAsync(byte[] data, int offset, int count, CancellationToken token)
+        { Calls.Add("write-array-async"); return Task.CompletedTask; }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken token)
+        { Calls.Add("write-memory"); return default; }
+        public override void Flush() => Calls.Add("flush");
+        public override void Flush(bool durable) => Calls.Add(durable ? "durable" : "ordinary");
+        public override Task FlushAsync(CancellationToken token) { Calls.Add("flush-async"); return Task.CompletedTask; }
     }
 
     private static async Task<int> ReadPair(SparseStream stream, byte[] bytes)

@@ -40,6 +40,8 @@ internal sealed class NtfsMountState
     internal void ThrowIfFaulted()
     {
         if (Volatile.Read(ref _failure) is { } failure)
-            throw new IOException(failure.Message, failure);
+            ThrowFailure(failure);
     }
+
+    private static void ThrowFailure(IOException failure) => throw new IOException(failure.Message, failure);
 }

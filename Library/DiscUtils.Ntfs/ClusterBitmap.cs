@@ -45,7 +45,7 @@ internal class ClusterBitmap : IDisposable
         Bitmap = new Bitmap(
             _file.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite),
             MathUtilities.Ceil(file.Context.BiosParameterBlock.TotalSectors64,
-                file.Context.BiosParameterBlock.SectorsPerCluster));
+                file.Context.BiosParameterBlock.SectorsPerCluster), file.Context.State);
     }
 
     // Only whole clusters before the backup boot sector belong to this volume.
@@ -57,6 +57,7 @@ internal class ClusterBitmap : IDisposable
 
     public long GetUsedClustersCount()
     {
+        _file.State.ThrowIfFaulted();
         if (_usedClusters is null)
         {
             long usedClusters = 0;
@@ -116,6 +117,7 @@ internal class ClusterBitmap : IDisposable
     /// <returns>The list of cluster allocations.</returns>
     public List<Range<long, long>> AllocateClusters(long count, long proposedStart, bool isMft, long currentAllocation)
     {
+        _file.State.ThrowIfFaulted();
         var result = new List<Range<long, long>>();
 
         long numFound;
@@ -221,6 +223,7 @@ internal class ClusterBitmap : IDisposable
     /// <returns>The list of cluster allocations.</returns>
     public async ValueTask<List<Range<long, long>>> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken)
     {
+        _file.State.ThrowIfFaulted();
         var result = new List<Range<long, long>>();
 
         long numFound;
@@ -317,6 +320,7 @@ internal class ClusterBitmap : IDisposable
 
     internal void MarkAllocated(long first, long count)
     {
+        _file.State.ThrowIfFaulted();
         Bitmap.MarkPresentRange(first, count);
 
         _usedClusters += count;
@@ -330,6 +334,7 @@ internal class ClusterBitmap : IDisposable
 
     internal void FreeClusters(IEnumerable<Range<long, long>> runs)
     {
+        _file.State.ThrowIfFaulted();
         foreach (var run in runs)
         {
             Bitmap.MarkAbsentRange(run.Offset, run.Count);
@@ -340,6 +345,7 @@ internal class ClusterBitmap : IDisposable
 
     internal async ValueTask FreeClustersAsync(IEnumerable<Range<long, long>> runs, CancellationToken cancellationToken)
     {
+        _file.State.ThrowIfFaulted();
         foreach (var run in runs)
         {
             await Bitmap.MarkAbsentRangeAsync(run.Offset, run.Count, cancellationToken).ConfigureAwait(false);
@@ -350,6 +356,7 @@ internal class ClusterBitmap : IDisposable
 
     internal void FreeClusters(Range<long, long> run)
     {
+        _file.State.ThrowIfFaulted();
         Bitmap.MarkAbsentRange(run.Offset, run.Count);
 
         _usedClusters -= run.Count;
@@ -357,6 +364,7 @@ internal class ClusterBitmap : IDisposable
 
     internal async ValueTask FreeClustersAsync(Range<long, long> run, CancellationToken cancellationToken)
     {
+        _file.State.ThrowIfFaulted();
         await Bitmap.MarkAbsentRangeAsync(run.Offset, run.Count, cancellationToken).ConfigureAwait(false);
 
         _usedClusters -= run.Count;
@@ -371,6 +379,7 @@ internal class ClusterBitmap : IDisposable
     /// </remarks>
     internal void SetTotalClusters(long numClusters)
     {
+        _file.State.ThrowIfFaulted();
         var actualClusters = Bitmap.SetTotalEntries(numClusters);
         if (actualClusters != numClusters)
         {

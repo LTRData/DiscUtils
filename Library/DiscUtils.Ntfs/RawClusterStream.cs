@@ -137,6 +137,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public override void ExpandToClusters(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate)
     {
+        _context.State.ThrowIfFaulted();
         var startVcn = _cookedRuns.NextVirtualCluster;
         if (numVirtualClusters <= startVcn)
         {
@@ -163,6 +164,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public override async ValueTask ExpandToClustersAsync(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate, CancellationToken cancellationToken)
     {
+        _context.State.ThrowIfFaulted();
         var startVcn = _cookedRuns.NextVirtualCluster;
         if (numVirtualClusters <= startVcn)
         {
@@ -198,6 +200,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public override void TruncateToClusters(long numVirtualClusters)
     {
+        _context.State.ThrowIfFaulted();
         if (numVirtualClusters < _cookedRuns.NextVirtualCluster)
         {
             ReleaseClusters(numVirtualClusters, (int)(_cookedRuns.NextVirtualCluster - numVirtualClusters));
@@ -216,6 +219,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public int AllocateClusters(long startVcn, int count)
     {
+        _context.State.ThrowIfFaulted();
         if (startVcn + count > _cookedRuns.NextVirtualCluster)
         {
             throw new IOException("Attempt to allocate unknown clusters");
@@ -287,6 +291,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public async ValueTask<int> AllocateClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
     {
+        _context.State.ThrowIfFaulted();
         if (startVcn + count > _cookedRuns.NextVirtualCluster)
         {
             throw new IOException("Attempt to allocate unknown clusters");
@@ -346,6 +351,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public int ReleaseClusters(long startVcn, int count)
     {
+        _context.State.ThrowIfFaulted();
         var runIdx = 0;
 
         var totalReleased = 0;
@@ -389,6 +395,7 @@ internal sealed class RawClusterStream : ClusterStream
 
     public async ValueTask<int> ReleaseClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
     {
+        _context.State.ThrowIfFaulted();
         var runIdx = 0;
 
         var totalReleased = 0;

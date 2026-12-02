@@ -184,6 +184,7 @@ internal class NtfsAttribute : IDiagnosticTraceable
         {
             if (field == null)
             {
+                _file?.State.ThrowIfFaulted();
                 if (_primaryRecord.IsNonResident)
                 {
                     field = new NonResidentAttributeBuffer(_file, this);
@@ -227,7 +228,7 @@ internal class NtfsAttribute : IDiagnosticTraceable
         {
             try
             {
-                using var s = Open(FileAccess.Read);
+                using var s = new BufferStream(GetDataBuffer(), FileAccess.Read);
                 var hex = string.Empty;
                 System.Span<byte> buffer = stackalloc byte[32];
                 var numBytes = s.Read(buffer);
@@ -327,11 +328,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
     internal SparseStream Open(FileAccess access)
     {
-        return new BufferStream(GetDataBuffer(), access);
+        return new NtfsStorageStream(_file.State, new BufferStream(GetDataBuffer(), access), Ownership.Dispose);
     }
 
     internal IMappedBuffer GetDataBuffer()
     {
+        _file?.State.ThrowIfFaulted();
         return new NtfsAttributeBuffer(_file, this);
     }
 
