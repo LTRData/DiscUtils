@@ -227,7 +227,7 @@ public class MftMirrorTest
                 if (layout == "fragmented")
                 {
                     var tail = ReadAt(image, last * cluster, 3 * cluster);
-                    var moved = context.ClusterBitmap.AllocateClusters(3, -1, false, 0).Single();
+                    var moved = context.ClusterBitmap.AllocateClusters(3, -1, false, 0).Ranges.Single();
                     Assert.Equal(3, moved.Count);
                     Assert.NotEqual(last, moved.Offset);
                     context.ClusterBitmap.Bitmap.MarkAbsentRange(last, 3);

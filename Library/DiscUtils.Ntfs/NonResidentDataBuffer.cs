@@ -44,12 +44,12 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     public NonResidentDataBuffer(INtfsContext context, NonResidentAttributeRecord record)
         : this(context, new CookedDataRuns(record.DataRuns, record), false) { }
 
-    public NonResidentDataBuffer(INtfsContext context, CookedDataRuns cookedRuns, bool isMft)
+    public NonResidentDataBuffer(INtfsContext context, CookedDataRuns cookedRuns, bool isMft, File file = null, NtfsAttribute attribute = null)
     {
         _context = context;
         _cookedRuns = cookedRuns;
 
-        _rawStream = new RawClusterStream(_context, _cookedRuns, isMft);
+        _rawStream = new RawClusterStream(_context, _cookedRuns, isMft, file, attribute);
         _activeStream = _rawStream;
 
         _bytesPerCluster = _context.BiosParameterBlock.BytesPerCluster;

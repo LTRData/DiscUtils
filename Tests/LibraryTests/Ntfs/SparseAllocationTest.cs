@@ -124,12 +124,16 @@ public class SparseAllocationTest
         }
 
         long retained;
+        long[] freed;
         using (var fs = new NtfsFileSystem(image))
         {
             var attr = fs.GetFile(fs.GetFileId("file") & 0x0000ffffffffffffL).GetAttribute(AttributeType.Data, null);
             Assert.True(attr.Records.Count > 1);
             retained = (keepSecondExtent ? attr.Records[1].StartVcn + 8 : 20) * fs.ClusterSize - 1;
             using var handle = fs.OpenFile("file", FileMode.Open);
+            var retainedClusters = (retained + fs.ClusterSize - 1) / fs.ClusterSize;
+            freed = Decode(attr).Skip((int)retainedClusters).Where(lcn => lcn >= 0).ToArray();
+            Assert.NotEmpty(freed);
             handle.SetLength(retained);
         }
 
@@ -143,6 +147,11 @@ public class SparseAllocationTest
             end += extent.DataRuns.Sum(run => run.RunLength);
             Assert.Equal(end - 1, extent.LastVcn);
         }
+        var decoded = Decode(data);
+        Assert.Equal(end, decoded.Length);
+        Assert.All(freed, lcn => Assert.False(reopened.IsClusterInUse(lcn)));
+        Assert.All(decoded.Where(lcn => lcn >= 0), lcn => Assert.True(reopened.IsClusterInUse(lcn)));
+        Assert.Equal(decoded.LongCount(lcn => lcn >= 0) * reopened.ClusterSize, data.CompressedDataSize);
         Assert.Equal(end * reopened.ClusterSize, data.PrimaryRecord.AllocatedLength);
         Assert.Equal(reopened.GetAllocatedClustersCount("file") * reopened.ClusterSize, data.CompressedDataSize);
         var expected = new byte[retained];
@@ -150,6 +159,19 @@ public class SparseAllocationTest
             expected[i] = i / reopened.ClusterSize % 2 == 0 ? (byte)51 : (byte)0;
         Assert.Equal(expected, reopened.ReadAllBytes("file"));
     }
+
+    // Decode each on-disk extent with an independent LCN base.
+    private static long[] Decode(NtfsAttribute data) => data.Records.Cast<NonResidentAttributeRecord>()
+        .SelectMany(extent =>
+        {
+            long lcn = 0;
+            return extent.DataRuns.SelectMany(run =>
+            {
+                lcn += run.RunOffset;
+                long start = lcn;
+                return Enumerable.Range(0, (int)run.RunLength).Select(i => run.IsSparse ? -1 : start + i);
+            });
+        }).ToArray();
 
     [Fact]
     public void EmptyNonresidentAttributeCanGrowAgain()

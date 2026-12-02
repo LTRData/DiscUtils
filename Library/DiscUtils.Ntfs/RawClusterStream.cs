@@ -51,12 +51,18 @@ internal sealed class RawClusterStream : ClusterStream
     private readonly CookedDataRuns _cookedRuns;
     private readonly Stream _fsStream;
     private readonly bool _isMft;
+    private readonly File _file;
+    private readonly NtfsAttribute _attribute;
+    internal long MappingVersion { get; private set; }
+    internal long InitializedAllocationVersion { get; private set; }
 
-    public RawClusterStream(INtfsContext context, CookedDataRuns cookedRuns, bool isMft)
+    public RawClusterStream(INtfsContext context, CookedDataRuns cookedRuns, bool isMft, File file, NtfsAttribute attribute)
     {
         _context = context;
         _cookedRuns = cookedRuns;
         _isMft = isMft;
+        _file = file;
+        _attribute = attribute;
 
         _fsStream = _context.RawStream;
         _bytesPerCluster = context.BiosParameterBlock.BytesPerCluster;
@@ -152,7 +158,7 @@ internal sealed class RawClusterStream : ClusterStream
             {
                 AllocateClusters(startVcn, checked((int)(numVirtualClusters - startVcn)));
             }
-            catch
+            catch when (!_context.State.IsFaulted)
             {
                 _cookedRuns.TruncateAt(index);
                 throw;
@@ -179,7 +185,7 @@ internal sealed class RawClusterStream : ClusterStream
             {
                 await AllocateClustersAsync(startVcn, checked((int)(numVirtualClusters - startVcn)), cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch when (!_context.State.IsFaulted)
             {
                 _cookedRuns.TruncateAt(index);
                 throw;
@@ -201,26 +207,74 @@ internal sealed class RawClusterStream : ClusterStream
     public override void TruncateToClusters(long numVirtualClusters)
     {
         _context.State.ThrowIfFaulted();
-        if (numVirtualClusters < _cookedRuns.NextVirtualCluster)
+        var end = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters >= end) return;
+        for (long cursor = numVirtualClusters; cursor < end;)
         {
-            ReleaseClusters(numVirtualClusters, (int)(_cookedRuns.NextVirtualCluster - numVirtualClusters));
-
-            var runIdx = _cookedRuns.FindDataRun(numVirtualClusters, 0);
-
-            if (numVirtualClusters != _cookedRuns[runIdx].StartVcn)
-            {
-                _cookedRuns.SplitRun(runIdx, numVirtualClusters);
-                runIdx++;
-            }
-
-            _cookedRuns.TruncateAt(runIdx);
+            var count = (int)Math.Min(end - cursor, int.MaxValue);
+            ReleaseClusters(cursor, count);
+            cursor += count;
         }
+        TrimVirtualSuffix(numVirtualClusters);
+    }
+
+    public override async ValueTask TruncateToClustersAsync(long numVirtualClusters, CancellationToken cancellationToken)
+    {
+        _context.State.ThrowIfFaulted();
+        cancellationToken.ThrowIfCancellationRequested();
+        var end = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters >= end) return;
+        for (long cursor = numVirtualClusters; cursor < end;)
+        {
+            var count = (int)Math.Min(end - cursor, int.MaxValue);
+            await ReleaseClustersAsync(cursor, count, cancellationToken).ConfigureAwait(false);
+            cursor += count;
+        }
+        TrimVirtualSuffix(numVirtualClusters);
+    }
+
+    private void TrimVirtualSuffix(long numVirtualClusters)
+    {
+        var index = _cookedRuns.FindDataRun(numVirtualClusters, 0);
+        if (numVirtualClusters != _cookedRuns[index].StartVcn)
+        {
+            _cookedRuns.SplitRun(index, numVirtualClusters);
+            ++index;
+        }
+        _cookedRuns.TruncateAt(index);
+    }
+
+    // Split only runs whose ownership will change. A release must also end at
+    // the boundary of the bitmap edit that makes the detached clusters reusable.
+    private CookedDataRun IsolateSegment(ref int index, long start, long end, bool releasing)
+    {
+        var run = _cookedRuns[index];
+        if (start != run.StartVcn)
+        {
+            _cookedRuns.SplitRun(index, start);
+            run = _cookedRuns[++index];
+        }
+        var length = Math.Min(end - start, run.Length);
+        if (releasing)
+            length = _context.ClusterBitmap.Bitmap.BoundedCount(run.StartLcn, length);
+        if (length < run.Length)
+            _cookedRuns.SplitRun(index, start + length);
+        return run;
+    }
+
+    private long ProposedStart(int index)
+    {
+        for (var i = index - 1; i >= 0; --i)
+            if (!_cookedRuns[i].IsSparse)
+                return _cookedRuns[i].StartLcn + _cookedRuns[i].Length;
+        return -1;
     }
 
     public int AllocateClusters(long startVcn, int count)
     {
         _context.State.ThrowIfFaulted();
-        if (startVcn + count > _cookedRuns.NextVirtualCluster)
+        var end = checked(startVcn + count);
+        if (startVcn < 0 || count < 0 || end > _cookedRuns.NextVirtualCluster)
         {
             throw new IOException("Attempt to allocate unknown clusters");
         }
@@ -229,44 +283,29 @@ internal sealed class RawClusterStream : ClusterStream
         var runIdx = 0;
 
         var focus = startVcn;
-        while (focus < startVcn + count)
+        while (focus < end)
         {
             runIdx = _cookedRuns.FindDataRun(focus, runIdx);
             var run = _cookedRuns[runIdx];
 
             if (run.IsSparse)
             {
-                if (focus != run.StartVcn)
-                {
-                    _cookedRuns.SplitRun(runIdx, focus);
-                    runIdx++;
-                    run = _cookedRuns[runIdx];
-                }
-
-                var numClusters = Math.Min(startVcn + count - focus, run.Length);
-                if (numClusters != run.Length)
-                {
-                    _cookedRuns.SplitRun(runIdx, focus + numClusters);
-                    run = _cookedRuns[runIdx];
-                }
-
-                long nextCluster = -1;
-                for (var i = runIdx - 1; i >= 0; --i)
-                {
-                    if (!_cookedRuns[i].IsSparse)
-                    {
-                        nextCluster = _cookedRuns[i].StartLcn + _cookedRuns[i].Length;
-                        break;
-                    }
-                }
-
-                var alloced = _context.ClusterBitmap.AllocateClusters(numClusters, nextCluster, _isMft,
+                run = IsolateSegment(ref runIdx, focus, end, false);
+                var alloced = _context.ClusterBitmap.AllocateClusters(run.Length, ProposedStart(runIdx), _isMft,
                                                           AllocatedClusterCount);
 
-                StoreAllocatedRuns(runIdx, alloced);
+                try
+                {
+                    StoreAllocatedRuns(runIdx, alloced);
+                }
+                catch (Exception error)
+                {
+                    _context.ClusterBitmap.CancelReservation(alloced, error);
+                    throw;
+                }
 
-                totalAllocated += (int)numClusters;
-                focus += numClusters;
+                totalAllocated += (int)run.Length;
+                focus += run.Length;
             }
             else
             {
@@ -277,22 +316,47 @@ internal sealed class RawClusterStream : ClusterStream
         return totalAllocated;
     }
 
-    private void StoreAllocatedRuns(int runIdx, List<Range<long, long>> allocations)
+    private void StoreAllocatedRuns(int runIdx, ClusterReservation reservation)
     {
-        var runs = new List<DataRun>(allocations.Count);
-        var lcn = _cookedRuns[runIdx].StartLcn;
-        foreach (var allocation in allocations)
+        var target = _cookedRuns[runIdx];
+        try
         {
-            runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
-            lcn = allocation.Offset;
+            _cookedRuns.MakeNonSparse(runIdx, reservation);
+            MappingChanged(target.StartVcn, target.Length);
+            reservation.State = ClusterReservation.Ownership.Transferred;
         }
-        _cookedRuns.MakeNonSparse(runIdx, runs);
+        catch (Exception error) when (reservation.State == ClusterReservation.Ownership.Installing)
+        {
+            reservation.State = ClusterReservation.Ownership.Indeterminate;
+            _context.State.SetFault($"installing cluster reservation at VCN {target.StartVcn}", error);
+            throw;
+        }
+    }
+
+    internal void FaultExposedHole(long vcn, Exception error) =>
+        _context.State.SetFault($"writing a newly mapped initialized sparse hole at VCN {vcn}", error);
+
+    private void MappingChanged(long vcn, long delta)
+    {
+        ++MappingVersion;
+        if ((_attribute.Flags & (AttributeFlags.Sparse | AttributeFlags.Compressed)) != 0)
+        {
+            var primary = (NonResidentAttributeRecord)_attribute.PrimaryRecord;
+            var size = checked(primary.CompressedDataSize + delta * _bytesPerCluster);
+            if (size < 0) throw new IOException("Mapped release exceeds recorded physical size");
+            primary.CompressedDataSize = size;
+            if (delta > 0 && checked(vcn * _bytesPerCluster) < primary.InitializedDataLength)
+                ++InitializedAllocationVersion;
+        }
+        _file.MarkMftRecordDirty();
     }
 
     public async ValueTask<int> AllocateClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
     {
         _context.State.ThrowIfFaulted();
-        if (startVcn + count > _cookedRuns.NextVirtualCluster)
+        cancellationToken.ThrowIfCancellationRequested();
+        var end = checked(startVcn + count);
+        if (startVcn < 0 || count < 0 || end > _cookedRuns.NextVirtualCluster)
         {
             throw new IOException("Attempt to allocate unknown clusters");
         }
@@ -301,44 +365,30 @@ internal sealed class RawClusterStream : ClusterStream
         var runIdx = 0;
 
         var focus = startVcn;
-        while (focus < startVcn + count)
+        while (focus < end)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             runIdx = _cookedRuns.FindDataRun(focus, runIdx);
             var run = _cookedRuns[runIdx];
 
             if (run.IsSparse)
             {
-                if (focus != run.StartVcn)
-                {
-                    _cookedRuns.SplitRun(runIdx, focus);
-                    runIdx++;
-                    run = _cookedRuns[runIdx];
-                }
-
-                var numClusters = Math.Min(startVcn + count - focus, run.Length);
-                if (numClusters != run.Length)
-                {
-                    _cookedRuns.SplitRun(runIdx, focus + numClusters);
-                    run = _cookedRuns[runIdx];
-                }
-
-                long nextCluster = -1;
-                for (var i = runIdx - 1; i >= 0; --i)
-                {
-                    if (!_cookedRuns[i].IsSparse)
-                    {
-                        nextCluster = _cookedRuns[i].StartLcn + _cookedRuns[i].Length;
-                        break;
-                    }
-                }
-
-                var alloced = await _context.ClusterBitmap.AllocateClustersAsync(numClusters, nextCluster, _isMft,
+                run = IsolateSegment(ref runIdx, focus, end, false);
+                var alloced = await _context.ClusterBitmap.AllocateClustersAsync(run.Length, ProposedStart(runIdx), _isMft,
                                                           AllocatedClusterCount, cancellationToken).ConfigureAwait(false);
 
-                StoreAllocatedRuns(runIdx, alloced);
+                try
+                {
+                    StoreAllocatedRuns(runIdx, alloced);
+                }
+                catch (Exception error)
+                {
+                    await _context.ClusterBitmap.CancelReservationAsync(alloced, error).ConfigureAwait(false);
+                    throw;
+                }
 
-                totalAllocated += (int)numClusters;
-                focus += numClusters;
+                totalAllocated += (int)run.Length;
+                focus += run.Length;
             }
             else
             {
@@ -354,10 +404,11 @@ internal sealed class RawClusterStream : ClusterStream
         _context.State.ThrowIfFaulted();
         var runIdx = 0;
 
+        var end = checked(startVcn + count);
         var totalReleased = 0;
 
         var focus = startVcn;
-        while (focus < startVcn + count)
+        while (focus < end)
         {
             runIdx = _cookedRuns.FindDataRun(focus, runIdx);
             var run = _cookedRuns[runIdx];
@@ -368,25 +419,22 @@ internal sealed class RawClusterStream : ClusterStream
             }
             else
             {
-                if (focus != run.StartVcn)
+                run = IsolateSegment(ref runIdx, focus, end, true);
+                using var edit = _context.ClusterBitmap.PrepareRelease(run.StartLcn, checked((int)run.Length));
+                try
                 {
-                    _cookedRuns.SplitRun(runIdx, focus);
-                    runIdx++;
-                    run = _cookedRuns[runIdx];
+                    _cookedRuns.MakeSparse(runIdx);
+                    MappingChanged(run.StartVcn, -run.Length);
+                    _context.ClusterBitmap.CommitRelease(edit);
                 }
-
-                var numClusters = Math.Min(startVcn + count - focus, run.Length);
-                if (numClusters != run.Length)
+                catch (Exception error)
                 {
-                    _cookedRuns.SplitRun(runIdx, focus + numClusters);
-                    run = _cookedRuns[runIdx];
+                    _context.State.SetFault($"detaching VCN {run.StartVcn} from LCN {run.StartLcn}", error);
+                    throw;
                 }
-
-                _context.ClusterBitmap.FreeClusters(new Range<long, long>(run.StartLcn, run.Length));
-                _cookedRuns.MakeSparse(runIdx);
                 totalReleased += (int)run.Length;
 
-                focus += numClusters;
+                focus += run.Length;
             }
         }
 
@@ -396,13 +444,16 @@ internal sealed class RawClusterStream : ClusterStream
     public async ValueTask<int> ReleaseClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
     {
         _context.State.ThrowIfFaulted();
+        cancellationToken.ThrowIfCancellationRequested();
         var runIdx = 0;
 
+        var end = checked(startVcn + count);
         var totalReleased = 0;
 
         var focus = startVcn;
-        while (focus < startVcn + count)
+        while (focus < end)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             runIdx = _cookedRuns.FindDataRun(focus, runIdx);
             var run = _cookedRuns[runIdx];
 
@@ -412,25 +463,23 @@ internal sealed class RawClusterStream : ClusterStream
             }
             else
             {
-                if (focus != run.StartVcn)
+                run = IsolateSegment(ref runIdx, focus, end, true);
+                using var edit = _context.ClusterBitmap.PrepareRelease(run.StartLcn, checked((int)run.Length));
+                cancellationToken.ThrowIfCancellationRequested();
+                try
                 {
-                    _cookedRuns.SplitRun(runIdx, focus);
-                    runIdx++;
-                    run = _cookedRuns[runIdx];
+                    _cookedRuns.MakeSparse(runIdx);
+                    MappingChanged(run.StartVcn, -run.Length);
+                    await _context.ClusterBitmap.CommitReleaseAsync(edit).ConfigureAwait(false);
                 }
-
-                var numClusters = Math.Min(startVcn + count - focus, run.Length);
-                if (numClusters != run.Length)
+                catch (Exception error)
                 {
-                    _cookedRuns.SplitRun(runIdx, focus + numClusters);
-                    run = _cookedRuns[runIdx];
+                    _context.State.SetFault($"detaching VCN {run.StartVcn} from LCN {run.StartLcn}", error);
+                    throw;
                 }
-
-                await _context.ClusterBitmap.FreeClustersAsync(new Range<long, long>(run.StartLcn, run.Length), cancellationToken).ConfigureAwait(false);
-                _cookedRuns.MakeSparse(runIdx);
                 totalReleased += (int)run.Length;
 
-                focus += numClusters;
+                focus += run.Length;
             }
         }
 

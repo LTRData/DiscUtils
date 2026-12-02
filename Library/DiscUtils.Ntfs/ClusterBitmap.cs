@@ -23,7 +23,6 @@
 using DiscUtils.Streams;
 using System;
 using System.Buffers;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,6 +32,7 @@ namespace DiscUtils.Ntfs;
 internal class ClusterBitmap : IDisposable
 {
     private readonly File _file;
+    private readonly NtfsAttribute _allocationMap;
     private bool _fragmentedDiskMode;
 
     private long _nextDataCluster;
@@ -42,10 +42,11 @@ internal class ClusterBitmap : IDisposable
     public ClusterBitmap(File file)
     {
         _file = file;
+        _allocationMap = file.GetAttribute(AttributeType.Data, null);
         Bitmap = new Bitmap(
             _file.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite),
             MathUtilities.Ceil(file.Context.BiosParameterBlock.TotalSectors64,
-                file.Context.BiosParameterBlock.SectorsPerCluster), file.Context.State);
+                file.Context.BiosParameterBlock.SectorsPerCluster), file.Context.State, file.Context.BiosParameterBlock.BytesPerSector);
     }
 
     // Only whole clusters before the backup boot sector belong to this volume.
@@ -115,10 +116,10 @@ internal class ClusterBitmap : IDisposable
     /// <param name="currentAllocation">The number of clusters currently allocated to the file,
     /// before this allocation.</param>
     /// <returns>The list of cluster allocations.</returns>
-    public List<Range<long, long>> AllocateClusters(long count, long proposedStart, bool isMft, long currentAllocation)
+    public ClusterReservation AllocateClusters(long count, long proposedStart, bool isMft, long currentAllocation)
     {
         _file.State.ThrowIfFaulted();
-        var result = new List<Range<long, long>>();
+        var result = new ClusterReservation();
 
         long numFound;
         try
@@ -129,9 +130,9 @@ internal class ClusterBitmap : IDisposable
                 throw new IOException("Out of disk space");
             }
         }
-        catch
+        catch (Exception error)
         {
-            FreeClusters(result);
+            CancelReservation(result, error);
             throw;
         }
 
@@ -147,7 +148,7 @@ internal class ClusterBitmap : IDisposable
     }
 
     private long FindAllocation(long count, long proposedStart, bool isMft, long currentAllocation,
-        List<Range<long, long>> result)
+        ClusterReservation result)
     {
         long numFound = 0;
 
@@ -221,23 +222,25 @@ internal class ClusterBitmap : IDisposable
     /// <param name="currentAllocation">The clusters already allocated before this request.</param>
     /// <param name="cancellationToken"></param>
     /// <returns>The list of cluster allocations.</returns>
-    public async ValueTask<List<Range<long, long>>> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken)
+    public async ValueTask<ClusterReservation> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken)
     {
         _file.State.ThrowIfFaulted();
-        var result = new List<Range<long, long>>();
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = new ClusterReservation();
 
         long numFound;
         try
         {
             numFound = await FindAllocationAsync(count, proposedStart, isMft, currentAllocation, result, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (numFound < count)
             {
                 throw new IOException("Out of disk space");
             }
         }
-        catch
+        catch (Exception error)
         {
-            await FreeClustersAsync(result, CancellationToken.None).ConfigureAwait(false);
+            await CancelReservationAsync(result, error).ConfigureAwait(false);
             throw;
         }
 
@@ -253,7 +256,7 @@ internal class ClusterBitmap : IDisposable
     }
 
     private async ValueTask<long> FindAllocationAsync(long count, long proposedStart, bool isMft, long currentAllocation,
-        List<Range<long, long>> result, CancellationToken cancellationToken)
+        ClusterReservation result, CancellationToken cancellationToken)
     {
         long numFound = 0;
 
@@ -320,54 +323,161 @@ internal class ClusterBitmap : IDisposable
 
     internal void MarkAllocated(long first, long count)
     {
+        // Formatter bootstrap describes known storage, including the bitmap itself.
         _file.State.ThrowIfFaulted();
         Bitmap.MarkPresentRange(first, count);
-
-        _usedClusters += count;
+        _usedClusters = null;
     }
 
-    private async ValueTask MarkAllocatedAsync(long first, long count, CancellationToken cancellationToken)
+    private Bitmap.Edit Prepare(long start, long remaining, bool allocate, Exception recoveryCause = null)
     {
-        await Bitmap.MarkPresentRangeAsync(first, count, cancellationToken).ConfigureAwait(false);
-        _usedClusters += count;
-    }
-
-    internal void FreeClusters(IEnumerable<Range<long, long>> runs)
-    {
-        _file.State.ThrowIfFaulted();
-        foreach (var run in runs)
+        var count = Bitmap.BoundedCount(start, remaining);
+        var lastByte = checked(start + count - 1) / 8;
+        if (lastByte >= _allocationMap.PrimaryRecord.InitializedDataLength ||
+            (_allocationMap.Flags & (AttributeFlags.Sparse | AttributeFlags.Compressed)) != 0)
         {
-            Bitmap.MarkAbsentRange(run.Offset, run.Count);
+            // Growing or materializing the allocation map can itself ask for clusters.
+            // No edit has been submitted. Previously confirmed ranges still have an owner.
+            throw new IOException($"Volume bitmap edit at LCN {start} requires materializing its own storage");
+        }
+        var edit = Bitmap.Prepare(start, count, allocate);
+        if (edit.ExtendTo != 0 || edit.Changed != edit.Count)
+        {
+            edit.Dispose();
+            _usedClusters = null;
+            // The volume allocation map must already describe an eligible cluster.
+            // Extending it recursively while reserving that same storage has no safe owner.
+            var error = new IOException($"Volume bitmap does not support the expected transition at LCN {start}");
+            _file.State.SetFault("volume bitmap ownership", recoveryCause == null ? error : new AggregateException(recoveryCause, error));
+            throw error;
+        }
+        return edit;
+    }
 
-            _usedClusters -= run.Count;
+    internal Bitmap.Edit PrepareRelease(long start, int count) => Prepare(start, count, false);
+
+    internal void CommitRelease(Bitmap.Edit edit, Exception recoveryCause = null)
+    {
+        try
+        {
+            Bitmap.Submit(edit, recoveryCause);
+            _usedClusters -= edit.Count;
+        }
+        catch
+        {
+            _usedClusters = null;
+            throw;
         }
     }
 
-    internal async ValueTask FreeClustersAsync(IEnumerable<Range<long, long>> runs, CancellationToken cancellationToken)
+    internal async ValueTask CommitReleaseAsync(Bitmap.Edit edit, Exception recoveryCause = null)
     {
-        _file.State.ThrowIfFaulted();
-        foreach (var run in runs)
+        try
         {
-            await Bitmap.MarkAbsentRangeAsync(run.Offset, run.Count, cancellationToken).ConfigureAwait(false);
-
-            _usedClusters -= run.Count;
+            await Bitmap.SubmitAsync(edit, recoveryCause).ConfigureAwait(false);
+            _usedClusters -= edit.Count;
+        }
+        catch
+        {
+            _usedClusters = null;
+            throw;
         }
     }
 
-    internal void FreeClusters(Range<long, long> run)
+    private void Reserve(ClusterReservation result, long start, long count)
     {
-        _file.State.ThrowIfFaulted();
-        Bitmap.MarkAbsentRange(run.Offset, run.Count);
-
-        _usedClusters -= run.Count;
+        result.BeginRange(start);
+        while (count > 0)
+        {
+            using var edit = Prepare(start, count, true);
+            Bitmap.Submit(edit);
+            result.Confirm(edit.Count);
+            _usedClusters += edit.Count;
+            start += edit.Count;
+            count -= edit.Count;
+        }
     }
 
-    internal async ValueTask FreeClustersAsync(Range<long, long> run, CancellationToken cancellationToken)
+    private async ValueTask ReserveAsync(ClusterReservation result, long start, long count, CancellationToken token)
     {
-        _file.State.ThrowIfFaulted();
-        await Bitmap.MarkAbsentRangeAsync(run.Offset, run.Count, cancellationToken).ConfigureAwait(false);
+        result.BeginRange(start);
+        while (count > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            using var edit = Prepare(start, count, true);
+            token.ThrowIfCancellationRequested();
+            await Bitmap.SubmitAsync(edit).ConfigureAwait(false);
+            result.Confirm(edit.Count);
+            _usedClusters += edit.Count;
+            start += edit.Count;
+            count -= edit.Count;
+        }
+    }
 
-        _usedClusters -= run.Count;
+    private bool CanCompensate(ClusterReservation reservation)
+    {
+        if (_file.State.IsFaulted)
+        {
+            _usedClusters = null;
+            reservation.State = ClusterReservation.Ownership.Indeterminate;
+            return false;
+        }
+        return reservation.State is ClusterReservation.Ownership.Pending or ClusterReservation.Ownership.Confirmed;
+    }
+
+    internal void CancelReservation(ClusterReservation reservation, Exception original)
+    {
+        if (!CanCompensate(reservation)) return;
+        try
+        {
+            for (var i = 0; i < reservation.Count; i++)
+            {
+                while (reservation.Ranges[i].Count != 0)
+                {
+                    var range = reservation.Ranges[i];
+                    using var edit = Prepare(range.Offset, range.Count, false, original);
+                    CommitRelease(edit, original);
+                    reservation.ReleasedPrefix(i, edit.Count);
+                }
+            }
+            reservation.State = ClusterReservation.Ownership.Released;
+        }
+        catch (Exception cleanup)
+        {
+            throw FailedCleanup(reservation, original, cleanup);
+        }
+    }
+
+    internal async ValueTask CancelReservationAsync(ClusterReservation reservation, Exception original)
+    {
+        if (!CanCompensate(reservation)) return;
+        try
+        {
+            for (var i = 0; i < reservation.Count; i++)
+            {
+                while (reservation.Ranges[i].Count != 0)
+                {
+                    var range = reservation.Ranges[i];
+                    using var edit = Prepare(range.Offset, range.Count, false, original);
+                    await CommitReleaseAsync(edit, original).ConfigureAwait(false);
+                    reservation.ReleasedPrefix(i, edit.Count);
+                }
+            }
+            reservation.State = ClusterReservation.Ownership.Released;
+        }
+        catch (Exception cleanup)
+        {
+            throw FailedCleanup(reservation, original, cleanup);
+        }
+    }
+
+    private AggregateException FailedCleanup(ClusterReservation reservation, Exception original, Exception cleanup)
+    {
+        var failure = new AggregateException("Unable to release known NTFS cluster reservations", original, cleanup);
+        reservation.State = ClusterReservation.Ownership.Indeterminate;
+        _usedClusters = null;
+        _file.State.SetFault("allocation compensation", failure);
+        return failure;
     }
 
     /// <summary>
@@ -389,7 +499,7 @@ internal class ClusterBitmap : IDisposable
         }
     }
 
-    private long ExtendRun(long count, List<Range<long, long>> result, long start, long end)
+    private long ExtendRun(long count, ClusterReservation result, long start, long end)
     {
         var focusCluster = start;
         while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
@@ -401,19 +511,18 @@ internal class ClusterBitmap : IDisposable
 
         if (numFound > 0)
         {
-            MarkAllocated(start, numFound);
-
-            result.Add(new Range<long, long>(start, numFound));
+            Reserve(result, start, numFound);
         }
 
         return numFound;
     }
 
-    private async ValueTask<long> ExtendRunAsync(long count, List<Range<long, long>> result, long start, long end, CancellationToken cancellationToken)
+    private async ValueTask<long> ExtendRunAsync(long count, ClusterReservation result, long start, long end, CancellationToken cancellationToken)
     {
         var focusCluster = start;
         while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ++focusCluster;
         }
 
@@ -421,9 +530,7 @@ internal class ClusterBitmap : IDisposable
 
         if (numFound > 0)
         {
-            await MarkAllocatedAsync(start, numFound, cancellationToken).ConfigureAwait(false);
-
-            result.Add(new Range<long, long>(start, numFound));
+            await ReserveAsync(result, start, numFound, cancellationToken).ConfigureAwait(false);
         }
 
         return numFound;
@@ -440,7 +547,7 @@ internal class ClusterBitmap : IDisposable
     /// <param name="contiguous">Indicates if contiguous clusters are required.</param>
     /// <param name="headroom">Indicates how many clusters to skip before next allocation, to prevent fragmentation.</param>
     /// <returns>The number of clusters found in the range.</returns>
-    private long FindClusters(long count, List<Range<long, long>> result, long start, long end, bool isMft,
+    private long FindClusters(long count, ClusterReservation result, long start, long end, bool isMft,
                               bool contiguous, long headroom)
     {
         long numFound = 0;
@@ -477,9 +584,7 @@ internal class ClusterBitmap : IDisposable
 
                 if (!contiguous || focusCluster - runStart == count - numFound)
                 {
-                    MarkAllocated(runStart, focusCluster - runStart);
-
-                    result.Add(new Range<long, long>(runStart, focusCluster - runStart));
+                    Reserve(result, runStart, focusCluster - runStart);
                     numFound += focusCluster - runStart;
                 }
             }
@@ -516,7 +621,7 @@ internal class ClusterBitmap : IDisposable
     /// <param name="headroom">Indicates how many clusters to skip before next allocation, to prevent fragmentation.</param>
     /// <param name="cancellationToken"></param>
     /// <returns>The number of clusters found in the range.</returns>
-    private async ValueTask<long> FindClustersAsync(long count, List<Range<long, long>> result, long start, long end, bool isMft,
+    private async ValueTask<long> FindClustersAsync(long count, ClusterReservation result, long start, long end, bool isMft,
                               bool contiguous, long headroom, CancellationToken cancellationToken)
     {
         long numFound = 0;
@@ -539,6 +644,7 @@ internal class ClusterBitmap : IDisposable
         long numInspected = 0;
         while (numFound < count && focusCluster >= start && numInspected < end - start)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!Bitmap.IsPresent(focusCluster))
             {
                 // Start of a run...
@@ -547,15 +653,14 @@ internal class ClusterBitmap : IDisposable
 
                 while (focusCluster < end && focusCluster - runStart < count - numFound && !Bitmap.IsPresent(focusCluster))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     ++focusCluster;
                     ++numInspected;
                 }
 
                 if (!contiguous || focusCluster - runStart == count - numFound)
                 {
-                    await MarkAllocatedAsync(runStart, focusCluster - runStart, cancellationToken).ConfigureAwait(false);
-
-                    result.Add(new Range<long, long>(runStart, focusCluster - runStart));
+                    await ReserveAsync(result, runStart, focusCluster - runStart, cancellationToken).ConfigureAwait(false);
                     numFound += focusCluster - runStart;
                 }
             }

@@ -72,7 +72,13 @@ internal sealed class CompressedClusterStream : ClusterStream
         return _rawStream.ExpandToClustersAsync(MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize), extent, false, cancellationToken);
     }
 
-    public override void TruncateToClusters(long numVirtualClusters)
+    public override void TruncateToClusters(long numVirtualClusters) =>
+        _rawStream.TruncateToClusters(RetainedCoverage(numVirtualClusters));
+
+    public override ValueTask TruncateToClustersAsync(long numVirtualClusters, CancellationToken cancellationToken) =>
+        _rawStream.TruncateToClustersAsync(RetainedCoverage(numVirtualClusters), cancellationToken);
+
+    private long RetainedCoverage(long numVirtualClusters)
     {
         if (_cacheBufferVcn >= CompressionStart(numVirtualClusters))
         {
@@ -81,7 +87,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
         // A sparse suffix distinguishes a compressed unit from a raw one. Keep the final
         // unit intact. InitializedDataLength bounds reads and gap initialization on regrowth.
-        _rawStream.TruncateToClusters(MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize));
+        return MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize);
     }
 
     public override void ReadClusters(long startVcn, int count, byte[] buffer, int offset)
@@ -292,7 +298,16 @@ internal sealed class CompressedClusterStream : ClusterStream
             {
                 // Aligned - so it's a sparse compression unit...
                 InvalidateCache(focusVcn);
-                totalReleased += _rawStream.ReleaseClusters(focusVcn, _attr.CompressionUnitSize);
+                var version = _rawStream.MappingVersion;
+                try
+                {
+                    totalReleased += _rawStream.ReleaseClusters(focusVcn, _attr.CompressionUnitSize);
+                }
+                catch (Exception error) when (version != _rawStream.MappingVersion)
+                {
+                    _context.State.SetFault($"releasing compressed unit at VCN {focusVcn}", error);
+                    throw;
+                }
                 totalCleared += _attr.CompressionUnitSize;
             }
             else
@@ -320,7 +335,16 @@ internal sealed class CompressedClusterStream : ClusterStream
             {
                 // Aligned - so it's a sparse compression unit...
                 InvalidateCache(focusVcn);
-                totalReleased += await _rawStream.ReleaseClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
+                var version = _rawStream.MappingVersion;
+                try
+                {
+                    totalReleased += await _rawStream.ReleaseClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (version != _rawStream.MappingVersion)
+                {
+                    _context.State.SetFault($"releasing compressed unit at VCN {focusVcn}", error);
+                    throw;
+                }
                 totalCleared += _attr.CompressionUnitSize;
             }
             else
@@ -402,26 +426,38 @@ internal sealed class CompressedClusterStream : ClusterStream
 
         var result = compressor.TryCompress(buffer[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
-        if (result == CompressionResult.AllZeros)
+        var version = _rawStream.MappingVersion;
+        bool submittingPayload = false;
+        try
         {
-            totalAllocated -= _rawStream.ReleaseClusters(focusVcn, count);
-        }
-        else if (result == CompressionResult.Compressed &&
-                 _attr.CompressionUnitSize * _bytesPerCluster - compressedLength > _bytesPerCluster)
-        {
-            var compClusters = MathUtilities.Ceil(compressedLength, _bytesPerCluster);
-            totalAllocated += _rawStream.AllocateClusters(focusVcn, compClusters);
-            totalAllocated += _rawStream.WriteClusters(focusVcn, compClusters, _ioBuffer, 0);
-            totalAllocated -= _rawStream.ReleaseClusters(focusVcn + compClusters,
-                _attr.CompressionUnitSize - compClusters);
-        }
-        else
-        {
-            totalAllocated += _rawStream.AllocateClusters(focusVcn, _attr.CompressionUnitSize);
-            totalAllocated += _rawStream.WriteClusters(focusVcn, _attr.CompressionUnitSize, buffer);
-        }
+            if (result == CompressionResult.AllZeros)
+            {
+                totalAllocated -= _rawStream.ReleaseClusters(focusVcn, count);
+            }
+            else if (result == CompressionResult.Compressed &&
+                     _attr.CompressionUnitSize * _bytesPerCluster - compressedLength > _bytesPerCluster)
+            {
+                var compClusters = MathUtilities.Ceil(compressedLength, _bytesPerCluster);
+                totalAllocated += _rawStream.AllocateClusters(focusVcn, compClusters);
+                submittingPayload = true;
+                totalAllocated += _rawStream.WriteClusters(focusVcn, compClusters, _ioBuffer, 0);
+                totalAllocated -= _rawStream.ReleaseClusters(focusVcn + compClusters,
+                    _attr.CompressionUnitSize - compClusters);
+            }
+            else
+            {
+                totalAllocated += _rawStream.AllocateClusters(focusVcn, _attr.CompressionUnitSize);
+                submittingPayload = true;
+                totalAllocated += _rawStream.WriteClusters(focusVcn, _attr.CompressionUnitSize, buffer);
+            }
 
-        return totalAllocated;
+            return totalAllocated;
+        }
+        catch (Exception error) when (submittingPayload || version != _rawStream.MappingVersion)
+        {
+            _context.State.SetFault($"changing compressed representation at VCN {focusVcn}", error);
+            throw;
+        }
     }
 
     private async ValueTask<int> CompressAndWriteClustersAsync(long focusVcn, int count, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
@@ -434,26 +470,40 @@ internal sealed class CompressedClusterStream : ClusterStream
 
         var result = compressor.TryCompress(buffer.Span[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
-        if (result == CompressionResult.AllZeros)
+        var version = _rawStream.MappingVersion;
+        bool submittingPayload = false;
+        try
         {
-            totalAllocated -= await _rawStream.ReleaseClustersAsync(focusVcn, count, cancellationToken).ConfigureAwait(false);
-        }
-        else if (result == CompressionResult.Compressed &&
-                 _attr.CompressionUnitSize * _bytesPerCluster - compressedLength > _bytesPerCluster)
-        {
-            var compClusters = MathUtilities.Ceil(compressedLength, _bytesPerCluster);
-            totalAllocated += await _rawStream.AllocateClustersAsync(focusVcn, compClusters, cancellationToken).ConfigureAwait(false);
-            totalAllocated += await _rawStream.WriteClustersAsync(focusVcn, compClusters, _ioBuffer, cancellationToken).ConfigureAwait(false);
-            totalAllocated -= await _rawStream.ReleaseClustersAsync(focusVcn + compClusters,
-                _attr.CompressionUnitSize - compClusters, cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            totalAllocated += await _rawStream.AllocateClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
-            totalAllocated += await _rawStream.WriteClustersAsync(focusVcn, _attr.CompressionUnitSize, buffer, cancellationToken).ConfigureAwait(false);
-        }
+            if (result == CompressionResult.AllZeros)
+            {
+                totalAllocated -= await _rawStream.ReleaseClustersAsync(focusVcn, count, cancellationToken).ConfigureAwait(false);
+            }
+            else if (result == CompressionResult.Compressed &&
+                     _attr.CompressionUnitSize * _bytesPerCluster - compressedLength > _bytesPerCluster)
+            {
+                var compClusters = MathUtilities.Ceil(compressedLength, _bytesPerCluster);
+                totalAllocated += await _rawStream.AllocateClustersAsync(focusVcn, compClusters, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                submittingPayload = true;
+                totalAllocated += await _rawStream.WriteClustersAsync(focusVcn, compClusters, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                totalAllocated -= await _rawStream.ReleaseClustersAsync(focusVcn + compClusters,
+                    _attr.CompressionUnitSize - compClusters, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                totalAllocated += await _rawStream.AllocateClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                submittingPayload = true;
+                totalAllocated += await _rawStream.WriteClustersAsync(focusVcn, _attr.CompressionUnitSize, buffer, cancellationToken).ConfigureAwait(false);
+            }
 
-        return totalAllocated;
+            return totalAllocated;
+        }
+        catch (Exception error) when (submittingPayload || version != _rawStream.MappingVersion)
+        {
+            _context.State.SetFault($"changing compressed representation at VCN {focusVcn}", error);
+            throw;
+        }
     }
 
     private void InvalidateCache(long cuStart)

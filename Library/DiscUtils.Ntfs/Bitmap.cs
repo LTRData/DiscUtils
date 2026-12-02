@@ -38,10 +38,12 @@ internal sealed class Bitmap : IDisposable
     private readonly Stream _stream;
 
     private readonly NtfsMountState _state;
+    private readonly int _bytesPerEdit;
 
-    public Bitmap(Stream stream, long maxIndex, NtfsMountState state = null)
+    public Bitmap(Stream stream, long maxIndex, NtfsMountState state = null, int bytesPerEdit = 512)
     {
         _state = state;
+        _bytesPerEdit = bytesPerEdit;
         _stream = stream;
         _maxIndex = maxIndex;
         _bitmap = new BlockCacheStream(SparseStream.FromStream(stream, Ownership.None), Ownership.None);
@@ -74,122 +76,21 @@ internal sealed class Bitmap : IDisposable
         return (GetByte(byteIdx) & mask) != 0;
     }
 
-    public void MarkPresent(long index)
-    {
-        _state?.ThrowIfFaulted();
-        var byteIdx = index / 8;
-        var mask = (byte)(1 << (byte)(index & 0x7));
+    public void MarkPresent(long index) => ChangeRange(index, 1, true);
 
-        if (byteIdx >= _bitmap.Length)
-        {
-            _bitmap.Position = MathUtilities.RoundUp(byteIdx + 1, 8) - 1;
-            _bitmap.WriteByte(0);
-        }
+    public void MarkPresentRange(long index, long count) => ChangeRange(index, count, true);
 
-        SetByte(byteIdx, (byte)(GetByte(byteIdx) | mask));
-    }
-
-    public void MarkPresentRange(long index, long count)
-    {
-        _state?.ThrowIfFaulted();
-        if (count <= 0)
-        {
-            return;
-        }
-
-        var firstByte = index / 8;
-        var lastByte = (index + count - 1) / 8;
-
-        if (lastByte >= _bitmap.Length)
-        {
-            _bitmap.Position = MathUtilities.RoundUp(lastByte + 1, 8) - 1;
-            _bitmap.WriteByte(0);
-        }
-
-        var bufferSize = (int)(lastByte - firstByte + 1);
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-        try
-        {
-            Array.Clear(buffer, 0, bufferSize);
-
-            buffer[0] = GetByte(firstByte);
-
-            if (bufferSize != 1)
-            {
-                buffer[bufferSize - 1] = GetByte(lastByte);
-            }
-
-            for (var i = index; i < index + count; ++i)
-            {
-                var byteIdx = i / 8 - firstByte;
-                var mask = (byte)(1 << (byte)(i & 0x7));
-
-                buffer[byteIdx] |= mask;
-            }
-
-            SetBytes(firstByte, buffer, 0, bufferSize);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    public async ValueTask MarkPresentRangeAsync(long index, long count, CancellationToken cancellationToken)
-    {
-        _state?.ThrowIfFaulted();
-        if (count <= 0)
-        {
-            return;
-        }
-
-        var firstByte = index / 8;
-        var lastByte = (index + count - 1) / 8;
-
-        if (lastByte >= _bitmap.Length)
-        {
-            _bitmap.Position = MathUtilities.RoundUp(lastByte + 1, 8) - 1;
-            _bitmap.WriteByte(0);
-        }
-
-        var bufferSize = (int)(lastByte - firstByte + 1);
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-        try
-        {
-            Array.Clear(buffer, 0, bufferSize);
-
-            buffer[0] = GetByte(firstByte);
-
-            if (bufferSize != 1)
-            {
-                buffer[bufferSize - 1] = GetByte(lastByte);
-            }
-
-            for (var i = index; i < index + count; ++i)
-            {
-                var byteIdx = i / 8 - firstByte;
-                var mask = (byte)(1 << (byte)(i & 0x7));
-
-                buffer[byteIdx] |= mask;
-            }
-
-            await SetBytesAsync(firstByte, buffer.AsMemory(0, bufferSize), cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
+    public ValueTask MarkPresentRangeAsync(long index, long count, CancellationToken cancellationToken) =>
+        ChangeRangeAsync(index, count, true, cancellationToken);
 
     public void MarkAbsent(long index)
     {
         _state?.ThrowIfFaulted();
         var byteIdx = index / 8;
-        var mask = (byte)(1 << (byte)(index & 0x7));
 
         if (byteIdx < _stream.Length)
         {
-            SetByte(byteIdx, (byte)(GetByte(byteIdx) & ~mask));
+            ChangeRange(index, 1, false);
         }
 
         if (index < _nextAvailable)
@@ -198,98 +99,143 @@ internal sealed class Bitmap : IDisposable
         }
     }
 
-    internal void MarkAbsentRange(long index, long count)
+    internal void MarkAbsentRange(long index, long count) => ChangeRange(index, count, false);
+
+    internal ValueTask MarkAbsentRangeAsync(long index, long count, CancellationToken cancellationToken) =>
+        ChangeRangeAsync(index, count, false, cancellationToken);
+
+    internal int BoundedCount(long index, long count)
+    {
+        long bitsPerSector = checked(_bytesPerEdit * 8);
+        return (int)Math.Min(count, bitsPerSector - index % bitsPerSector);
+    }
+
+    private void ChangeRange(long index, long count, bool present)
     {
         _state?.ThrowIfFaulted();
-        if (count <= 0)
+        var end = checked(index + count);
+        while (index < end)
         {
-            return;
-        }
-
-        var firstByte = index / 8;
-        var lastByte = (index + count - 1) / 8;
-        if (lastByte >= _bitmap.Length)
-        {
-            _bitmap.Position = MathUtilities.RoundUp(lastByte + 1, 8) - 1;
-            _bitmap.WriteByte(0);
-        }
-
-        var bufferLength = (int)(lastByte - firstByte + 1);
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferLength);
-        try
-        {
-            buffer[0] = GetByte(firstByte);
-            if (bufferLength != 1)
-            {
-                buffer[bufferLength - 1] = GetByte(lastByte);
-            }
-
-            for (var i = index; i < index + count; ++i)
-            {
-                var byteIdx = i / 8 - firstByte;
-                var mask = (byte)(1 << (byte)(i & 0x7));
-
-                buffer[byteIdx] &= unchecked((byte)~mask);
-            }
-
-            SetBytes(firstByte, buffer, 0, bufferLength);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-
-        if (index < _nextAvailable)
-        {
-            _nextAvailable = index;
+            using var edit = Prepare(index, BoundedCount(index, end - index), present);
+            Submit(edit);
+            index += edit.Count;
         }
     }
 
-    internal async ValueTask MarkAbsentRangeAsync(long index, long count, CancellationToken cancellationToken)
+    private async ValueTask ChangeRangeAsync(long index, long count, bool present, CancellationToken token)
     {
         _state?.ThrowIfFaulted();
-        if (count <= 0)
+        token.ThrowIfCancellationRequested();
+        var end = checked(index + count);
+        while (index < end)
         {
-            return;
+            token.ThrowIfCancellationRequested();
+            using var edit = Prepare(index, BoundedCount(index, end - index), present);
+            token.ThrowIfCancellationRequested();
+            await SubmitAsync(edit).ConfigureAwait(false);
+            index += edit.Count;
         }
+    }
 
-        var firstByte = index / 8;
-        var lastByte = (index + count - 1) / 8;
-        if (lastByte >= _bitmap.Length)
-        {
-            _bitmap.Position = MathUtilities.RoundUp(lastByte + 1, 8) - 1;
-            _bitmap.WriteByte(0);
-        }
+    internal readonly struct Edit(long index, int count, bool present, byte[] bytes, int length, int changed, long extendTo) : IDisposable
+    {
+        internal readonly long Index = index;
+        internal readonly int Count = count;
+        internal readonly bool Present = present;
+        internal readonly byte[] Bytes = bytes;
+        internal readonly int Length = length;
+        internal readonly int Changed = changed;
+        internal readonly long ExtendTo = extendTo;
+        public void Dispose() => ArrayPool<byte>.Shared.Return(Bytes);
+    }
 
-        var bufferLength = (int)(lastByte - firstByte + 1);
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferLength);
+    // Snapshot one logical bitmap sector at most. Preserve both bordering bytes.
+    internal Edit Prepare(long index, int count, bool present)
+    {
+        _state?.ThrowIfFaulted();
+        if (index < 0 || count <= 0 || BoundedCount(index, count) != count)
+            throw new ArgumentOutOfRangeException(nameof(count));
+
+        var end = checked(index + count);
+        long first = index / 8, last = (end - 1) / 8;
+        var length = checked((int)(last - first + 1));
+        var existing = _bitmap.Length;
+        var bytes = ArrayPool<byte>.Shared.Rent(length);
         try
         {
-            buffer[0] = GetByte(firstByte);
-            if (bufferLength != 1)
+            int stored = (int)Math.Max(0, Math.Min(existing - first, length));
+            if (stored > 0)
             {
-                buffer[bufferLength - 1] = GetByte(lastByte);
+                _bitmap.Position = first;
+                _bitmap.ReadExactly(bytes, 0, stored);
             }
-
-            for (var i = index; i < index + count; ++i)
+            Array.Clear(bytes, stored, length - stored);
+            var changed = 0;
+            for (var i = 0; i < length; ++i)
             {
-                var byteIdx = i / 8 - firstByte;
-                var mask = (byte)(1 << (byte)(i & 0x7));
-
-                buffer[byteIdx] &= (byte)~mask;
+                int mask = 255;
+                if (i == 0) mask &= 255 << (int)(index & 7);
+                if (i == length - 1) mask &= 255 >> (int)((8 - (end & 7)) & 7);
+                int old = bytes[i];
+                bytes[i] = (byte)(present ? old | mask : old & ~mask);
+                changed += BitCounter.Count((byte)(old ^ bytes[i]));
             }
-
-            await SetBytesAsync(firstByte, buffer.AsMemory(0, bufferLength), cancellationToken).ConfigureAwait(false);
+            return new(index, count, present, bytes, length, changed,
+                last >= existing ? MathUtilities.RoundUp(last + 1, 8) : 0);
         }
-        finally
+        catch
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(bytes);
+            throw;
         }
+    }
 
-        if (index < _nextAvailable)
+    private void PositionForEdit(Edit edit)
+    {
+        if (edit.ExtendTo != 0)
         {
-            _nextAvailable = index;
+            _bitmap.Position = edit.ExtendTo - 1;
+            _bitmap.WriteByte(0);
         }
+        _bitmap.Position = edit.Index / 8;
+    }
+
+    internal void Submit(Edit edit, Exception recoveryCause = null)
+    {
+        try
+        {
+            PositionForEdit(edit);
+            _bitmap.Write(edit.Bytes, 0, edit.Length);
+            _bitmap.Flush();
+            if (!edit.Present) _nextAvailable = Math.Min(_nextAvailable, edit.Index);
+        }
+        catch (Exception error)
+        {
+            ReportUncertain(edit, error, recoveryCause);
+            throw;
+        }
+    }
+
+    internal async ValueTask SubmitAsync(Edit edit, Exception recoveryCause = null)
+    {
+        try
+        {
+            PositionForEdit(edit);
+            await _bitmap.WriteAsync(edit.Bytes.AsMemory(0, edit.Length), CancellationToken.None).ConfigureAwait(false);
+            await _bitmap.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!edit.Present) _nextAvailable = Math.Min(_nextAvailable, edit.Index);
+        }
+        catch (Exception error)
+        {
+            ReportUncertain(edit, error, recoveryCause);
+            throw;
+        }
+    }
+
+    private void ReportUncertain(Edit edit, Exception error, Exception recoveryCause)
+    {
+        _state?.SetFault($"bitmap {(edit.Present ? "reservation" : "release")} [{edit.Index}, {edit.Index + edit.Count})",
+            recoveryCause == null ? error : new AggregateException(recoveryCause, error));
     }
 
     internal long AllocateFirstAvailable(long minValue)
@@ -372,26 +318,5 @@ internal sealed class Bitmap : IDisposable
 
         _bitmap.Position = index;
         return _bitmap.ReadAsync(buffer, cancellationToken);
-    }
-
-    private void SetByte(long index, byte value)
-    {
-        _bitmap.Position = index;
-        _bitmap.WriteByte(value);
-        _bitmap.Flush();
-    }
-
-    private void SetBytes(long index, byte[] buffer, int offset, int count)
-    {
-        _bitmap.Position = index;
-        _bitmap.Write(buffer, offset, count);
-        _bitmap.Flush();
-    }
-
-    private async ValueTask SetBytesAsync(long index, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
-    {
-        _bitmap.Position = index;
-        await _bitmap.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
-        await _bitmap.FlushAsync(cancellationToken);
     }
 }

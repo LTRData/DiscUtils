@@ -42,6 +42,8 @@ internal abstract class ClusterStream
 
     public abstract void TruncateToClusters(long numVirtualClusters);
 
+    public abstract ValueTask TruncateToClustersAsync(long numVirtualClusters, CancellationToken cancellationToken);
+
     public abstract void ReadClusters(long startVcn, int count, byte[] buffer, int offset);
 
     public abstract int WriteClusters(long startVcn, int count, byte[] buffer, int offset);

@@ -423,9 +423,18 @@ internal class File
 
             MftRecordIsDirty = false;
 
-            foreach (var record in _records)
+            try
             {
-                _mft.WriteRecord(record);
+                foreach (var record in _records)
+                {
+                    _mft.WriteRecord(record);
+                }
+            }
+            catch
+            {
+                // In-memory records remain complete. Preserve the whole set for a publication retry.
+                MftRecordIsDirty = true;
+                throw;
             }
         }
     }
@@ -799,18 +808,7 @@ internal class File
             throw new InvalidOperationException("Attribute is already non-resident");
         }
 
-        var id = _records[0].CreateNonResidentAttribute(attr.Type, attr.Name, attr.Flags);
-        var newAttrRecord = _records[0].GetAttribute(id);
-
-        IBuffer attrBuffer = attr.GetDataBuffer();
-        var tempData = attrBuffer.ReadExactly(0, (int)Math.Min(maxData, attrBuffer.Capacity));
-
-        RemoveAttributeExtents(attr);
-        attr.SetExtent(_records[0].Reference, newAttrRecord);
-
-        attr.GetDataBuffer().Write(0, tempData, 0, tempData.Length);
-
-        UpdateAttributeList();
+        ChangeResidency(attr, maxData, false);
     }
 
     internal void FreshenFileName(FileNameRecord fileName, bool updateMftRecord)
@@ -978,52 +976,44 @@ internal class File
             }
         }
 
-        var newAttr = targetAttr.Split(splitIndex);
+        var reference = new AttributeReference(record.Reference, targetAttr.AttributeId);
+        var owner = _attributes.FirstOrDefault(attr => attr.Extents.ContainsKey(reference))
+            ?? throw new IOException($"Cannot locate the owner of attribute extent {reference}");
 
-        // Find a home for the new attribute record
-        FileRecord newAttrHome = null;
-        foreach (var targetRecord in _records)
+        try
         {
-            if (!targetRecord.IsMftRecord && _mft.RecordSize - targetRecord.Size >= newAttr.Size)
+            var newAttr = targetAttr.Split(splitIndex);
+
+            // Find a home for the new attribute record
+            FileRecord newAttrHome = null;
+            foreach (var targetRecord in _records)
             {
-                targetRecord.AddAttribute(newAttr);
-                newAttrHome = targetRecord;
-                break;
-            }
-        }
-
-        if (newAttrHome == null)
-        {
-            newAttrHome = _mft.AllocateRecord(_records[0].Flags & ~FileRecordFlags.InUse, record.IsMftRecord);
-            newAttrHome.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
-            _records.Add(newAttrHome);
-            newAttrHome.AddAttribute(newAttr);
-        }
-
-        // Add the new attribute record as an extent on the attribute it split from
-        var added = false;
-        foreach (var attr in _attributes)
-        {
-            foreach (var existingRecord in attr.Extents)
-            {
-                if (existingRecord.Key.File == record.Reference &&
-                    existingRecord.Key.AttributeId == targetAttr.AttributeId)
+                if (!targetRecord.IsMftRecord && _mft.RecordSize - targetRecord.Size >= newAttr.Size)
                 {
-                    attr.AddExtent(newAttrHome.Reference, newAttr);
-                    added = true;
+                    targetRecord.AddAttribute(newAttr);
+                    newAttrHome = targetRecord;
                     break;
                 }
             }
 
-            if (added)
+            if (newAttrHome == null)
             {
-                break;
+                newAttrHome = _mft.AllocateRecord(_records[0].Flags & ~FileRecordFlags.InUse, record.IsMftRecord);
+                newAttrHome.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
+                _records.Add(newAttrHome);
+                newAttrHome.AddAttribute(newAttr);
             }
+
+            owner.AddExtent(newAttrHome.Reference, newAttr);
+            UpdateAttributeList();
+
+            return true;
         }
-
-        UpdateAttributeList();
-
-        return true;
+        catch (Exception error)
+        {
+            _context.State.SetFault($"splitting attribute {targetAttr.AttributeId} on MFT record {IndexInMft}", error);
+            throw;
+        }
     }
 
     private bool ExpelAttribute(FileRecord record)
@@ -1088,17 +1078,25 @@ internal class File
     {
         var oldRef = new AttributeReference(record.Reference, attrRec.AttributeId);
 
-        record.RemoveAttribute(attrRec.AttributeId);
-        targetRecord.AddAttribute(attrRec);
-
-        var newRef = new AttributeReference(targetRecord.Reference, attrRec.AttributeId);
-
-        foreach (var attr in _attributes)
+        try
         {
-            attr.ReplaceExtent(oldRef, newRef, attrRec);
-        }
+            record.RemoveAttribute(attrRec.AttributeId);
+            targetRecord.AddAttribute(attrRec);
 
-        UpdateAttributeList();
+            var newRef = new AttributeReference(targetRecord.Reference, attrRec.AttributeId);
+
+            foreach (var attr in _attributes)
+            {
+                attr.ReplaceExtent(oldRef, newRef, attrRec);
+            }
+
+            UpdateAttributeList();
+        }
+        catch (Exception error)
+        {
+            _context.State.SetFault($"moving attribute {oldRef} between MFT records", error);
+            throw;
+        }
     }
 
     private void CreateAttributeList()
@@ -1245,19 +1243,31 @@ internal class File
             throw new InvalidOperationException("Attribute is already resident");
         }
 
-        var id = _records[0].CreateAttribute(attr.Type, attr.Name,
-            _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags);
-        var newAttrRecord = _records[0].GetAttribute(id);
+        ChangeResidency(attr, maxData, true);
+    }
 
-        IBuffer attrBuffer = attr.GetDataBuffer();
-        var tempData = attrBuffer.ReadExactly(0, (int)Math.Min(maxData, attrBuffer.Capacity));
-
-        RemoveAttributeExtents(attr);
-        attr.SetExtent(_records[0].Reference, newAttrRecord);
-
-        attr.GetDataBuffer().Write(0, tempData, 0, tempData.Length);
-
-        UpdateAttributeList();
+    private void ChangeResidency(NtfsAttribute attr, int maxData, bool resident)
+    {
+        IBuffer source = attr.GetDataBuffer();
+        var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));
+        // From record creation through rebuilding the attribute list, the original
+        // representation may already be detached. A retry cannot reconstruct it.
+        try
+        {
+            var id = resident
+                ? _records[0].CreateAttribute(attr.Type, attr.Name, _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags)
+                : _records[0].CreateNonResidentAttribute(attr.Type, attr.Name, attr.Flags);
+            var replacement = _records[0].GetAttribute(id);
+            RemoveAttributeExtents(attr);
+            attr.SetExtent(_records[0].Reference, replacement);
+            attr.GetDataBuffer().Write(0, data, 0, data.Length);
+            UpdateAttributeList();
+        }
+        catch (Exception error)
+        {
+            _context.State.SetFault($"changing residency of attribute {attr.Id} on MFT record {IndexInMft}", error);
+            throw;
+        }
     }
 
     private FileRecord GetFileRecord(FileRecordReference fileReference)

@@ -93,7 +93,12 @@ public class CookedDataRunsTest
         runs.Append(second.DataRuns, second);
         runs.Append(third.DataRuns, third);
 
-        runs.MakeNonSparse(index, new[] { new DataRun(atStart ? 160 : 40, 1, false), new DataRun(-10, 2, false) });
+        var reservation = new ClusterReservation();
+        reservation.BeginRange(160);
+        reservation.Confirm(1);
+        reservation.BeginRange(150);
+        reservation.Confirm(2);
+        runs.MakeNonSparse(index, reservation);
 
         Assert.Equal(160, runs[index].StartLcn);
         Assert.Equal(150, runs[index + 1].StartLcn);
