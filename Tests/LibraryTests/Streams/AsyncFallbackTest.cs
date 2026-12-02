@@ -94,13 +94,39 @@ public class AsyncFallbackTest
         Assert.Empty(buffer.AllocatedChunks);
         Assert.Throws<ArgumentOutOfRangeException>(() => stream.Clear(-1));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => stream.ClearAsync(-1, new(true)).AsTask());
-        Assert.ThrowsAny<ArgumentException>(() => stream.Write(new byte[1], 1, int.MaxValue));
+        Assert.ThrowsAny<ArgumentException>(() => stream.Write(new byte[1], int.MaxValue, 1));
         using var reader = new BufferStream(buffer, FileAccess.Read);
         Assert.Throws<IOException>(() => reader.Write([], 0, 0));
         Assert.Throws<IOException>(() => reader.Clear(0));
         Assert.Throws<IOException>(() => reader.SetLength(2048));
+        await Assert.ThrowsAsync<IOException>(() => reader.WriteAsync(ReadOnlyMemory<byte>.Empty, new(true)).AsTask());
+        await Assert.ThrowsAsync<IOException>(() => reader.ClearAsync(0, new(true)).AsTask());
+        reader.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => reader.ReadAsync(Memory<byte>.Empty, new(true)).AsTask());
         Assert.Equal(0, buffer.Capacity);
     }
+
+#if !NETSTANDARD2_1_OR_GREATER && !NETCOREAPP
+    [Fact]
+    public async Task LegacyStreamBridgeStopsBeforeTheArrayOverload()
+    {
+        using Stream stream = new RejectArrays();
+        var token = new CancellationToken(true);
+        var bytes = new byte[] { 95 };
+        await Canceled(stream.ReadAsync(bytes.AsMemory(), token).AsTask(), token);
+        await Canceled(stream.WriteAsync(bytes.AsMemory(), token).AsTask(), token);
+        Assert.Equal(0, stream.Position);
+        Assert.Equal(95, bytes[0]);
+    }
+
+    private sealed class RejectArrays : MemoryStream
+    {
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+            throw new InvalidOperationException("Unexpected legacy read");
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+            throw new InvalidOperationException("Unexpected legacy write");
+    }
+#endif
 
     private static async Task Canceled(Task task, CancellationToken token)
     {

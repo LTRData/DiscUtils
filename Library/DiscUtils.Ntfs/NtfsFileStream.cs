@@ -179,6 +179,7 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
+        AssertReadable();
         using (NtfsTransaction.Begin(_file.Context))
         {
             return BaseStream.Read(buffer, offset, count);
@@ -189,6 +190,7 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
+        AssertReadable();
         using (NtfsTransaction.Begin(_file.Context))
         {
             return BaseStream.Read(buffer);
@@ -199,6 +201,8 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
+        AssertReadable();
+        cancellationToken.ThrowIfCancellationRequested();
         using (NtfsTransaction.Begin(_file.Context))
         {
             return await BaseStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
@@ -217,6 +221,12 @@ internal sealed class NtfsFileStream : SparseStream
     public override void SetLength(long value)
     {
         AssertOpen();
+        AssertWritable();
+        if (value < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(value));
+        }
+
         using (NtfsTransaction.Begin(_file.Context))
         {
             if (value != Length)
@@ -232,6 +242,12 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
+        AssertWritable();
+        if (count == 0)
+        {
+            return;
+        }
+
         using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
@@ -244,16 +260,18 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        using (NtfsTransaction.Begin(_file.Context))
-        {
-            _isDirty = true;
-            await BaseStream.WriteAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
-        }
+        await WriteAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
     }
 
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         AssertOpen();
+
+        AssertWritable();
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
 
         using (NtfsTransaction.Begin(_file.Context))
         {
@@ -265,6 +283,13 @@ internal sealed class NtfsFileStream : SparseStream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         AssertOpen();
+
+        AssertWritable();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
 
         using (NtfsTransaction.Begin(_file.Context))
         {
@@ -293,10 +318,43 @@ internal sealed class NtfsFileStream : SparseStream
     public override void Clear(int count)
     {
         AssertOpen();
+        AssertWritable();
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        if (count == 0)
+        {
+            return;
+        }
+
         using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             BaseStream.Clear(count);
+        }
+    }
+
+    public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
+    {
+        AssertOpen();
+        AssertWritable();
+        await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void AssertReadable()
+    {
+        if (!CanRead)
+        {
+            throw new IOException("Attempt to read from write-only stream");
+        }
+    }
+
+    private void AssertWritable()
+    {
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to write to read-only stream");
         }
     }
 

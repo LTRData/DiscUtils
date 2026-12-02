@@ -23,6 +23,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DiscUtils.Streams;
 
@@ -111,12 +113,7 @@ public class BufferStream : SparseStream
     /// <returns>The number of bytes read.</returns>
     public override int Read(byte[] buffer, int offset, int count)
     {
-        CheckDisposed();
-
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from write-only stream");
-        }
+        CheckReadAccess();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
@@ -132,12 +129,7 @@ public class BufferStream : SparseStream
     /// <returns>The number of bytes read.</returns>
     public override int Read(Span<byte> buffer)
     {
-        CheckDisposed();
-
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from write-only stream");
-        }
+        CheckReadAccess();
 
         var numRead = _buffer.Read(_position, buffer);
         _position += numRead;
@@ -195,16 +187,11 @@ public class BufferStream : SparseStream
     /// <param name="count">The number of bytes to write.</param>
     public override void Write(byte[] buffer, int offset, int count)
     {
-        CheckDisposed();
-
-        if (!CanWrite)
-        {
-            throw new IOException("Attempt to write to read-only stream");
-        }
+        CheckWriteAccess();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        if (count == 0)
+        if (count == 0 && _buffer.CanWrite)
         {
             return;
         }
@@ -219,14 +206,9 @@ public class BufferStream : SparseStream
     /// <param name="buffer">The buffer to write.</param>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        CheckDisposed();
+        CheckWriteAccess();
 
-        if (!CanWrite)
-        {
-            throw new IOException("Attempt to write to read-only stream");
-        }
-
-        if (buffer.IsEmpty)
+        if (buffer.IsEmpty && _buffer.CanWrite)
         {
             return;
         }
@@ -262,7 +244,7 @@ public class BufferStream : SparseStream
             throw new ArgumentOutOfRangeException(nameof(count));
         }
 
-        if (count == 0)
+        if (count == 0 && _buffer.CanWrite)
         {
             return;
         }
@@ -282,6 +264,54 @@ public class BufferStream : SparseStream
         CheckDisposed();
 
         return _buffer.GetExtentsInRange(start, count);
+    }
+
+    // A canceled fallback skips the synchronous virtual method that normally validates access.
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            CheckReadAccess();
+        }
+        return base.ReadAsync(buffer, cancellationToken);
+    }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            CheckWriteAccess();
+        }
+        return base.WriteAsync(buffer, cancellationToken);
+    }
+
+    public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            CheckWriteAccess();
+        }
+        await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void CheckReadAccess()
+    {
+        CheckDisposed();
+
+        if (!CanRead)
+        {
+            throw new IOException("Attempt to read from write-only stream");
+        }
+    }
+
+    private void CheckWriteAccess()
+    {
+        CheckDisposed();
+
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to write to read-only stream");
+        }
     }
 
     private void CheckDisposed()

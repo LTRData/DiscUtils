@@ -2013,10 +2013,20 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new IOException("File or stream already exists");
             }
 
+            var truncate = mode is FileMode.Create or FileMode.Truncate;
+            if (truncate && access == FileAccess.Read && !_context.ReadOnly && ntfsStream?.Attribute.Length > 0)
+            {
+                // Truncation belongs to the open mode. Initialize the attribute
+                // with write access before constructing the caller's read handle.
+                using var initializer = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, FileAccess.Write)
+                    ?? throw new InvalidFileSystemException("File system corrupt");
+                initializer.SetLength(0);
+            }
+
             var stream = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, access)
                 ?? throw new InvalidFileSystemException("File system corrupt");
 
-            if (mode is FileMode.Create or FileMode.Truncate)
+            if (truncate && stream.Length != 0)
             {
                 stream.SetLength(0);
             }

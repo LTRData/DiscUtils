@@ -201,6 +201,8 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
             throw new IOException("Attempt to read from file not opened for read");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         // Limit read to length of attribute
         var totalToRead = (int)Math.Min(buffer.Length, Capacity - pos);
         if (totalToRead <= 0)

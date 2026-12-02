@@ -106,6 +106,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (value == Capacity)
         {
             return;
@@ -142,6 +144,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             throw new IOException("Attempt to write to file not opened for write");
         }
+
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
         if (count == 0)
         {
@@ -295,6 +299,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             throw new IOException("Attempt to write to file not opened for write");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (buffer.IsEmpty)
         {
             return;
@@ -369,6 +375,11 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         if (!CanWrite)
         {
             throw new IOException("Attempt to erase bytes from file not opened for write");
+        }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
         }
 
         if (count == 0)
@@ -446,6 +457,13 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (count == 0)
         {

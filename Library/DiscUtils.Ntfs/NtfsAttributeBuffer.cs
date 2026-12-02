@@ -124,6 +124,8 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             throw new IOException("Attempt to read from file not opened for read");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (pos >= Capacity)
         {
             return 0;
@@ -266,6 +268,8 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             throw new IOException("Attempt to write to file not opened for write");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (buffer.Length == 0)
         {
             return;
@@ -310,6 +314,11 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             throw new IOException("Attempt to write to file not opened for write");
         }
 
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
         if (count == 0)
         {
             return;
@@ -325,7 +334,19 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
 
     public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to write to file not opened for write");
+        }
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
+        }
+
         Clear(pos, count);
         return default;
     }

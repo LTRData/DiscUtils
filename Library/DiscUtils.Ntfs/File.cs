@@ -1289,10 +1289,13 @@ internal class File
         private readonly NtfsAttribute _attr;
         private readonly File _file;
         private readonly SparseStream _wrapped;
+        private readonly FileAccess _access;
+        private bool _disposed;
 
         public FileStream(File file, NtfsAttribute attr, FileAccess access)
         {
             _file = file;
+            _access = access;
             _attr = attr;
 
             // Reparse plugins
@@ -1341,11 +1344,11 @@ internal class File
             return _attr.OffsetToAbsolutePos(virtualPosition);
         }
 
-        public override bool CanRead => _wrapped.CanRead;
+        public override bool CanRead => !_disposed && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
 
         public override bool CanSeek => _wrapped.CanSeek;
 
-        public override bool CanWrite => _wrapped.CanWrite;
+        public override bool CanWrite => !_disposed && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
 
         public override IEnumerable<StreamExtent> Extents => _wrapped.Extents;
 
@@ -1365,6 +1368,7 @@ internal class File
             if (disposing)
             {
                 _wrapped.Dispose();
+                _disposed = true;
             }
         }
 
@@ -1375,17 +1379,32 @@ internal class File
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            AssertReadable();
             return _wrapped.Read(buffer, offset, count);
         }
 
-        public override int Read(Span<byte> buffer) =>
-            _wrapped.Read(buffer);
+        public override int Read(Span<byte> buffer)
+        {
+            AssertReadable();
+            return _wrapped.Read(buffer);
+        }
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            _wrapped.ReadAsync(buffer, offset, count, cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            AssertReadable();
+            return cancellationToken.IsCancellationRequested
+                ? Task.FromCanceled<int>(cancellationToken)
+                : _wrapped.ReadAsync(buffer, offset, count, cancellationToken);
+        }
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _wrapped.ReadAsync(buffer, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            AssertReadable();
+            return cancellationToken.IsCancellationRequested
+                ? new(Task.FromCanceled<int>(cancellationToken))
+                : _wrapped.ReadAsync(buffer, cancellationToken);
+        }
 
         public override long Seek(long offset, SeekOrigin origin)
         {
@@ -1394,12 +1413,25 @@ internal class File
 
         public override void SetLength(long value)
         {
+            AssertWritable();
+            if (value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+
             ChangeAttributeResidencyByLength(value);
             _wrapped.SetLength(value);
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
+            AssertWritable();
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            if (count == 0)
+            {
+                return;
+            }
+
             PrepareWrite(count);
 
             _wrapped.Write(buffer, offset, count);
@@ -1407,6 +1439,17 @@ internal class File
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
+            AssertWritable();
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+            if (count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
             PrepareWrite(count);
 
             return _wrapped.WriteAsync(buffer, offset, count, cancellationToken);
@@ -1414,6 +1457,12 @@ internal class File
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
+            AssertWritable();
+            if (buffer.IsEmpty)
+            {
+                return;
+            }
+
             PrepareWrite(buffer.Length);
 
             _wrapped.Write(buffer);
@@ -1421,6 +1470,16 @@ internal class File
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
+            AssertWritable();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return new(Task.FromCanceled(cancellationToken));
+            }
+            if (buffer.IsEmpty)
+            {
+                return default;
+            }
+
             PrepareWrite(buffer.Length);
 
             return _wrapped.WriteAsync(buffer, cancellationToken);
@@ -1431,7 +1490,7 @@ internal class File
 
         private void PrepareWrite(int count)
         {
-            if (count > 0 && _wrapped.Position + count > Length)
+            if (_wrapped.Position + count > Length)
             {
                 ChangeAttributeResidencyByLength(_wrapped.Position + count);
             }
@@ -1439,9 +1498,49 @@ internal class File
 
         public override void Clear(int count)
         {
+            AssertWritable();
+            if (count < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+            if (count == 0)
+            {
+                return;
+            }
+
             PrepareWrite(count);
 
             _wrapped.Clear(count);
+        }
+
+        public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
+        {
+            AssertWritable();
+            await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+        }
+
+        private void AssertReadable()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(FileStream));
+            }
+            if (!CanRead)
+            {
+                throw new IOException("Attempt to read from write-only stream");
+            }
+        }
+
+        private void AssertWritable()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(FileStream));
+            }
+            if (!CanWrite)
+            {
+                throw new IOException("Attempt to write to read-only stream");
+            }
         }
 
         public override string ToString()
