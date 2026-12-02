@@ -23,6 +23,7 @@ public class ReFsFeatureFixtureTest
     public void ReportsFormatVersionAndVolumeInformation()
     {
         using var fs = OpenVolume("fixture4k-none", out var disk);
+
         using (disk)
         {
             Assert.Equal(3, fs.FormatVersion.Major);
@@ -36,6 +37,7 @@ public class ReFsFeatureFixtureTest
     public void ReportsSecurityDescriptorsReparsePointsAndHardLinks()
     {
         using var fs = OpenVolume("fixture4k-none", out var disk);
+
         using (disk)
         {
             var security = fs.GetSecurity(@"testdata\ads\a.txt");
@@ -56,7 +58,8 @@ public class ReFsFeatureFixtureTest
             Assert.Equal(fs.GetFileId128(@"testdata\links\target.txt"), fs.GetFileId128(@"testdata\links\hard.txt"));
             Assert.Equal(fs.GetFileId(@"testdata\links\target.txt"), fs.GetFileId(@"testdata\links\hard.txt"));
             var ids = new[] { @"testdata\links\hard.txt", @"testdata\ads\a.txt", @"testdata\links\sym.txt", "testdata", @"testdata\links", string.Empty }
-                .Select(fs.GetFileId).ToList();
+                      .Select(fs.GetFileId).ToList();
+
             Assert.Equal(ids.Count, ids.Distinct().Count());
             Assert.DoesNotContain(ReFsFileId.Invalid, ids);
             Assert.Equal(new ReFsFileId(0x600, 0).ToInt64(), fs.GetFileId(string.Empty));
@@ -77,6 +80,7 @@ public class ReFsFeatureFixtureTest
         // Split at the top-level keys ("  \"path\": ["); a file without EAs has an empty array.
         var parts = Regex.Split(text, @"(?m)^  ""(?<path>[^""]+)"":\s*\[");
         var files = new List<(string Path, string Body)>();
+
         for (var k = 1; k + 1 < parts.Length; k += 2)
         {
             files.Add((parts[k], parts[k + 1]));
@@ -85,6 +89,7 @@ public class ReFsFeatureFixtureTest
         Assert.NotEmpty(files);
 
         using var fs = OpenVolume("fixture4k-ea", out var disk);
+
         using (disk)
         {
             foreach (var file in files)
@@ -92,11 +97,11 @@ public class ReFsFeatureFixtureTest
                 var relative = file.Path.Replace("\\\\", "\\");
                 var path = fs.FileExists(@"testdata\" + relative) ? @"testdata\" + relative : relative;
                 var expected = Regex.Matches(
-                        file.Body,
-                        "\"name\":\\s*\"(?<name>[^\"]*)\",\\s*\"flags\":\\s*(?<flags>\\d+),\\s*\"value\":\\s*\"(?<value>[^\"]*)\"")
-                    .Cast<Match>()
-                    .Select(m => (m.Groups["name"].Value, int.Parse(m.Groups["flags"].Value), Convert.FromBase64String(m.Groups["value"].Value)))
-                    .ToList();
+                                        file.Body,
+                                        "\"name\":\\s*\"(?<name>[^\"]*)\",\\s*\"flags\":\\s*(?<flags>\\d+),\\s*\"value\":\\s*\"(?<value>[^\"]*)\"")
+                                    .Cast<Match>()
+                                    .Select(m => (m.Groups["name"].Value, int.Parse(m.Groups["flags"].Value), Convert.FromBase64String(m.Groups["value"].Value)))
+                                    .ToList();
 
                 var actual = fs.GetExtendedAttributes(path);
                 Assert.True(expected.Count == actual.Count, $"{path}: expected {expected.Count} EAs, found {actual.Count}");
@@ -115,10 +120,12 @@ public class ReFsFeatureFixtureTest
     public void ReplayShowsFilesCommittedAfterTheCheckpoint()
     {
         var names = Regex.Matches(Json("fixture4k-dirty.dirty.json"), "\"((?:flushed|unflushed)\\\\\\\\[^\"]+)\"")
-            .Cast<Match>().Select(m => m.Groups[1].Value.Replace("\\\\", "\\")).ToList();
+                         .Cast<Match>().Select(m => m.Groups[1].Value.Replace("\\\\", "\\")).ToList();
+
         Assert.NotEmpty(names);
 
         int visibleWithout;
+
         using (var plain = OpenVolume("fixture4k-dirty", out var disk1))
         using (disk1)
         {
@@ -127,14 +134,17 @@ public class ReFsFeatureFixtureTest
         }
 
         using var replayed = OpenVolume("fixture4k-dirty", out var disk2, new ReFsFileSystemOptions { ReplayLog = true });
+
         using (disk2)
         {
             Assert.True(replayed.ReplayEnabled);
 
             var visibleWith = 0;
+
             foreach (var name in names.Where(replayed.FileExists))
             {
                 visibleWith++;
+
                 try
                 {
                     using var stream = replayed.OpenFile(name, FileMode.Open, FileAccess.Read);
@@ -158,6 +168,7 @@ public class ReFsFeatureFixtureTest
     public void ValidatesCleanVolumeIncludingData()
     {
         using var fs = OpenVolume("fixture4k-none", out var disk);
+
         using (disk)
         {
             var report = fs.Validate();
@@ -167,15 +178,21 @@ public class ReFsFeatureFixtureTest
             Assert.True(report.MetadataChecksumsEnabled);
         }
     }
-
     [FixtureFact("fixture64k-zstd-1m")]
+
     public void ValidatesCompressedVolume()
     {
         using var fs = OpenVolume("fixture64k-zstd-1m", out var disk);
+
         using (disk)
         {
             var report = fs.Validate();
+#if NET7_0_OR_GREATER
             Assert.True(report.IsValid, string.Join("; ", report.Issues.Select(i => i.Location + ": " + i.Message)));
+#else
+            Assert.False(report.IsValid, "Zstd compression is not supported on this platform; validation should fail.");
+#endif
+
         }
     }
 
@@ -189,6 +206,7 @@ public class ReFsFeatureFixtureTest
         foreach (var file in ReFsDataset.ReFs.Images())
         {
             var image = Path.GetFileNameWithoutExtension(file);
+
             if (ReFsDataset.ReFs.TryPath(image + ".manifest.json") is null)
             {
                 continue;
@@ -202,9 +220,11 @@ public class ReFsFeatureFixtureTest
             try
             {
                 using var fs = OpenVolume(image, out var disk);
+
                 using (disk)
                 {
                     var report = fs.Validate(verifyFileData: false);
+
                     if (!report.IsValid)
                     {
                         failures.Add($"{image}: {string.Join("; ", report.Issues.Take(3).Select(i => i.Location + ": " + i.Message))}");
@@ -224,6 +244,7 @@ public class ReFsFeatureFixtureTest
     public void ChecksumVerificationCanBeDisabled()
     {
         using var fs = OpenVolume("fixture4k-none", out var disk, new ReFsFileSystemOptions { VerifyChecksums = false, VerifyDataChecksums = false });
+
         using (disk)
         {
             Assert.True(fs.FileExists(@"testdata\ads\a.txt"));
@@ -234,6 +255,7 @@ public class ReFsFeatureFixtureTest
     public void DiagnosticsDescribeTheVolumeAndItsEntries()
     {
         using var fs = OpenVolume("fixture4k-none", out var disk);
+
         using (disk)
         {
             var volume = fs.GetVolumeDetails();
@@ -263,6 +285,7 @@ public class ReFsFeatureFixtureTest
     public void DiagnosticsVerifyFileDataAndOpenSnapshots()
     {
         using var fs = OpenVolume("w2028pre-xxh64-integrity", out var disk);
+
         using (disk)
         {
             Assert.Equal(ReFsChecksumKind.Xxh64, fs.GetVolumeDetails().DataChecksum);
@@ -286,6 +309,7 @@ public class ReFsFeatureFixtureTest
     public void DiagnosticsReadTheRedoLog()
     {
         using var fs = OpenVolume("fixture4k-dirty", out var disk);
+
         using (disk)
         {
             var log = fs.ReadRedoLog();
@@ -307,6 +331,7 @@ public class ReFsFeatureFixtureTest
 
         List<string> plain, none, all, full;
         int committed;
+
         using (var fs = OpenVolume("fixture4k-dirty", out var disk))
         using (disk)
         {
@@ -345,6 +370,7 @@ public class ReFsFeatureFixtureTest
     public void DeduplicatedFilesShareClustersInsideCompressedContainers()
     {
         using var fs = OpenVolume("w2025-refsdedup-shared-lz4", out var disk);
+
         using (disk)
         {
             var volume = fs.Volume;
@@ -364,6 +390,7 @@ public class ReFsFeatureFixtureTest
 
             // The shared clusters are in compressed containers; b.bin's 3 patched clusters are not shared and lie in an uncompressed one.
             var shared = new HashSet<ulong>(a.Intersect(b).Union(a.Intersect(c)).Union(a.Intersect(withAds)).Union(text1.Intersect(text2)));
+
             foreach (var lcn in shared)
             {
                 Assert.True(volume.Containers.TryGetCompressed(lcn, out _), $"shared cluster 0x{lcn:X} is not in a compressed container");
@@ -380,6 +407,7 @@ public class ReFsFeatureFixtureTest
         using var stream = volume.OpenRead(entry);
         var runs = Assert.IsType<RunFileStream>(stream);
         var clusters = new HashSet<ulong>();
+
         foreach (var run in runs.Runs)
         {
             for (ulong i = 0; i < run.Count; i++)

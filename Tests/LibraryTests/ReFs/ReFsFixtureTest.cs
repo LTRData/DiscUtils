@@ -195,5 +195,12 @@ public class ReFsFixtureTest
     public void ReadsLz4Compressed64k() => CheckContent("fixture64k-lz4");
 
     [FixtureFact("fixture64k-zstd-1m")]
-    public void ReadsZstd1mCompressed64k() => CheckContent("fixture64k-zstd-1m");
+    public void ReadsZstd1mCompressed64k()
+    {
+#if NET7_0_OR_GREATER
+        CheckContent("fixture64k-zstd-1m");
+#else
+        Assert.Throws<NotSupportedException>(() => CheckContent("fixture64k-zstd-1m"));
+#endif
+    }
 }
