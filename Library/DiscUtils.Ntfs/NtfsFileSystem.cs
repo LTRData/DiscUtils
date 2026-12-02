@@ -96,7 +96,6 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
         _context = new NtfsContext
         {
-            RawStream = stream,
             Options = NtfsOptions,
 
             GetFileByIndex = GetFile,
@@ -120,6 +119,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             throw new InvalidFileSystemException("BIOS Parameter Block is invalid for an NTFS file system");
         }
 
+        var storage = new NtfsStorageStream(_context.State, stream, Ownership.None);
+        _context.RawStream = storage;
         if (NtfsOptions.ReadCacheEnabled)
         {
             var cacheSettings = new BlockCacheSettings
@@ -141,8 +142,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 cacheSettings.OptimumReadSize = cacheSettings.BlockSize;
             }
 
-            _context.RawStream = new BlockCacheStream(SparseStream.FromStream(stream, Ownership.None),
-                Ownership.None, cacheSettings);
+            var cache = new BlockCacheStream(storage, Ownership.None, cacheSettings);
+            _context.RawStream = new NtfsStorageStream(_context.State, cache, Ownership.Dispose, storage);
         }
 
         // Bootstrap the Master File Table
@@ -2168,6 +2169,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             if (disposing)
             {
                 _context.Mft.Dispose();
+                if (_context.State.IsFaulted)
+                {
+                    _context.ClusterBitmap?.Dispose();
+                    _context.RawStream.Dispose();
+                    _fileCache.Clear();
+                }
             }
 
             _context.Mft = null;

@@ -1365,7 +1365,21 @@ internal class File
         {
             base.Dispose(disposing);
 
-            if (disposing)
+            if (disposing && _file.Context.State.IsFaulted)
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                try
+                {
+                    _wrapped.Dispose();
+                }
+                catch (IOException error) when (_file.Context.State.IsFaultRejection(error))
+                {
+                    // The selected handler tried to use the restricted mount during release.
+                }
+            }
+            else if (disposing)
             {
                 _wrapped.Dispose();
                 _disposed = true;

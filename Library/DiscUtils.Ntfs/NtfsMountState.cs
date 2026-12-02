@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 
@@ -18,6 +19,22 @@ internal sealed class NtfsMountState
 
         Interlocked.CompareExchange(ref _failure,
             new IOException($"The NTFS mount is structurally faulted during {operation}.", cause), null);
+    }
+
+    internal bool IsFaultRejection(IOException error) =>
+        error.InnerException != null && ReferenceEquals(error.InnerException, Volatile.Read(ref _failure));
+
+    internal IEnumerable<T> GuardEnumeration<T>(IEnumerable<T> source)
+    {
+        ThrowIfFaulted();
+        using var iterator = source.GetEnumerator();
+        while (true)
+        {
+            ThrowIfFaulted();
+            if (!iterator.MoveNext())
+                yield break;
+            yield return iterator.Current;
+        }
     }
 
     internal void ThrowIfFaulted()

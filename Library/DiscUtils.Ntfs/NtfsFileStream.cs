@@ -166,6 +166,25 @@ internal sealed class NtfsFileStream : SparseStream
             return;
         }
 
+        if (disposing && _file.Context.State.IsFaulted)
+        {
+            var stream = BaseStream;
+            BaseStream = null;
+            try
+            {
+                stream.Dispose();
+            }
+            catch (IOException error) when (_file.Context.State.IsFaultRejection(error))
+            {
+                // A wrapped stream attempted ordinary publication while closing.
+            }
+            finally
+            {
+                base.Dispose(disposing);
+            }
+            return;
+        }
+
         if (disposing)
         {
             using (NtfsTransaction.Begin(_file.Context))
@@ -377,6 +396,7 @@ internal sealed class NtfsFileStream : SparseStream
 
     private void UpdateMetadata()
     {
+        _file.Context.State.ThrowIfFaulted();
         if (!_file.Context.ReadOnly)
         {
             // Update the standard information attribute - so it reflects the actual file state
