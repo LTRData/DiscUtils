@@ -95,6 +95,20 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
     public override Task FlushAsync(CancellationToken token) => Storage.FlushAsync(token);
     public override void Flush(bool flushToDisk) => FlushWrappedStream(Storage, flushToDisk);
 
+    // Healthy volume close historically did not flush the borrowed device. Retire
+    // the device facade before disposing the read cache, which otherwise flushes it.
+    internal void CloseVolume()
+    {
+        try
+        {
+            _cachedDevice?.Dispose();
+        }
+        finally
+        {
+            Dispose();
+        }
+    }
+
     protected override void Dispose(bool disposing)
     {
         var storage = _stream;

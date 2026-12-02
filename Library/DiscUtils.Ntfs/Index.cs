@@ -189,9 +189,14 @@ internal class Index : IDisposable
     {
         if (_file.State.IsFaulted)
         {
-            AllocationStream?.Dispose();
+            var release = new NtfsResourceRelease(_file.State);
+            release.Close(AllocationStream);
             AllocationStream = null;
+            release.Close(_indexBitmap);
+            _indexBitmap = null;
             _blockCache.Clear();
+            release.ThrowIfFailed();
+            return;
         }
         if (_indexBitmap != null)
         {

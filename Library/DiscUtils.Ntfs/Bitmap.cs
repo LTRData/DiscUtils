@@ -51,10 +51,19 @@ internal sealed class Bitmap : IDisposable
     {
         if (_bitmap != null)
         {
-            _bitmap.Dispose();
-            _bitmap = null;
             if (_state?.IsFaulted == true)
-                _stream.Dispose();
+            {
+                var release = new NtfsResourceRelease(_state);
+                release.Close(_bitmap);
+                _bitmap = null;
+                release.Close(_stream);
+                release.ThrowIfFailed();
+            }
+            else
+            {
+                _bitmap.Dispose();
+                _bitmap = null;
+            }
         }
     }
 

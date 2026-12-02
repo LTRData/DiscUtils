@@ -452,10 +452,10 @@ internal class File
             $"Attributes: {attributes}");
     }
 
-    internal void ReleaseIndexes()
+    internal void ReleaseIndexes(NtfsResourceRelease release)
     {
         foreach (var index in _indexCache.LiveValues)
-            index.Dispose();
+            release.Close(index);
         _indexCache.Clear();
     }
 

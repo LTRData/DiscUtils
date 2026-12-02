@@ -2182,25 +2182,34 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="disposing">Whether called from Dispose or from a finalizer.</param>
     protected override void Dispose(bool disposing)
     {
-        if (_context != null && _context.Mft != null)
+        if (disposing && _context?.State.IsFaulted == true)
+        {
+            var release = new NtfsResourceRelease(_context.State);
+            release.Close(_context.Mft);
+            _context.Mft = null;
+            release.Close(_context.ClusterBitmap);
+            foreach (var file in _fileCache.LiveValues)
+                file.ReleaseIndexes(release);
+            _fileCache.Clear();
+            _context.SecurityDescriptors = null;
+            _context.ObjectIds = null;
+            _context.ReparsePoints = null;
+            _context.Quotas = null;
+            release.Close(_context.RawStream);
+            release.Close(_context.Options.Compressor as IDisposable);
+            _context.Options.Compressor = null;
+            base.Dispose(disposing);
+            release.ThrowIfFailed();
+            return;
+        }
+
+        if (_context?.Mft != null)
         {
             if (disposing)
             {
                 _context.Mft.Dispose();
-                if (_context.State.IsFaulted)
-                {
-                    _context.ClusterBitmap?.Dispose();
-                    foreach (var file in _fileCache.LiveValues)
-                        file.ReleaseIndexes();
-                    _fileCache.Clear();
-                    _context.SecurityDescriptors = null;
-                    _context.ObjectIds = null;
-                    _context.ReparsePoints = null;
-                    _context.Quotas = null;
-                    _context.RawStream.Dispose();
-                }
+                ((NtfsStorageStream)_context.RawStream).CloseVolume();
             }
-
             _context.Mft = null;
         }
 

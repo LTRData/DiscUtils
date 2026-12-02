@@ -195,6 +195,16 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void Dispose()
     {
+        if (_state.IsFaulted)
+        {
+            var release = new NtfsResourceRelease(_state);
+            release.Close(_recordStream);
+            _recordStream = null;
+            release.Close(_bitmap);
+            _bitmap = null;
+            release.ThrowIfFailed();
+            return;
+        }
         if (_recordStream != null)
         {
             _recordStream.Dispose();
