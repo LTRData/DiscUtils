@@ -101,6 +101,7 @@ public class MftMirrorTest
     [InlineData("bitmap-overlap")]
     [InlineData("bpb")]
     [InlineData("primary-bpb")]
+    [InlineData("last-vcn")]
     [InlineData("truncated-run")]
     [InlineData("outside")]
     [InlineData("length")]
@@ -130,6 +131,7 @@ public class MftMirrorTest
                 break;
             case "primary-bpb": bpb.MftCluster = bpb.MftMirrorCluster; break;
             case "bpb": run.RunOffset++; break;
+            case "last-vcn": data.LastVcn++; break;
             case "truncated-run": data.DataRuns.Clear(); break;
             case "outside": run.RunOffset = bpb.MftMirrorCluster = image.Length / fs.ClusterSize; break;
             case "length": data.InitializedDataLength = data.DataLength + 1; break;
@@ -142,6 +144,140 @@ public class MftMirrorTest
         Assert.Equal(usa, record.UpdateSequenceNumber);
         Assert.Equal(primary, ReadAt(image, primaryPosition, primary.Length));
         Assert.Equal(mirror, ReadAt(image, mirrorPosition, mirror.Length));
+    }
+
+    // Synthetic layouts exercise the DiscUtils writer contract on an established volume.
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(5, true)]
+    public void MissingMirrorFileIsCheckedOnlyForNominallyEligibleWrites(int slot, bool succeeds)
+    {
+        using var image = Journal.NtfsJournalWindowsSampleTest.LoadVolume("s512");
+        Assert.True(NtfsJournal.Replay(image).Replayed);
+        long primary, mirror;
+        int size;
+        using (var fs = new NtfsFileSystem(image))
+        {
+            var bpb = fs.GetFile(0).Context.BiosParameterBlock;
+            size = bpb.MftRecordSize;
+            primary = bpb.MftCluster * fs.ClusterSize;
+            mirror = bpb.MftMirrorCluster * fs.ClusterSize;
+        }
+        // Remove the complete primary FILE 1, then reopen with cold record and block caches.
+        image.Position = primary + size;
+        image.Write(new byte[size], 0, size);
+        using var cold = new NtfsFileSystem(image);
+        var mft = cold.GetFile(0).Context.Mft;
+        var target = mft.GetRecord(slot, false);
+        var before = ReadAt(image, primary + slot * size, size);
+        var mirrored = ReadAt(image, mirror, 4 * size);
+        var usa = target.UpdateSequenceNumber;
+        target.HardLinkCount++;
+        if (succeeds)
+        {
+            mft.WriteRecord(target);
+            Assert.Equal(usa + 1, (int)target.UpdateSequenceNumber);
+            Assert.False(before.SequenceEqual(ReadAt(image, primary + slot * size, size)));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => mft.WriteRecord(target));
+            Assert.Equal(usa, target.UpdateSequenceNumber);
+            Assert.Equal(before, ReadAt(image, primary + slot * size, size));
+        }
+        Assert.Equal(mirrored, ReadAt(image, mirror, mirrored.Length));
+    }
+
+    [Theory]
+    [InlineData("adjacent")]
+    [InlineData("fragmented")]
+    [InlineData("attribute-list")]
+    public void QualifyEncodedMirrorLayoutBeforeWriting(string layout)
+    {
+        using var image = Journal.NtfsJournalWindowsSampleTest.LoadVolume("s512");
+        Assert.True(NtfsJournal.Replay(image).Replayed);
+        long primary, mirror;
+        int size;
+        using (var fs = new NtfsFileSystem(image))
+        {
+            var context = fs.GetFile(0).Context;
+            var bpb = context.BiosParameterBlock;
+            var file = context.Mft.GetRecord(1, false);
+            var data = (NonResidentAttributeRecord)file.GetAttribute(AttributeType.Data);
+            long cluster = fs.ClusterSize;
+            size = context.Mft.RecordSize;
+            primary = bpb.MftCluster * cluster;
+            mirror = bpb.MftMirrorCluster * cluster;
+            var start = data.DataRuns.Single().RunOffset;
+            Assert.Equal(bpb.MftMirrorCluster, start);
+            Assert.Equal(8, data.DataRuns[0].RunLength);
+            if (layout == "attribute-list")
+            {
+                var list = new AttributeList();
+                foreach (var attribute in file.Attributes)
+                    list.Add(AttributeListRecord.FromAttribute(attribute, file.Reference));
+                var bytes = new byte[list.Size];
+                list.WriteTo(bytes);
+                var id = file.CreateAttribute(AttributeType.AttributeList, null, false, AttributeFlags.None);
+                ((ResidentAttributeRecord)file.GetAttribute(id)).DataBuffer.Write(0, bytes, 0, bytes.Length);
+            }
+            else
+            {
+                long last = start + 5;
+                if (layout == "fragmented")
+                {
+                    var tail = ReadAt(image, last * cluster, 3 * cluster);
+                    var moved = context.ClusterBitmap.AllocateClusters(3, -1, false, 0).Single();
+                    Assert.Equal(3, moved.Count);
+                    Assert.NotEqual(last, moved.Offset);
+                    context.ClusterBitmap.Bitmap.MarkAbsentRange(last, 3);
+                    last = moved.Offset;
+                    image.Position = last * cluster;
+                    image.Write(tail, 0, tail.Length);
+                }
+                data.DataRuns.Clear();
+                data.DataRuns.Add(new DataRun(start, 2, false));
+                data.DataRuns.Add(new DataRun(2, 3, false));
+                data.DataRuns.Add(new DataRun(last - (start + 2), 3, false));
+            }
+            // Persist real mapping pairs/list entries and discard the construction-time caches.
+            var encoded = new byte[size];
+            file.ToBytes(encoded);
+            image.Position = primary + size;
+            image.Write(encoded, 0, size);
+            image.Position = mirror + size;
+            image.Write(encoded, 0, size);
+        }
+
+        using var cold = new NtfsFileSystem(image);
+        var mft = cold.GetFile(0).Context.Mft;
+        var target = mft.GetRecord(3, false);
+        using var stream = cold.OpenRawStream("$MFTMirr", AttributeType.Data, null, FileAccess.Read);
+        var expected = ReadAt(stream, 0, stream.Length);
+        var header = ReadAt(image, primary + size, size);
+        using var bitmap = cold.OpenRawStream("$Bitmap", AttributeType.Data, null, FileAccess.Read);
+        var allocation = ReadAt(bitmap, 0, bitmap.Length);
+        var before = ReadAt(image, primary + 3 * size, size);
+        var usa = target.UpdateSequenceNumber;
+        target.HardLinkCount++;
+        if (layout == "adjacent")
+        {
+            mft.WriteRecord(target);
+            var changed = ReadAt(image, primary + 3 * size, size);
+            Assert.False(before.SequenceEqual(changed));
+            Assert.Equal(usa + 1, (int)target.UpdateSequenceNumber);
+            changed.CopyTo(expected, 3 * size);
+        }
+        else
+        {
+            var error = Assert.Throws<IOException>(() => mft.WriteRecord(target));
+            Assert.Contains("unsupported", error.Message);
+            Assert.Equal(usa, target.UpdateSequenceNumber);
+            Assert.Equal(before, ReadAt(image, primary + 3 * size, size));
+        }
+        Assert.Equal(header, ReadAt(image, primary + size, size));
+        Assert.Equal(allocation, ReadAt(bitmap, 0, bitmap.Length));
+        Assert.Equal(expected, ReadAt(stream, 0, stream.Length));
     }
 
     // Small native fixture is in the source tree. Root and $Secure must actually change.

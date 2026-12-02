@@ -457,16 +457,29 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         }
 
         // Qualify the actual destination before serializing or changing the primary.
+        if (_bitmap?.IsPresent(MftMirrorIndex) == false)
+        {
+            throw new IOException("$MFTMirr base FILE is unallocated.");
+        }
+
         var mirror = index == MftMirrorIndex ? record : GetRecord(MftMirrorIndex, false, true);
-        if (_bitmap?.IsPresent(MftMirrorIndex) == false || mirror == null ||
+        if (mirror == null ||
             mirror.MasterFileTableIndex != MftMirrorIndex || mirror.BaseFile.Value != 0 ||
-            (mirror.Flags & (FileRecordFlags.InUse | FileRecordFlags.IsDirectory)) != FileRecordFlags.InUse ||
-            mirror.GetAttribute(AttributeType.AttributeList) != null ||
-            mirror.Attributes.Count(a => a.AttributeType == AttributeType.Data && a.Name == null) != 1 ||
+            (mirror.Flags & (FileRecordFlags.InUse | FileRecordFlags.IsDirectory)) != FileRecordFlags.InUse)
+        {
+            throw new IOException("Missing or invalid $MFTMirr base FILE.");
+        }
+
+        if (mirror.GetAttribute(AttributeType.AttributeList) != null)
+        {
+            throw new IOException("Writing an $MFTMirr with an attribute list is unsupported.");
+        }
+
+        if (mirror.Attributes.Count(a => a.AttributeType == AttributeType.Data && a.Name == null) != 1 ||
             mirror.GetAttribute(AttributeType.Data) is not NonResidentAttributeRecord data ||
             data.StartVcn != 0 || data.Flags != AttributeFlags.None)
         {
-            throw new IOException("Missing or unsupported $MFTMirr base FILE or unnamed data attribute.");
+            throw new IOException("Missing or unsupported $MFTMirr unnamed data attribute.");
         }
 
         var clusterSize = BytesPerCluster;
@@ -486,10 +499,16 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         var expectedOffset = start;
         foreach (var run in data.DataRuns)
         {
-            if (run.IsSparse || run.RunOffset != expectedOffset || run.RunLength <= 0 ||
+            if (run.RunOffset != expectedOffset)
+            {
+                throw new IOException(mapped == 0 ? "$MFTMirr does not start at its boot-sector location."
+                    : "Writing a noncontiguous $MFTMirr is unsupported.");
+            }
+
+            if (run.IsSparse || run.RunLength <= 0 ||
                 run.RunLength > volumeClusters - start - mapped)
             {
-                throw new IOException("Invalid or noncontiguous $MFTMirr allocation.");
+                throw new IOException("Invalid $MFTMirr allocation.");
             }
 
             mapped += run.RunLength;
