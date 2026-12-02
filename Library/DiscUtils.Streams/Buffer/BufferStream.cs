@@ -179,6 +179,11 @@ public class BufferStream : SparseStream
     {
         CheckDisposed();
 
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to change length of read-only stream");
+        }
+
         _buffer.SetCapacity(value);
     }
 
@@ -199,6 +204,11 @@ public class BufferStream : SparseStream
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
+        if (count == 0)
+        {
+            return;
+        }
+
         _buffer.Write(_position, buffer, offset, count);
         _position += count;
     }
@@ -214,6 +224,11 @@ public class BufferStream : SparseStream
         if (!CanWrite)
         {
             throw new IOException("Attempt to write to read-only stream");
+        }
+
+        if (buffer.IsEmpty)
+        {
+            return;
         }
 
         _buffer.Write(_position, buffer);
@@ -240,6 +255,16 @@ public class BufferStream : SparseStream
         if (!CanWrite)
         {
             throw new IOException("Attempt to erase bytes in a read-only stream");
+        }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        if (count == 0)
+        {
+            return;
         }
 
         _buffer.Clear(_position, count);
