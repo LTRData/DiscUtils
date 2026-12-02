@@ -131,12 +131,15 @@ internal sealed class NtfsFileStream : SparseStream
         set
         {
             AssertOpen();
-            using (NtfsTransaction.Begin(_file.Context))
+            using (BeginCursorOperation())
             {
                 BaseStream.Position = value;
             }
         }
     }
+
+    private NtfsTransaction.Scope BeginCursorOperation() =>
+        BaseStream is File.FileStream { HasAttributeCursor: true } ? default : NtfsTransaction.Begin(_file.Context);
 
     protected override void Dispose(bool disposing)
     {
@@ -205,7 +208,7 @@ internal sealed class NtfsFileStream : SparseStream
     public override long Seek(long offset, SeekOrigin origin)
     {
         AssertOpen();
-        using (NtfsTransaction.Begin(_file.Context))
+        using (BeginCursorOperation())
         {
             return BaseStream.Seek(offset, origin);
         }

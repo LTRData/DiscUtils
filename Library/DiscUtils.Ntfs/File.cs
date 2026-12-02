@@ -1284,7 +1284,7 @@ internal class File
     /// Wrapper for Resident/Non-Resident attribute streams, that remains valid
     /// despite the attribute oscillating between resident and not.
     /// </summary>
-    private class FileStream : SparseStream
+    internal sealed class FileStream : SparseStream
     {
         private readonly NtfsAttribute _attr;
         private readonly File _file;
@@ -1319,7 +1319,12 @@ internal class File
             }
 
             _wrapped = attr.Open(access);
+            HasAttributeCursor = true;
         }
+
+        // Only this construction path has BufferStream's field-backed cursor and
+        // NtfsAttributeBuffer's in-memory capacity. Reparse handlers supply their own stream.
+        internal bool HasAttributeCursor { get; }
 
         public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
         {
