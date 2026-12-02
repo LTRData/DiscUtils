@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Not the DiscUtils meta-package: its DiscUtils.dll and this tool's discutils.dll are the same file name on Windows. -->
+    <!-- The format and file system libraries the tool uses, not the DiscUtils meta-package. -->
     <ProjectReference Include="..\..\Library\DiscUtils.Core\DiscUtils.Core.csproj"/>
     <ProjectReference Include="..\..\Library\DiscUtils.Containers\DiscUtils.Containers.csproj"/>
     <ProjectReference Include="..\..\Library\DiscUtils.FileSystems\DiscUtils.FileSystems.csproj"/>

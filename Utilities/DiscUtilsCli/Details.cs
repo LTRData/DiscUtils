@@ -6,6 +6,7 @@ using DiscUtils.ReFs.Entries;
 using DiscUtils.ReFs.Entries.Enums;
 using LTRData.Extensions.Formatting;
 using Spectre.Console;
+using Spectre.Console.Rendering;
 
 namespace DiscUtilsCli;
 
@@ -212,9 +213,17 @@ internal static class Details
     /// <summary>The volumes of an image as a table; the one marked <paramref name="current" /> (a volume index) gets an arrow.</summary>
     public static Table VolumeTable(IReadOnlyList<VolumeChoice> volumes, int? current = null, string? title = "Volumes")
     {
-        var table = new Table().Border(TableBorder.Rounded)
-                               .AddColumn("#").AddColumn(new TableColumn("Offset").RightAligned()).AddColumn(new TableColumn("Size").RightAligned())
-                               .AddColumn("Type").AddColumn("File system").AddColumn("Identity");
+        // The disk column only for a set of several disks.
+        var showDisk = volumes.Any(v => v.Disk is not null);
+        var table = new Table().Border(TableBorder.Rounded).AddColumn("#");
+
+        if (showDisk)
+        {
+            table.AddColumn("Disk");
+        }
+
+        table.AddColumn(new TableColumn("Offset").RightAligned()).AddColumn(new TableColumn("Size").RightAligned())
+             .AddColumn("Type").AddColumn("File system").AddColumn("Identity");
 
         if (title is not null)
         {
@@ -224,13 +233,21 @@ internal static class Details
         foreach (var volume in volumes)
         {
             var number = volume.Index == OpenedImage.WholeDisk ? "disk" : volume.Index.ToString(CultureInfo.InvariantCulture);
-            table.AddRow(
-                new Text((volume.Index == current ? "▶ " : "  ") + number),
+            List<IRenderable> cells = [new Text((volume.Index == current ? "▶ " : "  ") + number)];
+
+            if (showDisk)
+            {
+                cells.Add(new Text(volume.Disk ?? string.Empty));
+            }
+
+            table.AddRow([
+                .. cells,
                 new Text(Size(volume.Start)),
                 new Text(Size(volume.Length)),
                 new Text(volume.Type),
                 volume.FileSystem is null ? new Markup("[grey]none detected[/]") : new Markup($"[green]{Markup.Escape(volume.FileSystem)}[/]"),
-                new Markup($"[grey]{Markup.Escape(volume.Identity)}[/]"));
+                new Markup($"[grey]{Markup.Escape(volume.Identity)}[/]")
+            ]);
         }
 
         return table;

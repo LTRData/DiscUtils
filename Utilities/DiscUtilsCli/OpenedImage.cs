@@ -1,33 +1,33 @@
 using DiscUtils;
-using DiscUtils.Raw;
 using DiscUtils.ReFs;
-using DiscUtils.Windows;
-using DiscUtilsCli.Commands;
 using FileSystemInfo = DiscUtils.FileSystemInfo;
 
 namespace DiscUtilsCli;
 
 /// <summary>
-///     A disk image opened read-only and one file system on it. Any disk format DiscUtils knows (VHDX, VHD, VMDK, VDI, raw images with a known
-///     extension) is opened through <see cref="VirtualDisk.OpenDisk(string, FileAccess)" />; a file with another extension is opened as a raw
-///     disk. The file system is the one on the volume chosen with <see cref="ImageOptions.Volume" />, or the first volume holding a file system
-///     DiscUtils detects; a disk without a partition table is tried as one volume. ReFS is opened with its own options (checksums, replay).
+///     A file system on a <see cref="DiskSet" /> (one disk image, or a set of disks). The file system is the one on the volume chosen with
+///     <see cref="ImageOptions.Volume" />, or the first volume holding a file system DiscUtils detects; a single disk without a partition table is
+///     tried as one volume. ReFS is opened with its own options (checksums, replay).
 /// </summary>
 internal sealed class OpenedImage : IDisposable
 {
     /// <summary>The <see cref="ImageOptions.Volume" /> value that opens the disk's whole content as one file system.</summary>
     public const int WholeDisk = -1;
 
-    private readonly VirtualDisk _disk;
+    private readonly bool _ownsDisks;
 
-    private OpenedImage(VirtualDisk disk, DiscFileSystem fileSystem, string fileSystemName, string volume, int volumeIndex)
+    private OpenedImage(DiskSet disks, bool ownsDisks, DiscFileSystem fileSystem, string fileSystemName, string volume, int volumeIndex)
     {
-        _disk = disk;
+        Disks = disks;
+        _ownsDisks = ownsDisks;
         FileSystem = fileSystem;
         FileSystemName = fileSystemName;
         Volume = volume;
         VolumeIndex = volumeIndex;
     }
+
+    /// <summary>The disks the file system is on.</summary>
+    public DiskSet Disks { get; }
 
     public DiscFileSystem FileSystem { get; }
 
@@ -37,120 +37,121 @@ internal sealed class OpenedImage : IDisposable
     /// <summary>The volume's identity, or "whole disk".</summary>
     public string Volume { get; }
 
-    /// <summary>The index of the volume among the disk's logical volumes, or -1 for the whole disk.</summary>
+    /// <summary>The index of the volume among the disk set's logical volumes, or -1 for the whole disk.</summary>
     public int VolumeIndex { get; }
+
+    /// <summary>The paths of the disks, in the order given (the image first).</summary>
+    public IReadOnlyList<string> DiskPaths => Disks.Paths;
 
     public ReFsFileSystem? ReFs => FileSystem as ReFsFileSystem;
 
     public void Dispose()
     {
         FileSystem.Dispose();
-        _disk.Dispose();
+
+        if (_ownsDisks)
+        {
+            Disks.Dispose();
+        }
     }
 
-    public static OpenedImage Open(string path, ImageOptions options)
+    public static OpenedImage Open(string path, ImageOptions options) => Open([path], options);
+
+    /// <summary>Opens a set of disks (the image first) and a file system on it; the result owns the disks.</summary>
+    public static OpenedImage Open(IReadOnlyList<string> paths, ImageOptions options)
     {
-        var disk = OpenDisk(path);
+        var disks = DiskSet.Open(paths);
 
         try
         {
-            return OpenFileSystem(disk, options);
+            return Open(disks, options, ownsDisks: true);
         }
         catch
         {
-            disk.Dispose();
+            disks.Dispose();
             throw;
         }
     }
 
+    /// <summary>Opens a file system on disks the caller keeps (and disposes).</summary>
+    public static OpenedImage Open(DiskSet disks, ImageOptions options) => Open(disks, options, ownsDisks: false);
+
     /// <summary>
-    ///     The volumes of an image, as <see cref="ImageOptions.Volume" /> numbers them: every logical volume with its place on the disk, its type and
-    ///     the file system DiscUtils detects on it (null when none). A disk without any volume is listed as one entry for the whole disk (index -1).
+    ///     Opens a file system on disks the caller keeps, or returns null with the reason when no volume holds a file system DiscUtils detects.
+    ///     Read errors, and a <see cref="ImageOptions.Volume" /> out of range, still throw.
     /// </summary>
+    public static OpenedImage? TryOpen(DiskSet disks, ImageOptions options, out string? reason) => TryOpen(disks, options, ownsDisks: false, out reason);
+
     public static IReadOnlyList<VolumeChoice> ListVolumes(string path)
     {
-        using var disk = OpenDisk(path);
-        var volumes = new VolumeManager(disk).GetLogicalVolumes();
-        var choices = new List<VolumeChoice>();
-
-        for (var i = 0; i < volumes.Length; i++)
-        {
-            var volume = volumes[i];
-            choices.Add(new VolumeChoice(i, volume.Identity, volume.PhysicalStartSector * disk.SectorSize, volume.Length,
-                volume.TypeAsString ?? (volume.BiosType == 0 ? "whole disk (no partition table)" : $"0x{volume.BiosType:X2}"), Detect(() => FileSystemManager.DetectFileSystems(volume))));
-        }
-
-        if (choices.Count == 0)
-        {
-            choices.Add(new VolumeChoice(WholeDisk, "whole disk", 0, disk.Capacity, "no partition table", Detect(() => FileSystemManager.DetectFileSystems(disk.Content))));
-        }
-
-        return choices;
+        using var disks = DiskSet.Open([path]);
+        return disks.ListVolumes();
     }
 
-    private static string? Detect(Func<IEnumerable<FileSystemInfo>> detect)
-    {
-        try
-        {
-            return detect().FirstOrDefault()?.Name;
-        }
-        catch (Exception ex) when (ImageCommand<ImageSettings>.IsReadFailure(ex))
-        {
-            return null;
-        }
-    }
+    /// <summary>The volumes of the disk set this image was opened from (see <see cref="DiskSet.ListVolumes" />).</summary>
+    public IReadOnlyList<VolumeChoice> ListVolumes() => Disks.ListVolumes();
 
-    private static VirtualDisk OpenDisk(string path)
-    {
-        // A Windows device (\\.\PhysicalDriveN, \\.\X:, \\?\Volume{...}); a path or URI DiscUtils knows (disk formats by extension,
-        // transports); any other existing file is opened as a raw disk.
-        if (DeviceDisk.IsDevicePath(path))
-        {
-            return new DeviceDisk(path);
-        }
+    private static OpenedImage Open(DiskSet disks, ImageOptions options, bool ownsDisks) =>
+        TryOpen(disks, options, ownsDisks, out var reason) ?? throw new NotSupportedException(reason);
 
-        return VirtualDisk.OpenDisk(path, FileAccess.Read)
-               ?? (File.Exists(path) ? new Disk(path, FileAccess.Read) : throw new FileNotFoundException($"No such file: {path}", path));
-    }
-
-    private static OpenedImage OpenFileSystem(VirtualDisk disk, ImageOptions options)
+    private static OpenedImage? TryOpen(DiskSet disks, ImageOptions options, bool ownsDisks, out string? reason)
     {
-        var volumes = new VolumeManager(disk).GetLogicalVolumes();
+        reason = null;
 
         if (options.Volume is WholeDisk)
         {
-            return OpenWholeDisk(disk, options) ?? throw new NotSupportedException("The disk's content holds no file system DiscUtils can read.");
+            reason = "The disk's content holds no file system DiscUtils can read.";
+            return OpenWholeDisk(disks, options, ownsDisks);
         }
+
+        var volumes = disks.LogicalVolumes;
 
         if (options.Volume is { } index)
         {
             if (index < 0 || index >= volumes.Length)
             {
-                throw new IOException($"The disk has {volumes.Length} volume(s); --volume takes 0 to {volumes.Length - 1}.");
+                throw new IOException($"The {(disks.Disks.Count == 1 ? "disk has" : "disks have")} {volumes.Length} volume(s); --volume takes 0 to {volumes.Length - 1}.");
             }
 
             var chosen = volumes[index];
-            var detected = FileSystemManager.DetectFileSystems(chosen).FirstOrDefault()
-                           ?? throw new NotSupportedException($"Volume {index} holds no file system DiscUtils can read.");
 
-            return new OpenedImage(disk, OpenVolume(chosen, detected, options), detected.Name, chosen.Identity, index);
+            if (chosen.Status == LogicalVolumeStatus.Failed)
+            {
+                throw new IOException($"Volume {index} has failed (a disk of its set is missing or damaged).");
+            }
+
+            if (FileSystemManager.DetectFileSystems(chosen).FirstOrDefault() is not { } detected)
+            {
+                reason = $"Volume {index} holds no file system DiscUtils can read.";
+                return null;
+            }
+
+            return new OpenedImage(disks, ownsDisks, OpenVolume(chosen, detected, options), detected.Name, chosen.Identity, index);
         }
 
         for (var i = 0; i < volumes.Length; i++)
         {
-            if (FileSystemManager.DetectFileSystems(volumes[i]).FirstOrDefault() is { } detected)
+            // A failed volume (a disk of its set missing) cannot be read; another volume may still be.
+            if (volumes[i].Status != LogicalVolumeStatus.Failed && FileSystemManager.DetectFileSystems(volumes[i]).FirstOrDefault() is { } detected)
             {
-                return new OpenedImage(disk, OpenVolume(volumes[i], detected, options), detected.Name, volumes[i].Identity, i);
+                return new OpenedImage(disks, ownsDisks, OpenVolume(volumes[i], detected, options), detected.Name, volumes[i].Identity, i);
             }
         }
 
         // A volume image without a partition table.
-        return OpenWholeDisk(disk, options) ?? throw new NotSupportedException("No file system DiscUtils can read was found on the image.");
+        reason = disks.Disks.Count == 1 ? "No file system DiscUtils can read was found on the image." : "No file system DiscUtils can read was found on the disks.";
+        return OpenWholeDisk(disks, options, ownsDisks);
     }
 
-    private static OpenedImage? OpenWholeDisk(VirtualDisk disk, ImageOptions options)
+    private static OpenedImage? OpenWholeDisk(DiskSet disks, ImageOptions options, bool ownsDisks)
     {
-        var content = disk.Content;
+        // Only a single disk is read as one file system: with several disks there is no one "whole disk".
+        if (disks.Disks.Count != 1)
+        {
+            return null;
+        }
+
+        var content = disks.Disks[0].Content;
 
         if (FileSystemManager.DetectFileSystems(content).FirstOrDefault() is not { } whole)
         {
@@ -158,7 +159,7 @@ internal sealed class OpenedImage : IDisposable
         }
 
         var fileSystem = whole.Name == "ReFS" ? new ReFsFileSystem(content, ReFsOptions(options)) : whole.Open(content);
-        return new OpenedImage(disk, fileSystem, whole.Name, "whole disk", WholeDisk);
+        return new OpenedImage(disks, ownsDisks, fileSystem, whole.Name, "whole disk", WholeDisk);
     }
 
     private static DiscFileSystem OpenVolume(VolumeInfo volume, FileSystemInfo detected, ImageOptions options) =>

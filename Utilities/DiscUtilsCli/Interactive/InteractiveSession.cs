@@ -7,7 +7,7 @@ using Spectre.Console;
 namespace DiscUtilsCli.Interactive;
 
 /// <summary>
-///     <c>discutils</c> without arguments in a console: asks for an image, shows its volumes (partitions) to choose from, then offers a menu
+///     <c>DiscUtilsCli</c> without arguments in a console: asks for an image, shows its volumes (partitions) to choose from, then offers a menu
 ///     (browse, details, and for ReFS validate and redo log). Browsing is a directory tree with a details pane, driven by the arrow keys (<see cref="TreeBrowser" />); a file or
 ///     folder can be
 ///     extracted from it. Ctrl+C stops a running validation or extraction and returns to the menu; at a prompt it ends the program.

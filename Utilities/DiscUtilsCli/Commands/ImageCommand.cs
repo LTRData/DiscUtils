@@ -97,27 +97,40 @@ internal abstract class ImageCommand<TSettings> : Command<TSettings> where TSett
     {
         try
         {
-            using var opened = Open(cli, settings, image);
-            return Run(cli, opened, settings, errorPrefix, cancellationToken);
+            var paths = settings.DiskPaths(image);
+            var more = paths.Count > 1 ? $" and {paths.Count - 1} more disk(s)" : string.Empty;
+            using var disks = Status(cli, $"Opening {Markup.Escape(image)}{more}...", () => DiskSet.Open(paths));
+            return RunOnDisks(cli, disks, settings, errorPrefix, cancellationToken);
         }
         catch (Exception ex) when (IsReadFailure(ex))
         {
+            // What the command wrote before the error (info's volumes) comes first.
+            cli.Output.Flush();
             cli.Error.WriteLine(errorPrefix is null ? $"error: {ex.Message}" : $"error: {errorPrefix}: {ex.Message}");
             return CliRunner.Failure;
         }
     }
 
-    private static OpenedImage Open(CliContext cli, ImageSettings settings, string image)
+    /// <summary>
+    ///     Runs the command on the open disks of one image (disposed by the caller): opens the file system and calls <see cref="Run" />. A command
+    ///     that also works without a file system (<c>info</c>) overrides this. <paramref name="image" /> is set when several images are processed.
+    /// </summary>
+    protected virtual int RunOnDisks(CliContext cli, DiskSet disks, TSettings settings, string? image, CancellationToken cancellationToken)
+    {
+        using var opened = Status(cli, "Opening the file system...", () => OpenedImage.Open(disks, settings.Options));
+        return Run(cli, opened, settings, image, cancellationToken);
+    }
+
+    /// <summary>Runs <paramref name="work" /> under a spinner on a terminal, or as it is otherwise.</summary>
+    protected static T Status<T>(CliContext cli, string markup, Func<T> work)
     {
         if (cli.Terminal is null)
         {
-            return OpenedImage.Open(image, settings.Options);
+            return work();
         }
 
-        OpenedImage? opened = null;
-        cli.Render(terminal => terminal.Status().Spinner(Spinner.Known.Dots).Start($"Opening {Markup.Escape(image)}...",
-            _ => opened = OpenedImage.Open(image, settings.Options)));
-
-        return opened!;
+        T result = default!;
+        cli.Render(terminal => terminal.Status().Spinner(Spinner.Known.Dots).Start(markup, _ => result = work()));
+        return result;
     }
 }

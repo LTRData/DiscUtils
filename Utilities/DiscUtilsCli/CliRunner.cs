@@ -5,12 +5,12 @@ using Spectre.Console.Cli;
 namespace DiscUtilsCli;
 
 /// <summary>
-///     The <c>discutils</c> command line (kept apart from Main so it can be tested): the command table on Spectre.Console.Cli. Exit codes: 0 done,
+///     The <c>DiscUtilsCli</c> command line (kept apart from Main so it can be tested): the command table on Spectre.Console.Cli. Exit codes: 0 done,
 ///     1 failed (an image, path or file could not be read, validation found problems), 2 a usage error.
 /// </summary>
 internal static class CliRunner
 {
-    public const string Name = "discutils";
+    public const string Name = "DiscUtilsCli";
     public const int Ok = 0;
     public const int Failure = 1;
     public const int Usage = 2;
