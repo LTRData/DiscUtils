@@ -1,6 +1,6 @@
 # F19 · Which FILE records does Windows update in the MFT mirror?
 
-Windows Server 2025 mirrored meaningful changes to FILE 5 and FILE 9 on the measured 64 KiB-cluster volume. It left the initialized mirrors of a changed ordinary FILE 38 and a newly allocated extension of FILE 9 at slot 39 stale. This resolves the original interoperability targets. The boundary through slots 12–23 remains open. A validated, geometry-limited 16-record cap for ordinary DiscUtils writes is proposed below for review.
+Server 2025 mirrored meaningful changes to FILEs 0, 5 and 9 on the measured 64 KiB-cluster volume. It left the mirrors of newly allocated ordinary files and a security metadata extension above 23 stale. Even at disk-full refusal, FILEs 12–23 stayed unchanged. The native investigation is complete. DiscUtils now uses the reviewed geometry-limited 16-record policy for ordinary writes. The precise Windows boundary remains unresolved.
 
 ## What DiscUtils does at 385c59c7
 
@@ -44,15 +44,15 @@ On all seven images, 0–23 and 40–63 matched byte-for-byte, and 24–39 diffe
 - **Contiguous prefixes of 16 or 24, or another bounded prefix.** Both proposed prefixes fit these workload endpoints. Under the specific assumption that every meaningful primary change within an exclusive bound N is mirrored, the changed slots establish `10 ≤ N ≤ 30` for this run. Nine is the highest meaningful inclusion and 30 the lowest meaningful exclusion. Serialization-only deltas through 11 provide additional evidence about group writes. The static divergences at 24–29 were already present at the first checkpoint.
 - **Identity, allocation state and page selection.** Selective handling of particular base records, grouping around such records, or gating on whether the mirror slot was already in use also fit. Slot 39 rules out inheritance from a mirrored base alone. Allocation of an ordinary primary and changes to previously live high primaries were both observed. No operation changed a meaningful field of a live primary at 16–23. Matching bytes there cannot select between these explanations.
 
-## Proposed DiscUtils policy for review
+## Rationale for the adopted DiscUtils policy
 
-Use the current journal recovery span as a conservative eligibility bound on supported ordinary layouts. With cluster size C and FILE size R, the nominal byte span is `max(4 × R, min(C, 16 × R))`. Limit it to complete records within the declared logical **and initialized** mirror data and its validated mapped allocation. On the measured layout this gives indices 0–15. A conventional four-record layout stays at four, including when four large FILEs occupy several clusters. A malformed or unqualified mirror needs an explicit validation/failure decision before writing. Extending a short stream to make a record eligible would change the evidence and the layout.
+Use the current journal recovery span as a conservative eligibility bound on supported ordinary layouts. With cluster size C and FILE size R, the nominal byte span is `max(4 × R, min(C, 16 × R))`. Limit it to complete records within the declared logical **and initialized** mirror data and its validated mapped allocation. On the measured layout this gives indices 0–15. A conventional four-record layout stays at four, including when four large FILEs occupy several clusters. The implementation rejects an unqualified destination before writing the primary FILE. Extending a short stream to make a record eligible would change the evidence and the layout.
 
 Write the already serialized bytes of the eligible FILE when that primary record is written. Preserve the existing bootstrap path and stream mapping. A record-local update avoids rewriting unrelated slots, including the still-useful mirror of a damaged primary. Reproducing neighboring USA churn would add writes without an observed semantic requirement. Persistent replay has its own mirror-first barrier and retry behavior. Sharing a reviewed range calculation need not couple the two persistence paths.
 
-The rationale for 16 combines the earlier interoperability failure, native updates at 5 and 9, Microsoft's reservation of the first 16, ntfs-3g's 16-record mount check and the existing recovery bound. Coverage of unexercised indices, including 12–15, is an engineering extrapolation. Widening the cap through 23 adds eight further unexercised slots. A targeted update at 5 and 9 alone would address the two observed misses but leave other records within the reader's checked range untreated. The clean captures provide no new reason to widen replay. A future regression should compare raw bytes after changing 5 and 9, preserve the higher ordinary and extension slots, check a four-record layout and retain the existing interrupted-replay tests. [Windows reservation](https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table) · [Reader check](https://github.com/tuxera/ntfs-3g/blob/edge/libntfs-3g/volume.c) · [Recovery contract](ntfs-journal-replay-durability.md)
+The rationale for 16 combines the earlier interoperability failure, native updates at 5 and 9, Microsoft's reservation of the first 16, ntfs-3g's 16-record mount check and the existing recovery bound. Coverage of unexercised indices, including 12–15, is an engineering extrapolation. Widening the cap through 23 adds eight further unexercised slots. A targeted update at 5 and 9 alone would address the two observed misses but leave other records within the reader's checked range untreated. The clean captures provide no new reason to widen replay. Regression coverage now includes raw comparisons after changing 5 and 9, the higher ordinary and extension slots, a conventional four-record layout and interrupted replay. [Windows reservation](https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table) · [Reader check](https://github.com/tuxera/ntfs-3g/blob/edge/libntfs-3g/volume.c) · [Recovery contract](ntfs-journal-replay-durability.md)
 
-## Next discriminating experiment
+## Design of the final discriminating experiment
 
 **Prioritize a real transition in 16–23 on the same Server 2025 geometry.** This is the interval where 16 and 24 give different predictions. Ordinary creation and security-index growth in the current run both allocated above it. The named native APIs used here let NTFS assign the FILE reference. A read-only query by ordinal can return a lower in-use reference, so verify the returned number, the offline bitmap and the FILE header. The cluster-space MFT zone and reserved FILE indices are distinct. [Windows FILE-record query](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_get_ntfs_file_record) · [Windows MFT growth](https://learn.microsoft.com/en-us/windows/win32/fileio/master-file-table)
 
@@ -64,7 +64,7 @@ For 12–15, controlled fragmentation and growth of the MFT's own run list is a 
 
 A single later repeat on **Server 2019**, with the same 512e/64 KiB geometry, measured FILE size and matched controls, would test whether the base/extension split and high-slot exclusions predate Server 2025. Verify the actual file IDs and extension relationship again. It would only address the boundary if that driver also produced a changed record in 16–23. The older-build repeat is secondary to the targeted same-build test.
 
-### Final Server 2025 pressure run, prepared for native execution
+### Server 2025 pressure workload and decision criteria
 
 Start from the reviewed format image (SHA-256 `95fa6b114622b18e3122e1a2ed98e308bf265661b45e11439d7fbdb0d19cce39`). Its 64 KiB MFT has 64 FILEs, an eight-byte primary bitmap, 26 free ordinary slots at 38–63 and no MFT attribute list. A three-byte file can fit in a resident attribute, even when creating another directory entry or growing the MFT needs an additional cluster. The question is whether this allocator uses 16–23 under those conditions. The starting shape alone gives no answer.
 
@@ -79,9 +79,17 @@ Test-Fixtures commit `f13d63d` contains the entry point `tools/dataset/ntfs/Star
 
 Use the bitmap for primary allocation and decode the previous mirror FILE separately. Compare allocation against format and the earlier format control, then compare the seal to each child and the siblings directly. A partial mirror delta deserves field-level inspection. A disagreement between the live query, offline FILE, bitmap, file ID or reciprocal attribute-list references prevents a positive attribution. These endpoints can establish individual inclusions or exclusions. They cannot distinguish all identity, prior-allocation and ordinal policies or establish native write ordering.
 
-### Implementation decision and regression plan
+### Verified pressure endpoint
 
-The following ordinary-write contract is proposed for review after the run. There is no new native pressure result yet.
+Test-Fixtures commit `10023c8` archives the six original Windows JSON files, the per-record comparisons and the independent bitmap measurements under `dataset/ntfs/mft-mirror/windows-server-2025/512e-64k/pressure-26100.33822/`. The child hash and length matched its sealed receipt, the Linux probe reproduced its inspection, and ntfs-3g verified the raw and fixup-restored records and the primary bitmap. Clean dismount and journal status Clean were confirmed.
+
+The allocator filled every ordinary slot from 38 through 63. The 27th CreateNew failed with ERROR_DISK_FULL (112). Windows reported 65,536 bytes available to the caller and 65 total free clusters. All 26 new primaries retained their original unused mirror templates. The MFT's data stream remained a single 65,536-byte cluster at LCN 5375. Its bitmap's logical and initialized lengths increased from 8 to 4,104 bytes in its existing single cluster at LCN 5374. All 4,096 appended bytes read as zero. The first eight bytes accounted for all 56 live FILEs. This was bitmap capacity growth within existing allocation.
+
+The changed descriptors in FILE 0, directory attributes in FILE 5 and security attributes in FILE 9 were mirrored with exact raw equality. The earlier mount-only control leaves those workload deltas distinguishable from ordinary mount activity. Primary and mirror FILEs 12–23 stayed byte-identical to their source. No MFT extension appeared in 12–15. This final attempt supplies no evidence for choosing 16 over 24 as the Windows boundary. The near-full image remains outside the permanent dataset. Use the archived JSON and comparisons for ordinary review.
+
+### Implementation decision and regression coverage
+
+The accepted engineering contract follows.
 
 1. In `MasterFileTable.WriteRecord`, compute the nominal bound above with checked geometry. For a qualified existing mirror take whole FILEs in the intersection of nominal, logical, initialized and validated physical storage. For example, 8 KiB clusters with 1 KiB FILEs give eight eligible indices. With 64 KiB clusters and 1 KiB FILEs the last eligible index is 15. A valid short stream or partial final FILE reduces the number of complete eligible records, down to zero. A write outside that span only updates the primary.
 2. Qualify the unnamed mirror data and mapping before the first primary write that would rely on them. Validate declared lengths, real allocated extents, volume bounds, BPB mirror location and separation from primary storage. An allocated-length field alone cannot establish backing for a particular offset. For an established volume, fail a nominally eligible write explicitly if the mirror is missing or qualification encounters contradictory lengths, holes, overlap, an unsupported mapping or ambiguous storage. A well-formed short mirror is a separate, measurable case. Preserve the existing formatter/bootstrapping sequence while lookup or record 1 is being established.
@@ -94,7 +102,31 @@ The following ordinary-write contract is proposed for review after the run. Ther
 | Optional external dataset, private writable copies | Trigger real root timestamp and security base-record changes. Confirm meaningful fields changed in 5 and 9 before asserting raw primary/mirror equality. Exercise the seed overwrite with stable identity, and a metadata extension referencing 9. Compare mirror slots 38 and 39 to their pre-workload bytes and check every unrelated slot. The native fixtures establish these inclusions/exclusions. The untouched 12–23 templates are baseline measurements. Any future low-slot assertion should cite its specific pressure edge or be labeled an engineering choice. |
 | Independent Linux interoperability | On a private copy repeat the original directory workload (create 180, delete 140, create 80, change root time). Cleanly close, require `ntfs-3g.probe --readwrite` exit 0, 120 surviving files via `ntfsls`, and `0a 14 1e` via `ntfscat` for `/crosscheck/f140`. Compare relevant raw FILEs as well. Run this with the optional dataset where tools and fixtures exist. |
 
-Only the existing clean baseline is needed permanently for an inconclusive attempt, together with the small new measurement files and logs. A confirmed allocation needs its pressure image to reproduce the allocation edge. Keep its two siblings only when they supply the controlled overwrite evidence. A confirmed reserved extension usually needs only the new after-image because the format baseline already exists. Review the evidence before admitting any binaries to the provider.
+The ordinary writer qualifies the live base FILE and its unique, unflagged, nonresident unnamed data attribute. It supports a contiguous allocation anchored at the BPB mirror LCN, including adjacent encoded runs. Attribute-list layouts, holes, inconsistent VCN/length coverage and fragmented destinations fail qualification. The mapped range must fit the declared volume and actual backing stream, and be disjoint from the primary MFT's mapped attributes. The primary data must start at its BPB LCN. Every cluster touched by the destination FILE must be marked allocated in the volume bitmap. These checks cover destination storage for this operation. They do not constitute a volume-wide ownership scan.
+
+The writer checks eligibility before serializing. It flushes the primary and writes the same buffer at the qualified physical offset through the volume stream. Both copies of this serialized generation precede any recursive MFT self-metadata update. That fixed-size write cannot grow or initialize the mirror. Formatter bootstrap retains its pre-lookup path. Journal replay shares only the whole-record geometry calculation and keeps its existing validation, mirror-first durability barriers, recovery fallback and retry rules.
+
+[Ordinary and native-fixture regressions](../Tests/LibraryTests/Ntfs/MftMirrorTest.cs) exercise a root timestamp, growth of the on-record security data descriptor, a stable-ID overwrite at 38 and a real change to the resident security-ID allocation bitmap in extension FILE 39. The optional native cases open the VHDX read-only and use an in-memory writable overlay. Invalid destinations fail before the target FILE's update-sequence number advances. The [Linux interoperability regression](../Tests/LibraryTests/Ntfs/Ntfs3gMirrorTest.cs) uses the small in-tree Windows sample and skips when the independent tools are unavailable.
+
+On private copies of all three original large-cluster layouts the pre-correction workload reproduced exit 13 at FILE 5. The corrected probe returned 0 on each. ntfsls enumerated exactly the 120 expected files, ntfscat returned `0a 14 1e` for `/crosscheck/f140`, and the raw primary/mirror pairs at 0, 5 and 9 matched. The 512-byte-sector Windows and mkntfs samples have 1,024-byte FILEs. The 4Kn mkntfs sample has 4,096-byte FILEs. [Original measurements](ntfs-large-cluster-interoperability.md)
+
+### Verification of the correction
+
+Implementation and regression tests are in DiscUtils `a7af7480`. The NTFS library built on Linux for net46, net48, netstandard2.0, netstandard2.1, net8.0, net9.0, net10.0 and net11.0. LibraryTests built for all four of its declared targets. With the optional native fixtures enabled, 686 selected cases passed on .NET 10 and 686 on .NET 11, with zero skipped. Each run included 572 NTFS cases (365 journal cases), shared filesystem operations and partitioned disk builder tests.
+
+The replay-and-directory workload also passed the ntfs-3g read-write probe and payload check using the net8.0 and net9.0 binaries on their respective runtimes, and each .NET Standard binary on .NET 9 with its declared runtime dependencies. The net46 and net48 builds were compile-checked. This host had no .NET Framework runtime for execution.
+
+From the DiscUtils checkout with restored dependencies and the local native fixtures:
+
+~~~bash
+dotnet build Library/DiscUtils.Ntfs --no-restore -c Debug
+dotnet build Tests/LibraryTests --no-restore -c Debug
+export DISCUTILS_DATASET=/home/olof/src/Test-Fixtures/dataset
+filter='FullyQualifiedName~LibraryTests.Ntfs|FullyQualifiedName~LibraryTests.DiscFileSystem|FullyQualifiedName~LibraryTests.FileSystemManager|FullyQualifiedName~LibraryTests.Partitions.BiosPartitionedDiskBuilderTest'
+for tfm in net10.0 net11.0; do
+    dotnet test Tests/LibraryTests --no-build -c Debug -f "$tfm" --filter "$filter"
+done
+~~~
 
 ## Provenance and verification
 
@@ -104,4 +136,4 @@ In the existing Test-Fixtures checkout, `a3f69e5` archives the images and origin
 git -C ../Test-Fixtures show 2528bfb:dataset/ntfs/mft-mirror/windows-server-2025/512e-64k/results-26100.33822.md
 ~~~
 
-Both the received and archived copies passed length, SHA-256, lineage, volume identity, geometry and journal checks. Linux reproduced all Windows inspection JSON values. Independent ntfs-3g 2022.10.3 checked all 448 primary/mirror pairs against raw mapped bytes, fixup-restored streams and the primary MFT bitmap. Additional stream reads confirmed the resident payloads, security descriptors' SID encodings, and both directions of the extension link. All seven committed LFS pointers and their local objects matched the capture SHA-256 values. The DiscUtils regression suite was not run for this documentation change.
+Both the received and archived copies passed length, SHA-256, lineage, volume identity, geometry and journal checks. Linux reproduced all Windows inspection JSON values. Independent ntfs-3g 2022.10.3 checked all 448 primary/mirror pairs against raw mapped bytes, fixup-restored streams and the primary MFT bitmap. Additional stream reads confirmed the resident payloads, security descriptors' SID encodings, and both directions of the extension link. All seven committed LFS pointers and their local objects matched the capture SHA-256 values. These checks describe the original seven-image investigation.
