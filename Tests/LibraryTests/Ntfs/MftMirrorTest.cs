@@ -252,10 +252,10 @@ public class MftMirrorTest
         using var cold = new NtfsFileSystem(image);
         var mft = cold.GetFile(0).Context.Mft;
         var target = mft.GetRecord(3, false);
-        using var stream = cold.OpenRawStream("$MFTMirr", AttributeType.Data, null, FileAccess.Read);
+        using var stream = cold.GetFile(MasterFileTable.MftMirrorIndex).OpenStream(AttributeType.Data, null, FileAccess.Read);
         var expected = ReadAt(stream, 0, stream.Length);
         var header = ReadAt(image, primary + size, size);
-        using var bitmap = cold.OpenRawStream("$Bitmap", AttributeType.Data, null, FileAccess.Read);
+        using var bitmap = cold.GetFile(MasterFileTable.BitmapIndex).OpenStream(AttributeType.Data, null, FileAccess.Read);
         var allocation = ReadAt(bitmap, 0, bitmap.Length);
         var before = ReadAt(image, primary + 3 * size, size);
         var usa = target.UpdateSequenceNumber;
