@@ -11,7 +11,7 @@ namespace LibraryTests.ReFs;
 
 /// <summary>
 /// Runs against externally created Windows ReFS images (not checked in): the ReFS lab dataset (<see cref="ReFsDataset.ReFs"/>), the folder
-/// refs of DISCUTILS_DATASET (or of the repository's dataset folder) holding <c>fixture4k-none.vhdx</c>, <c>fixture64k-none.vhdx</c>, the compressed
+/// dataset\refs of the Test-Fixtures checkout DISCUTILS_DATASET names (or this repository's dataset\refs) holding <c>fixture4k-none.vhdx</c>, <c>fixture64k-none.vhdx</c>, the compressed
 /// fixtures and their <c>*.manifest.json</c> files. Tests are skipped when there is no dataset or the dataset's list does not name the image;
 /// a listed image that is missing fails. Every file a fixture's manifest lists is hashed.
 /// </summary>

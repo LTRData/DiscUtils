@@ -6,16 +6,18 @@ using System.Linq;
 namespace LibraryTests.Dataset;
 
 /// <summary>
-///     A lab dataset of Windows-built images with manifests (see <c>tools\dataset\README.md</c>): <see cref="Ntfs" /> or <see cref="ReFs" />. Every
-///     dataset is a folder <c>&lt;driver&gt;</c> (<c>ntfs</c>, <c>refs</c>) of one datasets folder: <see cref="RootVariable" /> when it is set, else
-///     the repository's <c>dataset</c> folder (unpacked by <c>tools\dataset\Expand-DatasetArchive.ps1</c>). A dataset whose folder is not there
-///     is skipped.
+///     A lab dataset of Windows-built images with manifests, kept in the Test-Fixtures repository (https://github.com/LTRData/Test-Fixtures,
+///     see its <c>dataset\README.md</c>); <see cref="ReFs.ReFsDataset.ReFs" /> is the ReFS one. Every dataset is a folder <c>&lt;driver&gt;</c>
+///     (<c>ntfs</c>, <c>refs</c>) of one datasets folder: the <c>dataset</c> folder of the Test-Fixtures checkout <see cref="RootVariable" />
+///     names when it is set, else this repository's own <c>dataset</c> folder (for example unpacked from a dataset archive with
+///     <c>lab-orchestrator archive-expand --dest dataset\&lt;driver&gt;</c>, Test-Fixtures' <c>tools\lab</c>). A dataset whose folder is not
+///     there is skipped.
 /// </summary>
 /// <remarks>
 ///     <para>
-///         The folder's <see cref="ListFileName" /> (written by <c>tools\dataset\Export-GoldenList.ps1</c>) lists the files of the dataset with their
-///         lengths, wherever they are in the folder. The tests only read listed files, found by file name, and a listed file is required: a test of
-///         it fails when it is missing instead of being skipped. A test of an image the list does not name is skipped.
+///         The folder's <see cref="ListFileName" /> (written by <c>lab-orchestrator manifest</c>, Test-Fixtures' <c>tools\lab</c>) lists the files
+///         of the dataset with their lengths, wherever they are in the folder. The tests only read listed files, found by file name, and a listed
+///         file is required: a test of it fails when it is missing instead of being skipped. A test of an image the list does not name is skipped.
 ///     </para>
 ///     <para>
 ///         A dataset for another provider is one more instance here (its prefix and its driver folder), a <c>FixtureFact</c>
@@ -24,7 +26,9 @@ namespace LibraryTests.Dataset;
 /// </remarks>
 internal abstract class Dataset
 {
-    /// <summary>The datasets folder, holding a folder per driver; without it, the repository's <c>dataset</c> folder.</summary>
+    /// <summary>
+    ///     The Test-Fixtures checkout, whose <c>dataset</c> folder holds a folder per driver; without it, this repository's <c>dataset</c> folder.
+    /// </summary>
     public const string RootVariable = "DISCUTILS_DATASET";
 
     /// <summary>The list of the dataset's files, in the dataset folder.</summary>
@@ -66,7 +70,7 @@ internal abstract class Dataset
 
                 if (!File.Exists(list))
                 {
-                    throw new FileNotFoundException($"The {Prefix} dataset at '{Root}' has no {ListFileName} (tools\\dataset\\Export-GoldenList.ps1 writes it).", list);
+                    throw new FileNotFoundException($"The {Prefix} dataset at '{Root}' has no {ListFileName} (Test-Fixtures' lab-orchestrator manifest writes it).", list);
                 }
 
                 _files = DatasetManifest.Entries(DatasetManifest.Load(list), "files")
@@ -87,7 +91,7 @@ internal abstract class Dataset
         if (!Available)
         {
             return Root is null
-                ? $"No {Prefix} dataset ({RootVariable} is not set and there is no dataset folder in the repository)."
+                ? $"No {Prefix} dataset ({RootVariable}, the Test-Fixtures checkout, is not set and there is no dataset folder in the repository)."
                 : $"No {Prefix} dataset at {Root}.";
         }
 
@@ -175,12 +179,15 @@ internal abstract class Dataset
         };
     }
 
-    /// <summary><see cref="RootVariable" />, else the repository's <c>dataset</c> folder when it exists.</summary>
+    /// <summary>
+    ///     The <c>dataset</c> folder of the Test-Fixtures checkout <see cref="RootVariable" /> names, else this repository's <c>dataset</c>
+    ///     folder when it exists.
+    /// </summary>
     private static string? DatasetsFolder()
     {
         if (Environment.GetEnvironmentVariable(RootVariable) is { Length: > 0 } root)
         {
-            return System.IO.Path.Combine(root, "dataset");;
+            return System.IO.Path.Combine(root, "dataset");
         }
 
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
