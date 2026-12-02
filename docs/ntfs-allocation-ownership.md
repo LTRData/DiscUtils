@@ -1,0 +1,56 @@
+# NTFS allocation ownership
+
+A cluster reservation belongs to its request until an attribute installs the corresponding mapping. The volume bitmap counts confirmed physical transitions. The attribute's primary record accounts for installed physical runs. These two steps can complete at different times during one operation. Handle flush publishes the file record only while the mount can establish its structural state. [Allocator](../Library/DiscUtils.Ntfs/ClusterBitmap.cs) · [Run transitions](../Library/DiscUtils.Ntfs/RawClusterStream.cs)
+
+## Reserving and releasing clusters
+
+The existing contiguous, fragmented and MFT scans select LCNs. Before the first edit for a range, the allocator appends its start and an empty confirmed prefix to a request-local receipt. Each successfully written and flushed edit extends that prefix and increments a warm used-cluster count. The cold count stays cold until queried. A cold scan counts only eligible clusters through the last valid bit. Formatter bootstrap can mark known storage idempotently and invalidates the count. [Receipt](../Library/DiscUtils.Ntfs/ClusterReservation.cs) · [Bitmap](../Library/DiscUtils.Ntfs/Bitmap.cs)
+
+| Receipt state | Responsibility |
+| --- | --- |
+| Pending | A slot records the next range's intent. All earlier confirmed prefixes remain the request's responsibility. |
+| Confirmed | The slot contains the prefix whose bitmap mutation completed. More ranges can follow. |
+| Installing | Both run lists have reserved capacity. All replacement run descriptors and extent-local offsets are ready. The first list assignment starts the handoff. Allocator compensation is disabled. |
+| Transferred | Cooked and raw mappings, following relative offsets, physical-size delta and record dirty state have been updated. The attribute owns the clusters. |
+| Released | Cleanup successfully freed every confirmed prefix. A completed release advances the corresponding slot before another cleanup edit begins. |
+| Indeterminate | Submission or installation failed with insufficient evidence of the outcome, or required cleanup failed. The mount blocks access and publication. |
+
+Sparse runs inherit their preceding LCN within the extent. The first mapping pair in a secondary extent starts with base LCN zero. Splits and replacements update the two lists together and rebase following runs within the owning extent. Normalization respects extent boundaries. The owner of a new secondary extent is identified before splitting the original. [Mapping pairs](../Library/DiscUtils.Ntfs/CookedDataRuns.cs) · [Record management](../Library/DiscUtils.Ntfs/File.cs)
+
+Mapped release isolates at most one bitmap edit. The allocator prepares the proposed bit clear and verifies the old allocated bits. The attribute first detaches that segment, applies its physical-size delta and marks the record dirty. Only then can the allocator make the clusters available and decrement a warm count. Failure after detachment with unresolved ownership retires the mount. An independent snapshot can still contain an older file record pointing at physically free storage until publication. These are in-process ordering and containment guarantees.
+
+## Bitmap I/O and cancellation
+
+An edit ends at the next logical bitmap sector. With a sector size of *S* bytes it covers at most *8S* clusters and snapshots at most *S* bytes. Neighboring bits in each boundary byte are preserved. The volume bitmap requires all proposed bits to have the expected previous value. The read-modify-write underneath a short logical write can involve an entire **volume cluster**. Changing one bitmap sector does not write the file data it describes.
+
+The asynchronous allocator observes the caller token on entry, during scans, before submission and between edits. Submitted bitmap writes and their required stream flush run with a non-cancellable token. Receipt and count updates follow completion before the next cancellation check. Cancellation observed at the allocator return boundary triggers compensation even if the last reservation succeeded. Mapped release can complete a final edit successfully if cancellation arrives after submission. Necessary compensation runs to completion or to the first unresolvable failure. On a fragmented request cleanup can take many edits after cancellation. Ordinary flush has the backing stream's advertised semantics. [Bitmap submission](../Library/DiscUtils.Ntfs/Bitmap.cs) · [Allocation and cleanup](../Library/DiscUtils.Ntfs/ClusterBitmap.cs)
+
+The formatter seeds known physical runs and sizes the volume allocation map during bootstrap. MFT record and index bitmaps may extend their attribute storage through the normal attribute allocator, including residency changes. A single-bit extension retains the rounded eight-byte growth and can entail additional metadata work. Normal volume reservations require existing initialized bitmap storage. An edit requiring materialization of the allocation map itself is rejected before submission. A contradiction in expected ownership retires the mount. The ordinary sector bound applies to established volume-map edits. Recursive metadata growth and total compensation time have separate costs.
+
+## Accounting and failure evidence
+
+A completed mapping change applies a checked signed 64-bit byte delta to the primary sparse or compressed record's physical size. Virtual allocated coverage, data length and initialized length retain separate meanings. Ordinary nonresident records only need their normal allocation and length fields. The file record becomes dirty at the ownership transition, including writes through a direct raw buffer. An already allocated overwrite has zero physical delta. Stable in-memory records remain dirty if MFT publication throws, so ordinary F21 retry can submit the full record set again. Existing placement logic can scan current allocated runs at the start of a new reservation. Physical-size completion adds no full run-list scan. [Attribute buffer](../Library/DiscUtils.Ntfs/NonResidentAttributeBuffer.cs) · [File publication](../Library/DiscUtils.Ntfs/File.cs)
+
+| Observed outcome | Action |
+| --- | --- |
+| Entry cancellation, or read/preparation failure before any relevant submission | Propagate the original error. Reconcile any earlier independently confirmed work. |
+| ENOSPC or cancellation with untransferred confirmed ranges | Release exactly the recorded prefixes. A successful cleanup leaves the mount usable. |
+| Failed sparse payload wholly beyond the initialized prefix | Keep the installed run, its bitmap bit, stored size and dirty evidence. Logical reads beyond initialized length return zeros. A successful retry can reuse the same storage. |
+| Partial overwrite of already owned ordinary data | Keep the mapping and sizes. The backing stream may have accepted a byte prefix. |
+| Opaque bitmap write or required flush error | Retire the mount, including when a test device privately knows it rejected every byte. Cached bits and a recount cannot identify the owner. |
+| Initial failure followed by failed compensation | Preserve both exceptions in order. Retire before attempting another release or publishing metadata. |
+| Failed write into a newly materialized initialized sparse hole, uncertain encoded overwrite, interrupted conversion or partial ordinary truncation | Retire when the old logical representation can no longer be established. Retain the first structural cause. |
+
+The tests compare live queries, actual backing bytes, independently decoded extent offsets and read-only remounts. The same opaque write error covers zero, prefix and full acceptance. The production implementation uses completed stream calls as evidence and performs no recovery readback through caches. A new mount has its own state. The image may need external diagnosis. The implementation assumes coherent initial allocation metadata and the existing mounted filesystem concurrency contract. [Failure tests](../Tests/LibraryTests/Ntfs/AllocationOwnershipTest.cs) · [Multiple extents](../Tests/LibraryTests/Ntfs/SparseAllocationTest.cs) · [Fault containment](ntfs-structural-fault-containment.md)
+
+## Representation work still required
+
+Phase III needs private storage for a newly materialized initialized hole, a proven contiguous initialized prefix, and a complete replacement representation before retiring the old one. Compressed units also need a way to preserve the old encoding until replacement data and mapping changes can be reconciled. The current guards contain failures within identified transitions. Full conversion, gap-initialization, capacity and multi-record failure recovery remain open. Crash consistency, device durability and same-mount concurrency retain their existing contracts.
+
+## Measured healthy paths
+
+On a memory-backed .NET 11 Release comparison with phase I, the median initialized nonresident write took 876 ns and allocated 200 B/op, compared with 908 ns and 200 B/op before. Both cursor operations still allocated zero bytes. A secondary-extent overwrite took 2.75 µs and 96 B/op in both versions. A sparse first write took 35.2 µs versus 35.4 µs. A compressed-unit overwrite took 301 µs versus 298 µs. The 24 workloads used three interleaved rounds, with warm-up and seven samples per round. Corresponding samples issued identical backing read, write, flush and resize counts.
+
+Constructing a one-range receipt cost 152 bytes versus 120 bytes for the earlier range list. Sparse release increased from 2.05 to 2.42 µs, at 280 B/op in both versions. Public write-and-flush increased from 8.74 to 9.72 µs across these samples, with variation between rounds. Fragmented 16-cluster grow/shrink took 815 µs versus 808 µs. Separate run-list counters confirmed zero full allocation-count scans on first- or secondary-extent overwrites in both versions. Secondary-hole materialization retained one existing scan, and the tested multi-extent truncate dropped from one scan to zero.
+
+Cancelling after an accepted write in a 512-byte-sector, 4 KiB-cluster volume changed 4,095 bits in 512 bitmap bytes in one 4 KiB backing submission. On a 4 KiB-sector, 64 KiB-cluster volume, the measured free run covered 4,055 bits in 507 bytes and required one 64 KiB backing submission. Each experiment then compensated with an equal-sized write. Storage latency and complete cleanup time depend on the backing implementation and the number of confirmed ranges.
