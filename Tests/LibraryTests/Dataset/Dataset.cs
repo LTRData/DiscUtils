@@ -180,7 +180,7 @@ internal abstract class Dataset
     {
         if (Environment.GetEnvironmentVariable(RootVariable) is { Length: > 0 } root)
         {
-            return root;
+            return System.IO.Path.Combine(root, "dataset");;
         }
 
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
