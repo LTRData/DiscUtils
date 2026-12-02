@@ -1985,6 +1985,11 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new FileNotFoundException("No such file", path);
                 }
 
+                if (mode == FileMode.Create && _context.ReadOnly)
+                {
+                    throw new IOException("Cannot create a file on a read-only volume");
+                }
+
                 entry = CreateNewFile(dirEntryPath, options);
             }
 
@@ -1999,38 +2004,28 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 ?? throw new FileNotFoundException("File not found", path);
 
             var ntfsStream = file.GetStream(attributeType, attributeName);
+            if (ntfsStream == null && mode is FileMode.Open or FileMode.Truncate)
+            {
+                throw new FileNotFoundException("No such attribute on file", path);
+            }
+
+            var truncate = mode is FileMode.Create or FileMode.Truncate;
+            if (truncate && _context.ReadOnly)
+            {
+                throw new IOException("Cannot truncate a file on a read-only volume");
+            }
+
             if (ntfsStream == null)
             {
-                if (mode is FileMode.Open or FileMode.Truncate)
-                {
-                    throw new FileNotFoundException("No such attribute on file", path);
-                }
-
-                file.CreateStream(attributeType, attributeName);
+                ntfsStream = file.CreateStream(attributeType, attributeName);
             }
             else if (baseFileExists && mode == FileMode.CreateNew)
             {
                 throw new IOException("File or stream already exists");
             }
 
-            var truncate = mode is FileMode.Create or FileMode.Truncate;
-            if (truncate && access == FileAccess.Read && !_context.ReadOnly && ntfsStream?.Attribute.Length > 0)
-            {
-                // Truncation belongs to the open mode. Initialize the attribute
-                // with write access before constructing the caller's read handle.
-                using var initializer = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, FileAccess.Write)
-                    ?? throw new InvalidFileSystemException("File system corrupt");
-                initializer.SetLength(0);
-            }
-
-            var stream = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, access)
-                ?? throw new InvalidFileSystemException("File system corrupt");
-
-            if (truncate && stream.Length != 0)
-            {
-                stream.SetLength(0);
-            }
-            else if (mode == FileMode.Append)
+            var stream = NtfsFileStream.Open(file, entry.Value, ntfsStream.Value.Attribute, access, truncate);
+            if (mode == FileMode.Append)
             {
                 stream.Position = stream.Length;
             }
@@ -2781,7 +2776,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// A plugin system for handling reparse points. Handlers for specific tags can register here
     /// with a delegate that handles such reparse points when they are opened.
     /// </summary>
-    internal static ConcurrentDictionary<uint, NtfsReparsePluginHandler> ReparsePlugins => field ??= new()
+    internal static ConcurrentDictionary<uint, NtfsReparsePluginHandler> ReparsePlugins { get; } = new()
     {
         [Wof.ReparsePointTagWofCompressed] = Wof.OpenWofReparsePoint
     };

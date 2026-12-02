@@ -1411,6 +1411,26 @@ internal class File
             return _wrapped.Seek(offset, origin);
         }
 
+        internal void TruncateOnOpen()
+        {
+            if (HasAttributeCursor)
+            {
+                // The open mode authorizes this initialization even for a read handle.
+                ChangeAttributeResidencyByLength(0);
+                _attr.GetDataBuffer().SetCapacity(0);
+            }
+            else
+            {
+                // A handler may expose independent data or write back to this attribute.
+                var hadNonResidentData = _attr.IsNonResident && _attr.Length != 0;
+                _wrapped.SetLength(0);
+                if (hadNonResidentData && _attr.Length == 0)
+                {
+                    ChangeAttributeResidencyByLength(0);
+                }
+            }
+        }
+
         public override void SetLength(long value)
         {
             AssertWritable();

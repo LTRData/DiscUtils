@@ -39,24 +39,41 @@ internal sealed class NtfsFileStream : SparseStream
 
     private bool _isDirty;
 
-    public static SparseStream Open(File file, DirectoryEntry entry, AttributeType attrType, string attrName,
-                          FileAccess access)
+    public static SparseStream Open(File file, DirectoryEntry entry, NtfsAttribute attribute,
+                                    FileAccess access, bool truncate)
     {
-        var baseStream = file.OpenStream(attrType, attrName, access);
-
-        if (baseStream is null)
-        {
-            return null;
-        }
-
+        var baseStream = new File.FileStream(file, attribute, access);
         if (file.Context.ReadOnly)
         {
             return baseStream;
         }
-        else
+
+        var stream = new NtfsFileStream(entry, file, baseStream);
+        if (truncate)
         {
-            return new NtfsFileStream(entry, file, baseStream);
+            try
+            {
+                if (baseStream.Length != 0)
+                {
+                    baseStream.TruncateOnOpen();
+                    stream._isDirty = true;
+                    if (access == FileAccess.Read && baseStream.HasAttributeCursor)
+                    {
+                        // Publish the built-in initialization before returning the read handle.
+                        stream.UpdateMetadata();
+                    }
+                }
+            }
+            catch
+            {
+                // The caller never received this handle. Release the selected stream
+                // without publishing an access or modification for a failed open.
+                baseStream.Dispose();
+                throw;
+            }
         }
+
+        return stream;
     }
 
     internal NtfsFileStream(DirectoryEntry entry, File file, SparseStream baseStream)
