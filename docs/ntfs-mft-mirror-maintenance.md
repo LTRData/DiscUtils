@@ -102,9 +102,15 @@ The accepted engineering contract follows.
 | Optional external dataset, private writable copies | Trigger real root timestamp and security base-record changes. Confirm meaningful fields changed in 5 and 9 before asserting raw primary/mirror equality. Exercise the seed overwrite with stable identity, and a metadata extension referencing 9. Compare mirror slots 38 and 39 to their pre-workload bytes and check every unrelated slot. The native fixtures establish these inclusions/exclusions. The untouched 12–23 templates are baseline measurements. Any future low-slot assertion should cite its specific pressure edge or be labeled an engineering choice. |
 | Independent Linux interoperability | On a private copy repeat the original directory workload (create 180, delete 140, create 80, change root time). Cleanly close, require `ntfs-3g.probe --readwrite` exit 0, 120 surviving files via `ntfsls`, and `0a 14 1e` via `ntfscat` for `/crosscheck/f140`. Compare relevant raw FILEs as well. Run this with the optional dataset where tools and fixtures exist. |
 
-The ordinary writer qualifies the live base FILE and its unique, unflagged, nonresident unnamed data attribute. It supports a contiguous allocation anchored at the BPB mirror LCN, including adjacent encoded runs. Attribute-list layouts, holes, inconsistent VCN/length coverage and fragmented destinations fail qualification. The mapped range must fit the declared volume and actual backing stream, and be disjoint from the primary MFT's mapped attributes. The primary data must start at its BPB LCN. Every cluster touched by the destination FILE must be marked allocated in the volume bitmap. These checks cover destination storage for this operation. They do not constitute a volume-wide ownership scan.
+### Final implementation review
 
-The writer checks eligibility before serializing. It flushes the primary and writes the same buffer at the qualified physical offset through the volume stream. Both copies of this serialized generation precede any recursive MFT self-metadata update. That fixed-size write cannot grow or initialize the mirror. Formatter bootstrap retains its pre-lookup path. Journal replay shares only the whole-record geometry calculation and keeps its existing validation, mirror-first durability barriers, recovery fallback and retry rules.
+On an established volume the writer requires an in-use base FILE 1 and one plain, nonresident unnamed data attribute with a contiguous mapping starting at the BPB mirror LCN. Relative LCN deltas can encode that mapping in several runs. Physical fragmentation and an attribute list are explicitly unsupported by this writer. Their presence alone does not establish NTFS corruption. Contradictory lengths or VCN coverage, an out-of-volume extent, overlap with mapped MFT storage, or a destination cluster marked free supply independent evidence of inconsistent metadata. The primary data must start at its BPB LCN. Validation covers the destination and mapped primary MFT attributes, without a volume-wide ownership scan. A well-formed short mirror reduces the number of eligible whole FILEs.
+
+A nominally eligible write fails qualification before changing the target FILE's update sequence number or primary bytes when the required base FILE or storage is unavailable. The earlier stream-based writer wrote the primary first, then skipped the mirror if file lookup returned null. A write outside the nominal range bypasses mirror lookup. The formatter uses its existing pre-lookup bootstrap path. Within the nominal range validation examines the current mapping and the primary MFT extents and consults the allocation bitmap for each destination cluster. The cost can grow with MFT fragmentation. Reusing an earlier qualification would require tracking changes to these structures.
+
+Primary cluster I/O and the fixed-position mirror write share the context's raw volume stream. With the default NTFS read cache enabled, a write goes through the block cache to the backing stream and updates resident cache blocks. The writer emits one serialized FILE buffer, retains the primary record-stream flush and writes the mirror before a recursive self-metadata update can serialize a later generation. The primary attribute stream's buffer flush supplies no device durability barrier. A failed backing write can still interrupt an ordinary update between copies. Replay continues to qualify recovery storage separately and use its existing mirror-first durable ordering, fallback and restart behavior.
+
+The synthetic regression cases persist actual mapping pairs and a resident attribute list on a private volume and reopen it cold. They cover a physically relocated, allocated tail, three adjacent runs of two, three and three clusters, inconsistent final VCN, and a completely erased FILE 1. On the four-record layout, an erased mirror FILE rejects a write to record 3 and allows a primary write to record 5. The accepted multi-run write also reads back through an already-open mirror stream. The tests check update sequence numbers, allocation bitmap, mirror stream contents and the FILE containing the lengths and mapping pairs. These cases specify DiscUtils behavior. Native measurements remain as recorded above.
 
 [Ordinary and native-fixture regressions](../Tests/LibraryTests/Ntfs/MftMirrorTest.cs) exercise a root timestamp, growth of the on-record security data descriptor, a stable-ID overwrite at 38 and a real change to the resident security-ID allocation bitmap in extension FILE 39. The optional native cases open the VHDX read-only and use an in-memory writable overlay. Invalid destinations fail before the target FILE's update-sequence number advances. The [Linux interoperability regression](../Tests/LibraryTests/Ntfs/Ntfs3gMirrorTest.cs) uses the small in-tree Windows sample and skips when the independent tools are unavailable.
 
@@ -127,6 +133,38 @@ for tfm in net10.0 net11.0; do
     dotnet test Tests/LibraryTests --no-build -c Debug -f "$tfm" --filter "$filter"
 done
 ~~~
+
+### Final local verification
+
+At reviewed baseline `744d7990`, complete LibraryTests passed 1,158 and skipped 18 on each Linux runtime. At `0e4a7a30`, all original cases retained their outcomes and the six added cases passed. Both native-fixture cases and the optional ntfs-3g test ran.
+
+| Project | Runtime | Passed | Failed | Skipped |
+|---|---|---:|---:|---:|
+| LibraryTests | .NET 10.0.15 | 1,164 | 0 | 18 |
+| LibraryTests | .NET 11.0.0 | 1,164 | 0 | 18 |
+| RegistrationTests | .NET 10.0.15 and 11.0.0, each | 19 | 0 | 0 |
+| SourceGeneratorTests | .NET 11.0.0 | 21 | 0 | 0 |
+
+All 18 skips use the Windows-only native compression API (nine LZNT1, three Xpress and six XpressHuff cases). SDK 11.0.100 compiled all eight NTFS targets and all four LibraryTests targets. The compatibility harness ran net8.0 on 8.0.31, net9.0 on 9.0.20 and both .NET Standard assemblies on 9.0.20. The net46 and net48 assemblies received compilation verification on Linux. Rebuilding the unchanged Streams project can emit its existing CS1574 XML documentation warning for `SparseStream.Flush()`.
+
+~~~bash
+dotnet build Library/DiscUtils.Ntfs --no-restore -c Debug
+dotnet build Tests/LibraryTests --no-restore -c Debug
+export DISCUTILS_DATASET=/home/olof/src/Test-Fixtures/dataset
+results=/tmp/F19-final-review
+for tf in net10.0 net11.0; do
+    dotnet test Tests/LibraryTests -c Debug -f "$tf" --no-build \
+        --logger "trx;LogFileName=LibraryTests-$tf.trx" --results-directory "$results"
+    dotnet test Tests/RegistrationTests -c Debug -f "$tf" --no-restore \
+        --logger "trx;LogFileName=RegistrationTests-$tf.trx" --results-directory "$results"
+done
+dotnet test Tests/SourceGeneratorTests -c Debug -f net11.0 --no-restore \
+    --logger 'trx;LogFileName=SourceGeneratorTests-net11.0.trx' --results-directory "$results"
+~~~
+
+The three private-image reruns recorded every raw slot on both sides before and after the directory workload. ntfs-3g located both data runs, accepted each image for read-write mounting, enumerated exactly f140–f259 and returned `0a 14 1e` for f140. Only mirror slots 0, 5 and 9 changed and their final bytes matched the primaries. The Windows and 512-byte-sector mkntfs volumes preserved the other 61 slots. The 4Kn mkntfs volume preserved the other 13. All three source digests survived the rerun.
+
+The separate native acceptance specimen extends this workload with a protected file DACL. Its manifest records the input and output identities, expected files and Linux measurements. Its external transfer bundle contains the derived VHDX, manifest, native verifier and helper. Test-Fixtures commit `ebda633` retains the generation and verification procedure under `tools/dataset/ntfs/acceptance/`. The native mount, content checks, dirty-state queries and native writes await execution on the Windows Server 2025 VM.
 
 ## Provenance and verification
 
