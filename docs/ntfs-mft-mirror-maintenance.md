@@ -164,7 +164,13 @@ dotnet test Tests/SourceGeneratorTests -c Debug -f net11.0 --no-restore \
 
 The three private-image reruns recorded every raw slot on both sides before and after the directory workload. ntfs-3g located both data runs, accepted each image for read-write mounting, enumerated exactly f140–f259 and returned `0a 14 1e` for f140. Only mirror slots 0, 5 and 9 changed and their final bytes matched the primaries. The Windows and 512-byte-sector mkntfs volumes preserved the other 61 slots. The 4Kn mkntfs volume preserved the other 13. All three source digests survived the rerun.
 
-The separate native acceptance specimen extends this workload with a protected file DACL. Its manifest records the input and output identities, expected files and Linux measurements. Its external transfer bundle contains the derived VHDX, manifest, native verifier and helper. Test-Fixtures commit `ebda633` retains the generation and verification procedure under `tools/dataset/ntfs/acceptance/`. The native mount, content checks, dirty-state queries and native writes await execution on the Windows Server 2025 VM.
+### Native Windows interoperability acceptance
+
+Windows Server 2025 (OS 10.0.26100.0) successfully mounted the standalone VHDX produced by DiscUtils `0e4a7a30181f4dd1906cf0c0b3253eddfa151a66`. The directory workload included a protected DACL on f140. Both the read-only and writable phases verified all 120 expected file hashes and reported the expected f140 security descriptor and root last-write time (2001-02-03 04:05:06 UTC). Windows completed a native write, read and delete. Dirty flags were zero before the workload and before dismount in both phases, both dismounts succeeded, and the exported reference retained its SHA-256.
+
+Read-only inspection of the returned working image found a clean journal with zero redo or undo records. The exported partition passed the ntfs-3g read-write probe, contained exactly the 120 expected files and matched all payload hashes. The stored root timestamp and f140 descriptor matched the manifest, and FILEs 0, 5 and 9 still matched their mirrors byte-for-byte. This completes the native acceptance check for the DiscUtils-written specimen.
+
+Test-Fixtures commit `ebda633` contains the generation procedure and expected manifest under `tools/dataset/ntfs/acceptance/`. Commit `cb217c1` archives the original Windows reports, image hashes and Linux verification measurements under `dataset/ntfs/mft-mirror/windows-server-2025/512e-64k/acceptance-0e4a7a30/`.
 
 ## Provenance and verification
 
