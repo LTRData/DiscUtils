@@ -76,6 +76,11 @@ public static class CompatExtensions
 
     public static ValueTask<int> ReadUsingArrayAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled<int>(cancellationToken));
+        }
+
         if (MemoryMarshal.TryGetArray<byte>(buffer, out var arraySegment))
         {
             return new(stream.ReadAsync(arraySegment.Array, arraySegment.Offset, arraySegment.Count, cancellationToken));
@@ -124,6 +129,11 @@ public static class CompatExtensions
         if (stream is CompatibilityStream compatibilityStream)
         {
             return compatibilityStream.WriteAsync(buffer, cancellationToken);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
         }
 
         if (MemoryMarshal.TryGetArray(buffer, out var arraySegment))

@@ -63,6 +63,12 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
             return numRead;
         }
 
+        if (count == 0 || _position >= Length)
+        {
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            return 0;
+        }
+
         var startPos = MathUtilities.RoundDown(_position, _blockSize);
         var endPos = MathUtilities.RoundUp(_position + count, _blockSize);
 
@@ -76,7 +82,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         {
             WrappedStream.Position = startPos;
             var read = WrappedStream.Read(tempBuffer, 0, (int)(endPos - startPos));
-            var available = Math.Min(count, read - startOffset);
+            var available = Math.Min(count, Math.Max(0, read - startOffset));
 
             System.Buffer.BlockCopy(tempBuffer, startOffset, buffer, offset, available);
 
@@ -101,6 +107,8 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
             return numRead;
         }
 
+        if (buffer.IsEmpty || _position >= Length) return 0;
+
         var startPos = MathUtilities.RoundDown(_position, _blockSize);
         var endPos = MathUtilities.RoundUp(_position + buffer.Length, _blockSize);
 
@@ -114,7 +122,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         {
             WrappedStream.Position = startPos;
             var read = WrappedStream.Read(tempBuffer, 0, (int)(endPos - startPos));
-            var available = Math.Min(buffer.Length, read - startOffset);
+            var available = Math.Min(buffer.Length, Math.Max(0, read - startOffset));
 
             tempBuffer.AsSpan(startOffset, available).CopyTo(buffer);
 
@@ -139,6 +147,12 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
             return numRead;
         }
 
+        if (buffer.IsEmpty || _position >= Length)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return 0;
+        }
+
         var startPos = MathUtilities.RoundDown(_position, _blockSize);
         var endPos = MathUtilities.RoundUp(_position + buffer.Length, _blockSize);
 
@@ -152,7 +166,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         {
             WrappedStream.Position = startPos;
             var read = await WrappedStream.ReadAsync(tempBuffer.AsMemory(0, (int)(endPos - startPos)), cancellationToken).ConfigureAwait(false);
-            var available = Math.Min(buffer.Length, read - startOffset);
+            var available = Math.Min(buffer.Length, Math.Max(0, read - startOffset));
 
             tempBuffer.AsMemory(startOffset, available).CopyTo(buffer);
 

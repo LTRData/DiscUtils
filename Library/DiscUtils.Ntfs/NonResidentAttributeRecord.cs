@@ -227,7 +227,8 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         return new NonResidentDataBuffer(context, this);
     }
 
-    public override CookedDataRuns GetCookedDataRuns() => new(DataRuns, this);
+    public override CookedDataRuns GetCookedDataRuns() =>
+        new(DataRuns.ConvertAll(static run => new DataRun(run.RunOffset, run.RunLength, run.IsSparse)), this);
 
     public override int Write(Span<byte> buffer)
     {

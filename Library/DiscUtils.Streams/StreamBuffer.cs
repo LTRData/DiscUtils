@@ -31,7 +31,7 @@ namespace DiscUtils.Streams;
 /// <summary>
 /// Converts a Stream into an IBuffer instance.
 /// </summary>
-public sealed class StreamBuffer : Buffer
+public sealed class StreamBuffer : Buffer, IFlushGuard
 {
     private readonly Ownership _ownership;
     private SparseStream _stream;
@@ -191,6 +191,8 @@ public sealed class StreamBuffer : Buffer
     {
         _stream.Flush();
     }
+
+    void IFlushGuard.ValidateFlush() => (_stream as IFlushGuard)?.ValidateFlush();
 
     /// <summary>
     /// Sets the capacity of the buffer, truncating if appropriate.

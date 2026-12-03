@@ -23,17 +23,21 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DiscUtils.Streams;
 
 /// <summary>
 /// Converts a Buffer into a Stream.
 /// </summary>
-public class BufferStream : SparseStream
+public class BufferStream : SparseStream, IFlushGuard
 {
     private FileAccess _access;
     private IBuffer _buffer;
 
+    // Unknown subclasses retain SparseStream's virtual synchronous fallback.
+    private readonly bool _forwardAsync;
     private long _position;
 
     /// <summary>
@@ -45,6 +49,7 @@ public class BufferStream : SparseStream
     {
         _buffer = buffer;
         _access = access;
+        _forwardAsync = GetType() == typeof(BufferStream) || this is SparseMemoryStream;
     }
 
     /// <summary>
@@ -100,7 +105,51 @@ public class BufferStream : SparseStream
     /// <summary>
     /// Flushes all data to the underlying storage.
     /// </summary>
-    public override void Flush() { }
+    public override void Flush()
+    {
+        CheckDisposed();
+        if ((_access & FileAccess.Write) != 0 && CanWrite && _buffer.CanWrite)
+        {
+            _buffer.Flush();
+        }
+        else
+        {
+            (_buffer as IFlushGuard)?.ValidateFlush();
+        }
+    }
+
+    /// <inheritdoc />
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            CheckDisposed();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                (_buffer as IFlushGuard)?.ValidateFlush();
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            // IBuffer has only ordinary synchronous flush. Honor derived stream overrides.
+            Flush();
+            return Task.CompletedTask;
+        }
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested &&
+                                                       error.CancellationToken == cancellationToken)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return Task.FromException(error);
+        }
+    }
+
+    void IFlushGuard.ValidateFlush()
+    {
+        CheckDisposed();
+        (_buffer as IFlushGuard)?.ValidateFlush();
+    }
 
     /// <summary>
     /// Reads a number of bytes from the stream.
@@ -111,12 +160,7 @@ public class BufferStream : SparseStream
     /// <returns>The number of bytes read.</returns>
     public override int Read(byte[] buffer, int offset, int count)
     {
-        CheckDisposed();
-
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from write-only stream");
-        }
+        CheckReadAccess();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
@@ -132,12 +176,7 @@ public class BufferStream : SparseStream
     /// <returns>The number of bytes read.</returns>
     public override int Read(Span<byte> buffer)
     {
-        CheckDisposed();
-
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from write-only stream");
-        }
+        CheckReadAccess();
 
         var numRead = _buffer.Read(_position, buffer);
         _position += numRead;
@@ -179,6 +218,11 @@ public class BufferStream : SparseStream
     {
         CheckDisposed();
 
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to change length of read-only stream");
+        }
+
         _buffer.SetCapacity(value);
     }
 
@@ -190,14 +234,14 @@ public class BufferStream : SparseStream
     /// <param name="count">The number of bytes to write.</param>
     public override void Write(byte[] buffer, int offset, int count)
     {
-        CheckDisposed();
-
-        if (!CanWrite)
-        {
-            throw new IOException("Attempt to write to read-only stream");
-        }
+        CheckWriteAccess();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
+
+        if (count == 0 && _buffer.CanWrite)
+        {
+            return;
+        }
 
         _buffer.Write(_position, buffer, offset, count);
         _position += count;
@@ -209,11 +253,11 @@ public class BufferStream : SparseStream
     /// <param name="buffer">The buffer to write.</param>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        CheckDisposed();
+        CheckWriteAccess();
 
-        if (!CanWrite)
+        if (buffer.IsEmpty && _buffer.CanWrite)
         {
-            throw new IOException("Attempt to write to read-only stream");
+            return;
         }
 
         _buffer.Write(_position, buffer);
@@ -242,6 +286,16 @@ public class BufferStream : SparseStream
             throw new IOException("Attempt to erase bytes in a read-only stream");
         }
 
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        if (count == 0 && _buffer.CanWrite)
+        {
+            return;
+        }
+
         _buffer.Clear(_position, count);
         _position += count;
     }
@@ -257,6 +311,95 @@ public class BufferStream : SparseStream
         CheckDisposed();
 
         return _buffer.GetExtentsInRange(start, count);
+    }
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            CheckReadAccess();
+        }
+        if (!_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+        return ReadBufferAsync(_position, buffer, cancellationToken);
+    }
+
+    private async ValueTask<int> ReadBufferAsync(long position, Memory<byte> buffer, CancellationToken token)
+    {
+        int read = await _buffer.ReadAsync(position, buffer, token).ConfigureAwait(false);
+        _position = position + read;
+        return read;
+    }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            CheckWriteAccess();
+        }
+        if (!_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            return base.WriteAsync(buffer, cancellationToken);
+        }
+        if (buffer.IsEmpty && _buffer.CanWrite)
+        {
+            return default;
+        }
+        return WriteBufferAsync(_position, buffer, cancellationToken);
+    }
+
+    private async ValueTask WriteBufferAsync(long position, ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        await _buffer.WriteAsync(position, buffer, token).ConfigureAwait(false);
+        _position = position + buffer.Length;
+    }
+
+    public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            CheckWriteAccess();
+        }
+        if (!_forwardAsync)
+        {
+            await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        CheckWriteAccess();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0 && _buffer.CanWrite)
+        {
+            return;
+        }
+        long position = _position;
+        await _buffer.ClearAsync(position, count, cancellationToken).ConfigureAwait(false);
+        _position = position + count;
+    }
+
+    private void CheckReadAccess()
+    {
+        CheckDisposed();
+
+        if (!CanRead)
+        {
+            throw new IOException("Attempt to read from write-only stream");
+        }
+    }
+
+    private void CheckWriteAccess()
+    {
+        CheckDisposed();
+
+        if (!CanWrite)
+        {
+            throw new IOException("Attempt to write to read-only stream");
+        }
     }
 
     private void CheckDisposed()

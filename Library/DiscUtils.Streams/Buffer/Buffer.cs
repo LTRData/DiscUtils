@@ -91,6 +91,11 @@ public abstract class Buffer : MarshalByRefObject, IBuffer, IDisposable
     /// </remarks>
     public virtual void Clear(long pos, int count)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
         if (count <= 512)
         {
             Span<byte> buf = stackalloc byte[count];
@@ -129,6 +134,18 @@ public abstract class Buffer : MarshalByRefObject, IBuffer, IDisposable
     /// </remarks>
     public virtual async ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0)
+        {
+            await WriteAsync(pos, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         var buffer = ArrayPool<byte>.Shared.Rent(count);
         try
         {
@@ -166,10 +183,17 @@ public abstract class Buffer : MarshalByRefObject, IBuffer, IDisposable
     public abstract void Write(long pos, ReadOnlySpan<byte> buffer);
 
     public virtual ValueTask<int> ReadAsync(long pos, Memory<byte> buffer, CancellationToken cancellationToken) =>
-        new(Read(pos, buffer.Span));
+        cancellationToken.IsCancellationRequested
+            ? new(Task.FromCanceled<int>(cancellationToken))
+            : new(Read(pos, buffer.Span));
 
     public virtual ValueTask WriteAsync(long pos, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
+        }
+
         Write(pos, buffer.Span);
         return new();
     }

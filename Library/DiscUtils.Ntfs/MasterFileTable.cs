@@ -28,6 +28,7 @@ using System.IO;
 using System.Linq;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
+using DiscUtils.Streams.Compatibility;
 
 namespace DiscUtils.Ntfs;
 
@@ -112,6 +113,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     private long BytesPerCluster => (long)_bytesPerSector * _sectorsPerCluster;
     private readonly ObjectCache<long, FileRecord> _recordCache;
     private readonly NtfsOptions _options;
+    private readonly NtfsMountState _state;
 
     private SparseStream _recordStream;
 
@@ -133,6 +135,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             24 * RecordSize);
 
         _options = context.Options;
+        _state = context.State;
     }
 
     /// <summary>
@@ -156,7 +159,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                         continue;
                     }
 
-                    var record = new FileRecord(_bytesPerSector);
+                    var record = new FileRecord(_bytesPerSector, _state);
                     record.FromBytes(recordData);
                     record.LoadedIndex = index;
 
@@ -192,6 +195,16 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void Dispose()
     {
+        if (_state.IsFaulted)
+        {
+            var release = new NtfsResourceRelease(_state);
+            release.Close(_recordStream);
+            _recordStream = null;
+            release.Close(_bitmap);
+            _bitmap = null;
+            release.ThrowIfFailed();
+            return;
+        }
         if (_recordStream != null)
         {
             _recordStream.Dispose();
@@ -210,7 +223,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     public FileRecord GetBootstrapRecord()
     {
         _recordStream.Position = 0;
-        var mftSelfRecord = new FileRecord(_bytesPerSector);
+        var mftSelfRecord = new FileRecord(_bytesPerSector, _state);
         mftSelfRecord.FromStream(_recordStream, RecordSize);
         _recordCache[MftIndex] = mftSelfRecord;
         return mftSelfRecord;
@@ -223,7 +236,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         _recordStream?.Dispose();
 
         var bitmapStream = _self.GetStream(AttributeType.Bitmap, null).Value;
-        _bitmap = new Bitmap(bitmapStream.Open(FileAccess.ReadWrite), long.MaxValue);
+        _bitmap = new Bitmap(bitmapStream.Open(FileAccess.ReadWrite), long.MaxValue, _state);
 
         var recordsStream = _self.GetStream(AttributeType.Data, null).Value;
         _recordStream = recordsStream.Open(FileAccess.ReadWrite);
@@ -234,7 +247,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     {
         var bpb = context.BiosParameterBlock;
 
-        var fileRec = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)MftIndex)
+        var fileRec = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)MftIndex, _state)
         {
             Flags = FileRecordFlags.InUse,
             SequenceNumber = 1
@@ -256,7 +269,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         var bitmap = bitmapStream.Open(FileAccess.ReadWrite);
         Wipe(bitmap);
         bitmap.SetLength(8);
-        _bitmap = new Bitmap(bitmap, long.MaxValue);
+        _bitmap = new Bitmap(bitmap, long.MaxValue, _state);
 
         RecordSize = context.BiosParameterBlock.MftRecordSize;
         _bytesPerSector = context.BiosParameterBlock.BytesPerSector;
@@ -271,34 +284,34 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         return _self;
     }
 
-    // Note: 64 is significant, since bitmap extends by a multiple of 8 bytes (=64 bits) at a time.
+    // The MFT bitmap grows in multiples of eight bytes, or 64 records.
     private const long MinimumMftGrowthRecords = 64;
 
     private const long MaximumMftGrowthBytes = 4 * Sizes.OneMiB;
 
     private long GetMftGrowthRecords()
     {
-        const long minimumGrowthRecords = 64;
-
+        var bitmap = _self.Context.ClusterBitmap;
         var currentRecords = _recordStream.Length / RecordSize;
-        var maximumByBytes = Math.Max(minimumGrowthRecords, 4 * Sizes.OneMiB / RecordSize);
+        var volumeBytes = bitmap.TotalClusters * BytesPerCluster;
+        // Rounding up to a whole bitmap batch can exceed the nominal volume-based limit by up to 63 records.
+        var maximumGrowthBytes = Math.Min(MaximumMftGrowthBytes, volumeBytes / 128);
+        var growthRecords = Math.Min(currentRecords / 8, maximumGrowthBytes / RecordSize);
+        if (growthRecords <= MinimumMftGrowthRecords)
+        {
+            return MinimumMftGrowthRecords;
+        }
 
-        var totalClusters = _recordStream.Length / BytesPerCluster;
-
-        // Never reserve more than about 1/128 of the volume in one MFT extension.
-        var maximumGrowthBytesByVolume = totalClusters * BytesPerCluster / 128;
-
-        var maximumByVolume = Math.Max(minimumGrowthRecords, maximumGrowthBytesByVolume / RecordSize);
-
-        var maximumGrowthRecords = Math.Min(maximumByBytes, maximumByVolume);
-
-        var growthRecords = Math.Max(minimumGrowthRecords, Math.Min(currentRecords / 8, maximumGrowthRecords));
-
-        return MathUtilities.RoundUp(growthRecords, minimumGrowthRecords);
+        // Free space limits enlarged batches. The minimum request is still 64 records, even if fewer fit.
+        var availableBytes = (bitmap.TotalClusters - bitmap.GetUsedClustersCount()) * BytesPerCluster;
+        var availableRecords = MathUtilities.RoundDown(availableBytes / RecordSize, MinimumMftGrowthRecords);
+        return Math.Max(MinimumMftGrowthRecords,
+            Math.Min(MathUtilities.RoundUp(growthRecords, MinimumMftGrowthRecords), availableRecords));
     }
 
     public FileRecord AllocateRecord(FileRecordFlags flags, bool isMft)
     {
+        _state.ThrowIfFaulted();
         long index;
         if (isMft)
         {
@@ -324,23 +337,34 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         if (index * RecordSize >= _recordStream.Length)
         {
-            var currentRecordCount = _recordStream.Length / RecordSize;
-            var requiredRecordCount = index + 1;
-            var growthRecordCount = GetMftGrowthRecords();
-
-            var newEndIndex = Math.Max(
-                requiredRecordCount,
-                currentRecordCount + growthRecordCount);
-
-            newEndIndex = MathUtilities.RoundUp(
-                newEndIndex,
-                MinimumMftGrowthRecords);
-
-            _recordStream.SetLength(newEndIndex * RecordSize);
+            long newEndIndex;
+            try
+            {
+                var currentRecordCount = _recordStream.Length / RecordSize;
+                var requiredRecordCount = Math.Max(index + 1, currentRecordCount + GetMftGrowthRecords());
+                newEndIndex = MathUtilities.RoundUp(requiredRecordCount, MinimumMftGrowthRecords);
+                _recordStream.SetLength(newEndIndex * RecordSize);
+            }
+            catch (Exception error) when (!_state.IsFaulted)
+            {
+                // Only the bitmap reservation exists for this record. No FILE bytes have been written.
+                try
+                {
+                    using var release = _bitmap.Prepare(index, 1, false);
+                    _bitmap.Submit(release, error);
+                }
+                catch (Exception cleanup)
+                {
+                    var failure = new AggregateException("Unable to release the MFT record reservation", error, cleanup);
+                    _state.SetFault($"releasing MFT record {index}", failure);
+                    throw failure;
+                }
+                throw;
+            }
 
             for (var i = index; i < newEndIndex; ++i)
             {
-                var record = new FileRecord(_bytesPerSector, RecordSize, (uint)i);
+                var record = new FileRecord(_bytesPerSector, RecordSize, (uint)i, _state);
                 WriteRecord(record);
             }
         }
@@ -360,9 +384,10 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public FileRecord AllocateRecord(long index, FileRecordFlags flags)
     {
+        _state.ThrowIfFaulted();
         _bitmap.MarkPresent(index);
 
-        var newRecord = new FileRecord(_bytesPerSector, RecordSize, (uint)index);
+        var newRecord = new FileRecord(_bytesPerSector, RecordSize, (uint)index, _state);
         _recordCache[index] = newRecord;
         newRecord.Flags = FileRecordFlags.InUse | flags;
 
@@ -373,6 +398,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void RemoveRecord(FileRecordReference fileRef)
     {
+        _state.ThrowIfFaulted();
         var record = GetRecord(fileRef.MftIndex, false);
         record.Reset();
         WriteRecord(record);
@@ -405,6 +431,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public FileRecord GetRecord(long index, bool ignoreMagic, bool ignoreBitmap)
     {
+        _state.ThrowIfFaulted();
         if (!ignoreBitmap && index < FirstAvailableMftIndex
             && _bitmap is not null && !_bitmap.IsPresent(index))
         {
@@ -426,13 +453,13 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             {
                 _recordStream.Position = index * RecordSize;
 
-                result = new FileRecord(_bytesPerSector);
+                result = new FileRecord(_bytesPerSector, _state);
                 result.FromStream(_recordStream, RecordSize, ignoreMagic);
                 result.LoadedIndex = (uint)index;
             }
             else
             {
-                result = new FileRecord(_bytesPerSector, RecordSize, (uint)index);
+                result = new FileRecord(_bytesPerSector, RecordSize, (uint)index, _state);
             }
 
             _recordCache[index] = result;
@@ -442,8 +469,122 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         return null;
     }
 
+    // Whole FILE records in max(4R, min(C, 16R)); divide first to avoid a byte-count overflow.
+    internal static int GetMirrorRecordCount(long clusterSize, int recordSize) =>
+        (int)Math.Max(4L, Math.Min(16L, clusterSize / recordSize));
+
+    private long? GetMirrorWritePosition(FileRecord record)
+    {
+        var context = _self.Context;
+        var index = record.MasterFileTableIndex;
+        if (index >= GetMirrorRecordCount(BytesPerCluster, RecordSize) || context.GetFileByIndex == null)
+        {
+            // The formatter writes the bootstrap records before installing the file lookup callback.
+            return null;
+        }
+
+        // Qualify the actual destination before serializing or changing the primary.
+        if (_bitmap?.IsPresent(MftMirrorIndex) == false)
+        {
+            throw new IOException("$MFTMirr base FILE is unallocated.");
+        }
+
+        var mirror = index == MftMirrorIndex ? record : GetRecord(MftMirrorIndex, false, true);
+        if (mirror == null ||
+            mirror.MasterFileTableIndex != MftMirrorIndex || mirror.BaseFile.Value != 0 ||
+            (mirror.Flags & (FileRecordFlags.InUse | FileRecordFlags.IsDirectory)) != FileRecordFlags.InUse)
+        {
+            throw new IOException("Missing or invalid $MFTMirr base FILE.");
+        }
+
+        if (mirror.GetAttribute(AttributeType.AttributeList) != null)
+        {
+            throw new IOException("Writing an $MFTMirr with an attribute list is unsupported.");
+        }
+
+        if (mirror.Attributes.Count(a => a.AttributeType == AttributeType.Data && a.Name == null) != 1 ||
+            mirror.GetAttribute(AttributeType.Data) is not NonResidentAttributeRecord data ||
+            data.StartVcn != 0 || data.Flags != AttributeFlags.None)
+        {
+            throw new IOException("Missing or unsupported $MFTMirr unnamed data attribute.");
+        }
+
+        var clusterSize = BytesPerCluster;
+        var start = context.BiosParameterBlock.MftMirrorCluster;
+        var allocation = context.ClusterBitmap ?? throw new IOException("Cannot verify $MFTMirr cluster allocation.");
+        var volumeClusters = allocation.TotalClusters;
+        if (data.InitializedDataLength < 0 || data.DataLength < data.InitializedDataLength ||
+            data.AllocatedLength < data.DataLength || data.AllocatedLength % clusterSize != 0 ||
+            start <= 0 || start >= volumeClusters)
+        {
+            throw new IOException("Invalid $MFTMirr lengths or boot-sector location.");
+        }
+
+        // On supported layouts the mirror occupies contiguous storage starting at the BPB LCN.
+        // Validate the run list itself, including its VCN coverage. Stream length alone can hide a hole.
+        long mapped = 0;
+        var expectedOffset = start;
+        foreach (var run in data.DataRuns)
+        {
+            if (run.RunOffset != expectedOffset)
+            {
+                throw new IOException(mapped == 0 ? "$MFTMirr does not start at its boot-sector location."
+                    : "Writing a noncontiguous $MFTMirr is unsupported.");
+            }
+
+            if (run.IsSparse || run.RunLength <= 0 ||
+                run.RunLength > volumeClusters - start - mapped)
+            {
+                throw new IOException("Invalid $MFTMirr allocation.");
+            }
+
+            mapped += run.RunLength;
+            expectedOffset = run.RunLength; // Next LCN is relative to the beginning of this run.
+        }
+
+        if (mapped != data.AllocatedLength / clusterSize ||
+            (data.LastVcn != mapped - 1 && !(mapped == 0 && data.LastVcn == 0)))
+        {
+            throw new IOException("$MFTMirr mapping disagrees with its declared allocation.");
+        }
+
+        if (DataAttribute?.PrimaryRecord is not NonResidentAttributeRecord primary ||
+            primary.StartVcn != 0 || primary.DataRuns.Count == 0 || primary.DataRuns[0].IsSparse ||
+            primary.DataRuns[0].RunOffset != context.BiosParameterBlock.MftCluster)
+        {
+            throw new IOException("$MFT data does not start at its boot-sector location.");
+        }
+
+        // Include the primary allocation bitmap and any nonresident attribute list as well as $MFT:$DATA.
+        foreach (var range in _self.AllAttributes.SelectMany(attribute => attribute.GetClusters()))
+        {
+            if (range.Offset < 0 || range.Count <= 0 || range.Count > volumeClusters - range.Offset ||
+                (range.Offset < start + mapped && start < range.Offset + range.Count))
+            {
+                throw new IOException("$MFT has invalid storage or overlaps $MFTMirr.");
+            }
+        }
+
+        if (index >= data.InitializedDataLength / RecordSize)
+        {
+            return null;
+        }
+
+        long offset = (long)index * RecordSize;
+        for (long cluster = offset / clusterSize; cluster <= (offset + RecordSize - 1) / clusterSize; cluster++)
+        {
+            if (!allocation.Bitmap.IsPresent(start + cluster))
+            {
+                throw new IOException("$MFTMirr destination cluster is marked free.");
+            }
+        }
+
+        return start * clusterSize + offset;
+    }
+
     public void WriteRecord(FileRecord record)
     {
+        _state.ThrowIfFaulted();
         if (record.Size > RecordSize)
         {
             throw new IOException("Attempting to write over-sized MFT record");
@@ -456,6 +597,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         // each copy. NTFS implementations compare $MFTMirr to $MFT verbatim at mount
         // time, so ntfs-3g would fail with "$MFTMirr does not match $MFT" and chkdsk
         // would report corruption.
+        var mirrorPosition = GetMirrorWritePosition(record);
         byte[] allocated = null;
         var buffer = RecordSize <= 1024
             ? stackalloc byte[RecordSize]
@@ -469,6 +611,14 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             _recordStream.Write(buffer);
             _recordStream.Flush();
 
+            if (mirrorPosition.HasValue)
+            {
+                // A fixed physical write cannot initialize, extend or reallocate the mirror.
+                var volume = _self.Context.RawStream;
+                volume.Position = mirrorPosition.Value;
+                volume.Write(buffer);
+            }
+
             // We may have modified our own meta-data by extending the data stream, so
             // make sure our records are up-to-date.
             if (_self.MftRecordIsDirty)
@@ -477,19 +627,6 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 dirEntry?.UpdateFrom(_self);
 
                 _self.UpdateRecordInMft();
-            }
-
-            // Need to update Mirror.  OpenRaw is OK because this is short duration, and we don't
-            // extend or otherwise modify any meta-data, just the content of the Data stream.
-            if (record.MasterFileTableIndex < 4 && _self.Context.GetFileByIndex != null)
-            {
-                var mftMirror = _self.Context.GetFileByIndex(MftMirrorIndex);
-                if (mftMirror != null)
-                {
-                    using var s = mftMirror.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite);
-                    s.Position = record.MasterFileTableIndex * RecordSize;
-                    s.Write(buffer);
-                }
             }
         }
         finally
@@ -508,6 +645,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public ClusterMap GetClusterMap()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -582,6 +720,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public (uint IndexInMft, ushort AttributeId)[] GetClusterList()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -615,6 +754,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public ClusterRoles[] GetClusterRoles()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -673,6 +813,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public AllocationBitmap GetAllocationBitMap()
     {
+        _state.ThrowIfFaulted();
         var totalClusterBytes =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,

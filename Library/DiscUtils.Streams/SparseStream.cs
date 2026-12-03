@@ -175,6 +175,11 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual void Clear(int count)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
         byte[]? array = null;
 
         var buffer = count <= 512
@@ -211,6 +216,18 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0)
+        {
+            await WriteAsync(ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         var buffer = ArrayPool<byte>.Shared.Rent(count);
         try
         {
@@ -235,10 +252,17 @@ public abstract class SparseStream : CompatibilityStream
     }
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        new(Read(buffer.Span));
+        cancellationToken.IsCancellationRequested
+            ? new(Task.FromCanceled<int>(cancellationToken))
+            : new(Read(buffer.Span));
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
+        }
+
         Write(buffer.Span);
         return default;
     }

@@ -30,7 +30,7 @@ using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ntfs;
 
-internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
+internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 {
     private readonly NtfsAttribute _attribute;
     private readonly File _file;
@@ -41,14 +41,28 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
         _attribute = attribute;
     }
 
-    public override bool CanRead => true;
+    private NtfsMountState State => _file?.State;
 
-    public override bool CanWrite => _file.Context.RawStream.CanWrite;
+    public override bool CanRead => State?.IsFaulted != true;
 
-    public override long Capacity => _attribute.PrimaryRecord.DataLength;
+    public override bool CanWrite => !State.IsFaulted && _file.Context.RawStream.CanWrite;
+
+    public override long Capacity
+    {
+        get
+        {
+            State?.ThrowIfFaulted();
+            return _attribute.PrimaryRecord.DataLength;
+        }
+    }
+
+    public override void Flush() => State?.ThrowIfFaulted();
+
+    void IFlushGuard.ValidateFlush() => State?.ThrowIfFaulted();
 
     public long MapPosition(long pos)
     {
+        State?.ThrowIfFaulted();
         if (_attribute.IsNonResident)
         {
             return ((IMappedBuffer)_attribute.RawBuffer).MapPosition(pos);
@@ -66,20 +80,17 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
     {
         var record = _attribute.PrimaryRecord;
 
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from file not opened for read");
-        }
+        State?.ThrowIfFaulted();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        if (pos >= Capacity)
+        if (pos >= record.DataLength)
         {
             return 0;
         }
 
         // Limit read to length of attribute
-        var totalToRead = (int)Math.Min(count, Capacity - pos);
+        var totalToRead = (int)Math.Min(count, record.DataLength - pos);
         var toRead = totalToRead;
 
         // Handle uninitialized bytes at end of attribute
@@ -98,20 +109,10 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = extentBuffer.Read(pos + numRead, buffer, offset + numRead, toRead - numRead);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            _attribute.RawBuffer.ReadExactly(pos, buffer, offset, toRead);
         }
-
         return totalToRead;
     }
 
@@ -119,18 +120,17 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
     {
         var record = _attribute.PrimaryRecord;
 
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from file not opened for read");
-        }
+        State?.ThrowIfFaulted();
 
-        if (pos >= Capacity)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (pos >= record.DataLength)
         {
             return 0;
         }
 
         // Limit read to length of attribute
-        var totalToRead = (int)Math.Min(buffer.Length, Capacity - pos);
+        var totalToRead = (int)Math.Min(buffer.Length, record.DataLength - pos);
         var toRead = totalToRead;
 
         // Handle uninitialized bytes at end of attribute
@@ -149,20 +149,10 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = await extentBuffer.ReadAsync(pos + numRead, buffer[numRead..toRead], cancellationToken).ConfigureAwait(false);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            await _attribute.RawBuffer.ReadExactlyAsync(pos, buffer[..toRead], cancellationToken).ConfigureAwait(false);
         }
-
         return totalToRead;
     }
 
@@ -170,18 +160,15 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
     {
         var record = _attribute.PrimaryRecord;
 
-        if (!CanRead)
-        {
-            throw new IOException("Attempt to read from file not opened for read");
-        }
+        State?.ThrowIfFaulted();
 
-        if (pos >= Capacity)
+        if (pos >= record.DataLength)
         {
             return 0;
         }
 
         // Limit read to length of attribute
-        var totalToRead = (int)Math.Min(buffer.Length, Capacity - pos);
+        var totalToRead = (int)Math.Min(buffer.Length, record.DataLength - pos);
         var toRead = totalToRead;
 
         // Handle uninitialized bytes at end of attribute
@@ -200,20 +187,10 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = extentBuffer.Read(pos + numRead, buffer[numRead..toRead]);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            _attribute.RawBuffer.ReadExactly(pos, buffer[..toRead]);
         }
-
         return totalToRead;
     }
 
@@ -221,6 +198,7 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
     {
         if (!CanWrite)
         {
+            State?.ThrowIfFaulted();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -239,6 +217,7 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
 
         if (!CanWrite)
         {
+            State?.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -263,8 +242,11 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
 
         if (!CanWrite)
         {
+            State?.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (buffer.Length == 0)
         {
@@ -285,6 +267,7 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
 
         if (!CanWrite)
         {
+            State?.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -307,7 +290,13 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
 
         if (!CanWrite)
         {
+            State?.ThrowIfFaulted();
             throw new IOException("Attempt to write to file not opened for write");
+        }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
         }
 
         if (count == 0)
@@ -323,16 +312,35 @@ internal class NtfsAttributeBuffer : Buffer, IMappedBuffer
         }
     }
 
-    public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
+    public override async ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
+        if (!CanWrite)
+        {
+            State?.ThrowIfFaulted();
+            throw new IOException("Attempt to write to file not opened for write");
+        }
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
         cancellationToken.ThrowIfCancellationRequested();
-        Clear(pos, count);
-        return default;
+        if (count == 0)
+        {
+            return;
+        }
+
+        var record = _attribute.PrimaryRecord;
+        await _attribute.RawBuffer.ClearAsync(pos, count, cancellationToken).ConfigureAwait(false);
+        if (!record.IsNonResident)
+        {
+            _file.MarkMftRecordDirty();
+        }
     }
 
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
     {
-        return StreamExtent.Intersect(_attribute.RawBuffer.GetExtentsInRange(start, count),
+        var extents = StreamExtent.Intersect(_attribute.RawBuffer.GetExtentsInRange(start, count),
             new StreamExtent(0, Capacity));
+        return State?.GuardEnumeration(extents) ?? extents;
     }
 }

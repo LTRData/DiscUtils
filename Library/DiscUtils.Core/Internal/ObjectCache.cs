@@ -155,6 +155,16 @@ internal class ObjectCache<K, V> where V : class where K : notnull
         _recent.Insert(0, new KeyValuePair<K, V>(key, val));
     }
 
+    internal IEnumerable<V> LiveValues
+    {
+        get
+        {
+            foreach (var entry in _entries.Values)
+                if (entry.TryGetTarget(out var value))
+                    yield return value;
+        }
+    }
+
     internal void Clear()
     {
         _entries.Clear();

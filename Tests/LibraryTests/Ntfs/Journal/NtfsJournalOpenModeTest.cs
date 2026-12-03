@@ -117,6 +117,10 @@ public class NtfsJournalOpenModeTest
         Assert.False(fs.CanWrite);
         Assert.True(fs.DirectoryExists(@"dir\sub"));
         Assert.True(image.AsSpan().SequenceEqual(writable.ToArray()));
+        var raw = fs.RawStream;
+        fs.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => raw.ReadByte());
+        Assert.True(volume.CanRead);
     }
 
     [Theory]

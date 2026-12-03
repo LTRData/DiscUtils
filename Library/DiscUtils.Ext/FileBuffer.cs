@@ -343,7 +343,8 @@ internal class FileBuffer : Buffer, IFileBuffer
             else
             {
                 _context.RawStream.Position = physicalBlock * (long)blockSize + blockOffset;
-                numRead = await _context.RawStream.ReadAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                await _context.RawStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                numRead = toRead;
             }
 
             totalBytesRemaining -= numRead;

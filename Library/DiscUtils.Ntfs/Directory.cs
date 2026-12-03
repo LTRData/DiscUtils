@@ -68,6 +68,7 @@ internal class Directory : File
 
     public void UpdateEntry(DirectoryEntry entry)
     {
+        State.ThrowIfFaulted();
         Index[entry.Details] = entry.Reference;
         UpdateRecordInMft();
     }
@@ -137,7 +138,7 @@ internal class Directory : File
         return new DirectoryEntry(this, entry.Value, entry.Key);
     }
 
-    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    internal static void ValidateFileName(string name)
     {
         if (name.Length > 255)
         {
@@ -148,7 +149,12 @@ internal class Directory : File
         {
             throw new IOException($@"Invalid file name, contains '\0' or '/': {name}");
         }
+    }
 
+    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    {
+        State.ThrowIfFaulted();
+        ValidateFileName(name);
         var newNameRecord = file.GetFileNameRecord(null, true);
         newNameRecord.FileNameNamespace = nameNamespace;
         newNameRecord.FileName = name;
@@ -170,6 +176,7 @@ internal class Directory : File
 
     internal void RemoveEntry(DirectoryEntry dirEntry)
     {
+        State.ThrowIfFaulted();
         var file = _context.GetFileByRef(dirEntry.Reference)
             ?? throw new FileNotFoundException($"Cannot find file '{dirEntry.SearchName}', {dirEntry.Reference}");
 
