@@ -122,6 +122,35 @@ public class LZNT1Test
     [WindowsOnlyFact]
     public void Compress1KBlockSize()
     {
+        var compressor = new LZNT1();
+
+        var compressedLength = 16 * 4096;
+        var compressedData = new byte[compressedLength];
+
+        // Double-check, make sure native code round-trips
+        var nativeCompressed = NativeCompress(_uncompressedData, 0, _uncompressedData.Length, 1024, CompressionFormat.Lznt1);
+        Assert.Equal(_uncompressedData, NativeDecompress(nativeCompressed, 0, nativeCompressed.Length, CompressionFormat.Lznt1));
+
+        compressor.BlockSize = 1024;
+        var r = compressor.TryCompress(_uncompressedData, compressedData, out compressedLength);
+        Assert.Equal(CompressionResult.Compressed, r);
+
+        var duDecompressed = new byte[_uncompressedData.Length];
+        var rc = compressor.TryDecompress(compressedData.AsSpan(0, compressedLength), duDecompressed, out var numDuDecompressed);
+
+        Assert.True(rc);
+
+        var rightSizedDuDecompressed = new byte[numDuDecompressed];
+        Buffer.BlockCopy(duDecompressed, 0, rightSizedDuDecompressed, 0, numDuDecompressed);
+
+        // Note: Due to bug in Windows LZNT1, we compare against native decompression, not the original data, since
+        // Windows LZNT1 corrupts data on decompression when block size != 4096.
+        Assert.Equal(rightSizedDuDecompressed, NativeDecompress(compressedData, 0, compressedLength, CompressionFormat.Lznt1));
+    }
+
+    [WindowsOnlyFact]
+    public void FixedChunkEncoderRoundTripsWhenOneKiBIsRequested()
+    {
         // LZNT1 chunks are always 4096 bytes: the requested size is ignored, as Windows ignores it.
         var compressor = new LZNT1 { BlockSize = 1024 };
         Assert.Equal(4096, compressor.BlockSize);
