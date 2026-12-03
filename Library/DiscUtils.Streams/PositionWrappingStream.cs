@@ -57,14 +57,14 @@ public class PositionWrappingStream : WrappingStream
     {
         if (base.CanSeek)
         {
-            return base.Seek(offset, SeekOrigin.Current);
+            return _position = base.Seek(offset, origin);
         }
 
         offset = origin switch
         {
             SeekOrigin.Begin => offset - _position,
-            SeekOrigin.Current => offset + _position,
-            SeekOrigin.End => Length - offset,
+            SeekOrigin.Current => offset,
+            SeekOrigin.End => checked(Length + offset - _position),
             _ => throw new ArgumentOutOfRangeException(nameof(origin), origin, null),
         };
         if (offset == 0)
@@ -82,6 +82,8 @@ public class PositionWrappingStream : WrappingStream
         while (offset > 0)
         {
             var read = base.Read(buffer[..(int)Math.Min(buffer.Length, offset)]);
+            if (read == 0) throw new EndOfStreamException();
+            _position += read;
             offset -= read;
         }
 

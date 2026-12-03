@@ -33,152 +33,117 @@ using System.Buffers;
 
 namespace DiscUtils.Ntfs.Internals;
 
-internal class WofStream(long uncompressedSize,
-                         int chunkOrder,
-                         int maxChunkSize,
-                         int numChunks,
-                         int chunkTableSize,
-                         long[] chunkTable,
-                         Wof.CompressionFormat compressionFormat,
-                         SparseStream compressedData) : SparseStream
+internal sealed class WofStream : SparseStream
 {
-    private readonly IBlockDecompressor _blockDecompressor = GetDecompressor(compressionFormat);
+    private readonly SparseStream _compressedData;
+    private readonly IBlockDecompressor _decompressor;
+    private readonly long[] _offsets;
+    private readonly long _tableSize;
+    private readonly int _chunkOrder;
+    internal int ChunkSize => 1 << _chunkOrder;
+
+    private WofStream(SparseStream compressed, long length, int order, long tableSize, long[] offsets)
+    {
+        _compressedData = compressed;
+        Length = length;
+        _chunkOrder = order;
+        _tableSize = tableSize;
+        _offsets = offsets;
+        _decompressor = order == 15 ? new Lzx(windowBits: 15) : XpressHuffman.Default;
+    }
+
+    // Takes ownership of the named stream, including when its table cannot be read.
+    internal static WofStream Open(SparseStream compressed, long length, Wof.CompressionFormat format)
+    {
+        try
+        {
+            int order = format switch
+            {
+                Wof.CompressionFormat.XPress4K => 12,
+                Wof.CompressionFormat.XPress8K => 13,
+                Wof.CompressionFormat.XPress16K => 14,
+                Wof.CompressionFormat.LZX => 15,
+                _ => throw new NotSupportedException($"Unsupported WOF compression format {format}")
+            };
+            if (length < 0) throw new InvalidDataException("Negative WOF logical length");
+            long entries = length == 0 ? 0 : (length - 1) >> order;
+            int width = length > uint.MaxValue ? sizeof(long) : sizeof(uint);
+            long tableSize = entries * width;
+            if (tableSize > compressed.Length) throw new InvalidDataException("Incomplete WOF chunk table");
+            if (entries > int.MaxValue) throw new NotSupportedException("WOF chunk table exceeds the supported array size");
+
+            var offsets = new long[(int)entries];
+            if (entries != 0)
+            {
+                long payloadLength = compressed.Length - tableSize;
+                long previous = 0;
+                var page = ArrayPool<byte>.Shared.Rent((int)Math.Min(tableSize, 8192));
+                try
+                {
+                    for (int i = 0; i < offsets.Length;)
+                    {
+                        int count = Math.Min(offsets.Length - i, page.Length / width);
+                        compressed.ReadExactly(page, 0, count * width);
+                        for (int j = 0; j < count; ++j)
+                        {
+                            var field = page.AsSpan(j * width, width);
+                            long offset = width == sizeof(uint) ? EndianUtilities.ToUInt32LittleEndian(field)
+                                : EndianUtilities.ToInt64LittleEndian(field);
+                            if (offset < previous || offset > payloadLength)
+                                throw new InvalidDataException("WOF chunk offset outside the payload or out of order");
+                            offsets[i++] = previous = offset;
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(page);
+                }
+            }
+
+            return new WofStream(compressed, length, order, tableSize, offsets);
+        }
+        catch
+        {
+            compressed.Dispose();
+            throw;
+        }
+    }
 
     public bool IsDisposed { get; private set; }
 
     protected override void Dispose(bool disposing)
     {
-        IsDisposed = true;
-
-        if (disposing)
+        if (disposing && !IsDisposed)
         {
-            if (_blockDecompressor is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-
-            compressedData.Dispose();
+            IsDisposed = true;
+            if (_decompressor is IDisposable disposable) disposable.Dispose();
+            _compressedData.Dispose();
         }
-
-        compressedData = null;
-
         base.Dispose(disposing);
     }
 
-    private (long offset, int size, int chunkSize) PrepareReadChunk(int chunkIndex)
+    private (int stored, int logical) PositionChunk(int available)
     {
-        long offset = chunkTableSize;
-        var chunkSize = maxChunkSize;
-        if (chunkIndex > 0)
-        {
-            offset += chunkTable[chunkIndex - 1];
-        }
+        if (Position < 0 || (Position & (ChunkSize - 1)) != 0)
+            throw new InvalidOperationException("Read not aligned to compression chunks");
 
-        int size;
-        if (chunkIndex < numChunks - 1)
-        {
-            size = (int)(chunkTable[chunkIndex] - offset + chunkTableSize);
-        }
-        else
-        {
-            size = (int)(compressedData.Length - offset);
-            var tail = (int)(Length & (chunkSize - 1));
-
-            if (tail > 0)
-            {
-                chunkSize = tail;
-            }
-        }
-
-        return (offset, size, chunkSize);
+        int logical = (int)Math.Min(Length - Position, ChunkSize);
+        if (available < logical) throw new InvalidOperationException("Read buffer must hold the logical chunk");
+        int index = (int)(Position >> _chunkOrder);
+        long start = index == 0 ? 0 : _offsets[index - 1];
+        long end = index == _offsets.Length ? _compressedData.Length - _tableSize : _offsets[index];
+        long stored = end - start;
+        if (stored < 0 || stored > ChunkSize) throw new InvalidDataException("Invalid WOF stored chunk size");
+        if (stored == 0) throw new NotSupportedException("WOF chunks with no stored bytes are unsupported");
+        _compressedData.Position = _tableSize + start;
+        return ((int)stored, logical);
     }
 
-    private static IBlockDecompressor GetDecompressor(Wof.CompressionFormat compressionFormat) => compressionFormat switch
+    private void Decode(ReadOnlySpan<byte> encoded, Span<byte> logical)
     {
-        Wof.CompressionFormat.LZX => new Lzx(windowBits: 15),
-        Wof.CompressionFormat.XPress4K or Wof.CompressionFormat.XPress8K or Wof.CompressionFormat.XPress16K => XpressHuffman.Default,
-        _ => null,
-    };
-
-    private int ReadChunk(Span<byte> uncompressedData, int chunkIndex)
-    {
-        var (offset, size, chunkSize) = PrepareReadChunk(chunkIndex);
-
-        compressedData.Position = offset;
-
-        if (size == chunkSize || _blockDecompressor is null)
-        {
-            return compressedData.Read(uncompressedData[..chunkSize]);
-        }
-
-        var compressed = ArrayPool<byte>.Shared.Rent(size);
-
-        try
-        {
-            compressedData.ReadExactly(compressed, 0, size);
-
-            _blockDecompressor.TryDecompress(compressed.AsSpan(0, size), uncompressedData[..chunkSize], out var decompressedSize);
-
-            return decompressedSize;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(compressed);
-        }
-    }
-
-    private async ValueTask<int> ReadChunkAsync(Memory<byte> uncompressedData, int chunkIndex, CancellationToken cancellationToken)
-    {
-        var (offset, size, chunkSize) = PrepareReadChunk(chunkIndex);
-
-        compressedData.Position = offset;
-
-        if (size == chunkSize || _blockDecompressor is null)
-        {
-            return await compressedData.ReadAsync(uncompressedData[..chunkSize], cancellationToken).ConfigureAwait(false);
-        }
-
-        var compressed = ArrayPool<byte>.Shared.Rent(size);
-
-        try
-        {
-            await compressedData.ReadExactlyAsync(compressed.AsMemory(0, size), cancellationToken).ConfigureAwait(false);
-
-            _blockDecompressor.TryDecompress(compressed.AsSpan(0, size), uncompressedData.Span[..chunkSize], out var decompressedSize);
-
-            return decompressedSize;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(compressed);
-        }
-    }
-
-    private int ReadChunk(byte[] uncompressedData, int byteOffset, int chunkIndex)
-    {
-        var (offset, size, chunkSize) = PrepareReadChunk(chunkIndex);
-
-        compressedData.Position = offset;
-
-        if (size == chunkSize || _blockDecompressor is null)
-        {
-            return compressedData.Read(uncompressedData, byteOffset, chunkSize);
-        }
-
-        var compressed = ArrayPool<byte>.Shared.Rent(size);
-
-        try
-        {
-            compressedData.ReadExactly(compressed, 0, size);
-
-            _blockDecompressor.TryDecompress(compressed.AsSpan(0, size), uncompressedData.AsSpan(byteOffset, chunkSize), out var decompressedSize);
-
-            return decompressedSize;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(compressed);
-        }
+        if (!_decompressor.TryDecompress(encoded, logical, out int written) || written != logical.Length)
+            throw new InvalidDataException($"WOF chunk at logical offset {Position} did not decode to {logical.Length} bytes");
     }
 
     public override bool CanRead => true;
@@ -187,7 +152,7 @@ internal class WofStream(long uncompressedSize,
 
     public override bool CanWrite => false;
 
-    public override long Length { get; } = uncompressedSize;
+    public override long Length { get; }
 
     public override long Position { get; set; }
 
@@ -196,91 +161,69 @@ internal class WofStream(long uncompressedSize,
 
     public override void Flush() { }
 
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
     public override int Read(Span<byte> buffer)
     {
-        if ((Position & (maxChunkSize - 1)) != 0)
+        int total = 0;
+        while (total < buffer.Length && Position < Length)
         {
-            throw new InvalidOperationException("Read not aligned to compression chunks");
-        }
-
-        var total = 0;
-
-        while (!buffer.IsEmpty && Position < Length)
-        {
-            var block = buffer[..Math.Min(maxChunkSize, Math.Min(buffer.Length, (int)(Length - Position)))];
-
-            var length = ReadChunk(block, (int)(Position >> chunkOrder));
-
-            total += length;
-            Position += length;
-
-            if (length != block.Length)
+            var (stored, logical) = PositionChunk(buffer.Length - total);
+            var destination = buffer.Slice(total, logical);
+            if (stored == logical)
             {
-                break;
+                _compressedData.ReadExactly(destination);
+            }
+            else
+            {
+                var encoded = ArrayPool<byte>.Shared.Rent(stored);
+                try
+                {
+                    _compressedData.ReadExactly(encoded, 0, stored);
+                    Decode(encoded.AsSpan(0, stored), destination);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(encoded);
+                }
             }
 
-            buffer = buffer[length..];
+            total += logical;
+            Position += logical;
         }
-
         return total;
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if ((Position & (maxChunkSize - 1)) != 0)
+        cancellationToken.ThrowIfCancellationRequested();
+        int total = 0;
+        while (total < buffer.Length && Position < Length)
         {
-            throw new InvalidOperationException("Read not aligned to compression chunks");
-        }
-
-        var total = 0;
-
-        while (!buffer.IsEmpty && Position < Length)
-        {
-            var block = buffer[..Math.Min(maxChunkSize, Math.Min(buffer.Length, (int)(Length - Position)))];
-
-            var length = await ReadChunkAsync(block, (int)(Position >> chunkOrder), cancellationToken).ConfigureAwait(false);
-
-            total += length;
-            Position += length;
-
-            if (length != block.Length)
+            cancellationToken.ThrowIfCancellationRequested();
+            var (stored, logical) = PositionChunk(buffer.Length - total);
+            var destination = buffer.Slice(total, logical);
+            if (stored == logical)
             {
-                break;
+                await _compressedData.ReadExactlyAsync(destination, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var encoded = ArrayPool<byte>.Shared.Rent(stored);
+                try
+                {
+                    await _compressedData.ReadExactlyAsync(encoded.AsMemory(0, stored), cancellationToken).ConfigureAwait(false);
+                    Decode(encoded.AsSpan(0, stored), destination.Span);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(encoded);
+                }
             }
 
-            buffer = buffer[length..];
+            total += logical;
+            Position += logical;
         }
-
-        return total;
-    }
-
-    public override int Read(byte[] buffer, int offset, int count)
-    {
-        if ((Position & (maxChunkSize - 1)) != 0)
-        {
-            throw new InvalidOperationException("Read not aligned to compression chunks");
-        }
-
-        var total = 0;
-
-        while (count > 0 && Position < Length)
-        {
-            var block = Math.Min(maxChunkSize, Math.Min(count, (int)(Length - Position)));
-
-            var length = ReadChunk(buffer, offset, (int)(Position >> chunkOrder));
-
-            total += length;
-            Position += length;
-
-            if (length != block)
-            {
-                break;
-            }
-
-            offset += length;
-            count -= length;
-        }
-
         return total;
     }
 

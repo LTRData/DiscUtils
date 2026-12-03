@@ -227,7 +227,7 @@ public class MftMirrorTest
                 if (layout == "fragmented")
                 {
                     var tail = ReadAt(image, last * cluster, 3 * cluster);
-                    var moved = context.ClusterBitmap.AllocateClusters(3, -1, false, 0).Single();
+                    var moved = context.ClusterBitmap.AllocateClusters(3, -1, false, 0).Ranges.Single();
                     Assert.Equal(3, moved.Count);
                     Assert.NotEqual(last, moved.Offset);
                     context.ClusterBitmap.Bitmap.MarkAbsentRange(last, 3);
@@ -331,16 +331,7 @@ public class MftMirrorTest
         }
     }
 
-    private sealed class NativeMirrorTheoryAttribute : TheoryAttribute
-    {
-        public NativeMirrorTheoryAttribute()
-        {
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISCUTILS_DATASET")))
-                Skip = "Set DISCUTILS_DATASET to the Test-Fixtures dataset directory.";
-        }
-    }
-
-    [NativeMirrorTheory]
+    [NtfsDatasetTheory]
     [InlineData("30-seed-c95bfcc2cb5746aaab5a90d3cc0953ab", 38)]
     [InlineData("20-security-d1f5eff52c9e43549e001e1e46ed71dc", 39)]
     public void NativeHighRecordsRemainOutsideMirror(string stage, int slot)

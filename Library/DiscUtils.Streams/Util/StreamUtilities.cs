@@ -57,7 +57,7 @@ public static class StreamUtilities
         ArgumentNullException.ThrowIfNull(buffer);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
-        ArgumentOutOfRangeException.ThrowIfLessThan(buffer.Length, offset + count);
+        ArgumentOutOfRangeException.ThrowIfLessThan((long)buffer.Length, (long)offset + count, nameof(buffer));
 #else
         if (buffer == null)
         {
@@ -74,7 +74,7 @@ public static class StreamUtilities
             throw new ArgumentOutOfRangeException(nameof(count), count, "Count is negative");
         }
 
-        if (buffer.Length < offset + count)
+        if (buffer.Length < (long)offset + count)
         {
             throw new ArgumentException("buffer is too small", nameof(buffer));
         }

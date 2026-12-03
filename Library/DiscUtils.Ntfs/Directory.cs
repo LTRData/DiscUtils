@@ -68,6 +68,7 @@ internal class Directory : File
 
     public void UpdateEntry(DirectoryEntry entry)
     {
+        State.ThrowIfFaulted();
         Index[entry.Details] = entry.Reference;
         UpdateRecordInMft();
     }
@@ -152,6 +153,7 @@ internal class Directory : File
 
     internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
     {
+        State.ThrowIfFaulted();
         ValidateFileName(name);
         var newNameRecord = file.GetFileNameRecord(null, true);
         newNameRecord.FileNameNamespace = nameNamespace;
@@ -174,6 +176,7 @@ internal class Directory : File
 
     internal void RemoveEntry(DirectoryEntry dirEntry)
     {
+        State.ThrowIfFaulted();
         var file = _context.GetFileByRef(dirEntry.Reference)
             ?? throw new FileNotFoundException($"Cannot find file '{dirEntry.SearchName}', {dirEntry.Reference}");
 

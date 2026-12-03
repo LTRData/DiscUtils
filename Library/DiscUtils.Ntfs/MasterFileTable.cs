@@ -113,6 +113,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     private long BytesPerCluster => (long)_bytesPerSector * _sectorsPerCluster;
     private readonly ObjectCache<long, FileRecord> _recordCache;
     private readonly NtfsOptions _options;
+    private readonly NtfsMountState _state;
 
     private SparseStream _recordStream;
 
@@ -134,6 +135,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             24 * RecordSize);
 
         _options = context.Options;
+        _state = context.State;
     }
 
     /// <summary>
@@ -157,7 +159,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                         continue;
                     }
 
-                    var record = new FileRecord(_bytesPerSector);
+                    var record = new FileRecord(_bytesPerSector, _state);
                     record.FromBytes(recordData);
                     record.LoadedIndex = index;
 
@@ -193,6 +195,16 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void Dispose()
     {
+        if (_state.IsFaulted)
+        {
+            var release = new NtfsResourceRelease(_state);
+            release.Close(_recordStream);
+            _recordStream = null;
+            release.Close(_bitmap);
+            _bitmap = null;
+            release.ThrowIfFailed();
+            return;
+        }
         if (_recordStream != null)
         {
             _recordStream.Dispose();
@@ -211,7 +223,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     public FileRecord GetBootstrapRecord()
     {
         _recordStream.Position = 0;
-        var mftSelfRecord = new FileRecord(_bytesPerSector);
+        var mftSelfRecord = new FileRecord(_bytesPerSector, _state);
         mftSelfRecord.FromStream(_recordStream, RecordSize);
         _recordCache[MftIndex] = mftSelfRecord;
         return mftSelfRecord;
@@ -224,7 +236,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         _recordStream?.Dispose();
 
         var bitmapStream = _self.GetStream(AttributeType.Bitmap, null).Value;
-        _bitmap = new Bitmap(bitmapStream.Open(FileAccess.ReadWrite), long.MaxValue);
+        _bitmap = new Bitmap(bitmapStream.Open(FileAccess.ReadWrite), long.MaxValue, _state);
 
         var recordsStream = _self.GetStream(AttributeType.Data, null).Value;
         _recordStream = recordsStream.Open(FileAccess.ReadWrite);
@@ -235,7 +247,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     {
         var bpb = context.BiosParameterBlock;
 
-        var fileRec = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)MftIndex)
+        var fileRec = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)MftIndex, _state)
         {
             Flags = FileRecordFlags.InUse,
             SequenceNumber = 1
@@ -257,7 +269,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         var bitmap = bitmapStream.Open(FileAccess.ReadWrite);
         Wipe(bitmap);
         bitmap.SetLength(8);
-        _bitmap = new Bitmap(bitmap, long.MaxValue);
+        _bitmap = new Bitmap(bitmap, long.MaxValue, _state);
 
         RecordSize = context.BiosParameterBlock.MftRecordSize;
         _bytesPerSector = context.BiosParameterBlock.BytesPerSector;
@@ -299,6 +311,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public FileRecord AllocateRecord(FileRecordFlags flags, bool isMft)
     {
+        _state.ThrowIfFaulted();
         long index;
         if (isMft)
         {
@@ -324,23 +337,34 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         if (index * RecordSize >= _recordStream.Length)
         {
-            var currentRecordCount = _recordStream.Length / RecordSize;
-            var requiredRecordCount = index + 1;
-            var growthRecordCount = GetMftGrowthRecords();
-
-            var newEndIndex = Math.Max(
-                requiredRecordCount,
-                currentRecordCount + growthRecordCount);
-
-            newEndIndex = MathUtilities.RoundUp(
-                newEndIndex,
-                MinimumMftGrowthRecords);
-
-            _recordStream.SetLength(newEndIndex * RecordSize);
+            long newEndIndex;
+            try
+            {
+                var currentRecordCount = _recordStream.Length / RecordSize;
+                var requiredRecordCount = Math.Max(index + 1, currentRecordCount + GetMftGrowthRecords());
+                newEndIndex = MathUtilities.RoundUp(requiredRecordCount, MinimumMftGrowthRecords);
+                _recordStream.SetLength(newEndIndex * RecordSize);
+            }
+            catch (Exception error) when (!_state.IsFaulted)
+            {
+                // Only the bitmap reservation exists for this record. No FILE bytes have been written.
+                try
+                {
+                    using var release = _bitmap.Prepare(index, 1, false);
+                    _bitmap.Submit(release, error);
+                }
+                catch (Exception cleanup)
+                {
+                    var failure = new AggregateException("Unable to release the MFT record reservation", error, cleanup);
+                    _state.SetFault($"releasing MFT record {index}", failure);
+                    throw failure;
+                }
+                throw;
+            }
 
             for (var i = index; i < newEndIndex; ++i)
             {
-                var record = new FileRecord(_bytesPerSector, RecordSize, (uint)i);
+                var record = new FileRecord(_bytesPerSector, RecordSize, (uint)i, _state);
                 WriteRecord(record);
             }
         }
@@ -360,9 +384,10 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public FileRecord AllocateRecord(long index, FileRecordFlags flags)
     {
+        _state.ThrowIfFaulted();
         _bitmap.MarkPresent(index);
 
-        var newRecord = new FileRecord(_bytesPerSector, RecordSize, (uint)index);
+        var newRecord = new FileRecord(_bytesPerSector, RecordSize, (uint)index, _state);
         _recordCache[index] = newRecord;
         newRecord.Flags = FileRecordFlags.InUse | flags;
 
@@ -373,6 +398,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void RemoveRecord(FileRecordReference fileRef)
     {
+        _state.ThrowIfFaulted();
         var record = GetRecord(fileRef.MftIndex, false);
         record.Reset();
         WriteRecord(record);
@@ -405,6 +431,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public FileRecord GetRecord(long index, bool ignoreMagic, bool ignoreBitmap)
     {
+        _state.ThrowIfFaulted();
         if (!ignoreBitmap && index < FirstAvailableMftIndex
             && _bitmap is not null && !_bitmap.IsPresent(index))
         {
@@ -426,13 +453,13 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             {
                 _recordStream.Position = index * RecordSize;
 
-                result = new FileRecord(_bytesPerSector);
+                result = new FileRecord(_bytesPerSector, _state);
                 result.FromStream(_recordStream, RecordSize, ignoreMagic);
                 result.LoadedIndex = (uint)index;
             }
             else
             {
-                result = new FileRecord(_bytesPerSector, RecordSize, (uint)index);
+                result = new FileRecord(_bytesPerSector, RecordSize, (uint)index, _state);
             }
 
             _recordCache[index] = result;
@@ -557,6 +584,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void WriteRecord(FileRecord record)
     {
+        _state.ThrowIfFaulted();
         if (record.Size > RecordSize)
         {
             throw new IOException("Attempting to write over-sized MFT record");
@@ -617,6 +645,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public ClusterMap GetClusterMap()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -691,6 +720,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public (uint IndexInMft, ushort AttributeId)[] GetClusterList()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -724,6 +754,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public ClusterRoles[] GetClusterRoles()
     {
+        _state.ThrowIfFaulted();
         var totalClusters =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,
@@ -782,6 +813,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public AllocationBitmap GetAllocationBitMap()
     {
+        _state.ThrowIfFaulted();
         var totalClusterBytes =
             (int)
             MathUtilities.Ceil(_self.Context.BiosParameterBlock.TotalSectors64,

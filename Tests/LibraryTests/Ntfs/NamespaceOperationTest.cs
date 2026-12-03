@@ -8,6 +8,25 @@ namespace LibraryTests.Ntfs;
 
 public class NamespaceOperationTest
 {
+    [Fact]
+    public void StaleIndexReferencesDoNotResolveToFilesOrDirectories()
+    {
+        using var image = new SparseMemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        fs.CreateDirectory("dir");
+        fs.WriteAllBytes("file", [42]);
+        foreach (var name in new[] { "dir", "file" })
+        {
+            var entry = fs.GetDirectoryEntry(name)!.Value;
+            var stale = new FileRecordReference(entry.Reference.MftIndex, (ushort)(entry.Reference.SequenceNumber + 1));
+            entry.ParentDirectory.UpdateEntry(new DirectoryEntry(entry.ParentDirectory, stale, entry.Details));
+        }
+        Assert.False(fs.DirectoryExists("dir"));
+        Assert.False(fs.FileExists("file"));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetDirectories("dir").ToArray());
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetFiles("dir").ToArray());
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

@@ -114,6 +114,8 @@ public sealed class SparseMemoryBuffer : Buffer
     /// <returns>The actual number of bytes read.</returns>
     public override int Read(long pos, byte[] buffer, int offset, int count)
     {
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
+
         var totalRead = 0;
 
         while (count > 0 && pos < _capacity)
@@ -182,6 +184,12 @@ public sealed class SparseMemoryBuffer : Buffer
     /// <param name="count">The number of bytes to write.</param>
     public override void Write(long pos, byte[] buffer, int offset, int count)
     {
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
+        if (count == 0)
+        {
+            return;
+        }
+
         while (count > 0)
         {
             var chunk = (int)(pos / ChunkSize);
@@ -206,6 +214,11 @@ public sealed class SparseMemoryBuffer : Buffer
 
     public override void Write(long pos, ReadOnlySpan<byte> buffer)
     {
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
         while (buffer.Length > 0)
         {
             var chunk = (int)(pos / ChunkSize);
@@ -235,6 +248,15 @@ public sealed class SparseMemoryBuffer : Buffer
     /// <param name="count">The number of bytes to clear.</param>
     public override void Clear(long pos, int count)
     {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        if (count == 0)
+        {
+            return;
+        }
+
         while (count > 0)
         {
             var chunk = (int)(pos / ChunkSize);
@@ -262,7 +284,15 @@ public sealed class SparseMemoryBuffer : Buffer
 
     public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new(Task.FromCanceled(cancellationToken));
+        }
+
         Clear(pos, count);
         return default;
     }

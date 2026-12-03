@@ -142,25 +142,180 @@ public class MftAttributeTest
         long end;
         using (var fs = NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong))
         {
-            var mft = fs.GetFile(0).Context.Mft;
-            long Records() => mft.DataAttribute.Length / mft.RecordSize;
-            int next = 0;
-            while (Records() < 576)
-                fs.OpenFile($"f{next++}", FileMode.CreateNew).Dispose();
-            Assert.Equal(576, Records());
-
+            fs.OpenFile("filler", FileMode.CreateNew).Dispose();
+            var mft = FillThroughLastRecord(fs);
             if (nearlyFull)
             {
-                using var filler = fs.OpenFile("filler", FileMode.CreateNew);
-                filler.SetLength(fs.AvailableSpace - 96 * mft.RecordSize);
+                // All preparatory directory and object-ID index splits have already occurred.
+                using var filler = fs.OpenFile("filler", FileMode.Open);
+                long budget = 96L * mft.RecordSize;
+                filler.SetLength(fs.AvailableSpace - budget);
+                Assert.Equal(budget, fs.AvailableSpace);
             }
-            while (Records() == 576)
-                fs.OpenFile($"f{next++}", FileMode.CreateNew).Dispose();
-            end = Records();
+
+            fs.OpenFile("trigger", FileMode.CreateNew).Dispose();
+            end = mft.DataAttribute.Length / mft.RecordSize;
             Assert.Equal(576 + expectedGrowth, end);
         }
         using var reopened = new NtfsFileSystem(image);
         var table = reopened.GetFile(0).Context.Mft;
         Assert.Equal(end * table.RecordSize, table.DataAttribute.Length);
+    }
+
+    [Fact]
+    public void FailedMftExtensionReleasesRecordReservation()
+    {
+        using var image = new SparseMemoryStream();
+        var geometry = Geometry.FromCapacity(32L << 20);
+        using (var fs = NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong))
+        {
+            using var filler = fs.OpenFile("filler", FileMode.CreateNew);
+            var mft = FillThroughLastRecord(fs);
+            long budget = 64L * mft.RecordSize - fs.ClusterSize;
+            filler.SetLength(fs.AvailableSpace - budget);
+            Assert.Equal(budget, fs.AvailableSpace);
+            var bitmap = fs.ReadAllBytes("$Bitmap");
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Assert.Equal("Out of disk space", Assert.Throws<IOException>(() =>
+                    fs.OpenFile("trigger", FileMode.CreateNew)).Message);
+                Assert.Null(mft.GetRecord(576, false));
+                Assert.Equal(576L * mft.RecordSize, mft.DataAttribute.Length);
+                Assert.Equal(bitmap, fs.ReadAllBytes("$Bitmap"));
+                Assert.Equal(budget, fs.AvailableSpace);
+            }
+
+            // Make room for the extension and the namespace entry, then retry on this mount.
+            filler.SetLength(0);
+            fs.WriteAllBytes("trigger", new byte[] { 42 });
+            Assert.Equal(576L, fs.GetDirectoryEntry("trigger")!.Value.Reference.MftIndex);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(576L, reopened.GetDirectoryEntry("trigger")!.Value.Reference.MftIndex);
+        Assert.Equal(new byte[] { 42 }, reopened.ReadAllBytes("trigger"));
+    }
+
+    [Theory]
+    [InlineData(15)]
+    [InlineData(16)]
+    public void MinimumExtensionOwnsExactlySixteenClusters(int free)
+    {
+        using var image = new MemoryStream();
+        var geometry = Geometry.FromCapacity(32L << 20);
+        using var fs = NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong);
+        using var filler = fs.OpenFile("filler", FileMode.CreateNew);
+        var mft = FillThroughLastRecord(fs);
+        filler.SetLength(fs.AvailableSpace - free * fs.ClusterSize);
+        var before = CheckAllocation(fs, 576, free);
+
+        if (free == 15)
+        {
+            Assert.Equal("Out of disk space", Assert.Throws<IOException>(
+                () => mft.AllocateRecord(FileRecordFlags.None, false)).Message);
+            Assert.Equal(before, CheckAllocation(fs, 576, 15));
+            fs.GetFile(0).UpdateRecordInMft();
+            using (var published = NtfsTestVolume.RemountReadOnly(image))
+                Assert.Equal(before, CheckAllocation(published, 576, 15));
+
+            filler.SetLength(filler.Length - fs.ClusterSize);
+            before = CheckAllocation(fs, 576, 16);
+        }
+
+        var originalMapping = mft.DataAttribute.GetClusters().SelectMany(r =>
+            Enumerable.Range((int)r.Offset, (int)r.Count)).ToArray();
+        Assert.Equal(576L, mft.AllocateRecord(FileRecordFlags.None, false).MasterFileTableIndex);
+        var after = CheckAllocation(fs, 640, 0);
+        var extension = mft.DataAttribute.GetClusters().SelectMany(r =>
+            Enumerable.Range((int)r.Offset, (int)r.Count)).Except(originalMapping).ToArray();
+        Assert.Equal(16, extension.Length);
+        foreach (int lcn in extension)
+        {
+            Assert.Equal(0, before[lcn >> 3] & (1 << (lcn & 7)));
+            before[lcn >> 3] |= (byte)(1 << (lcn & 7));
+        }
+        Assert.Equal(before, after);
+        fs.GetFile(0).UpdateRecordInMft();
+        using var cold = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal(after, CheckAllocation(cold, 640, 0));
+    }
+
+    private static byte[] CheckAllocation(NtfsFileSystem fs, int records, int free)
+    {
+        var file = fs.GetFile(0);
+        var table = file.Context.Mft;
+        Assert.Equal(4096, fs.ClusterSize);
+        Assert.Equal(1024, table.RecordSize);
+        long length = (long)records * table.RecordSize;
+        var data = table.DataAttribute;
+        Assert.Equal(length, data.Length);
+        Assert.Equal(length, data.PrimaryRecord.InitializedDataLength);
+        Assert.Equal(length, data.PrimaryRecord.AllocatedLength);
+        var bitmap = fs.ReadAllBytes("$Bitmap");
+        var mapped = data.GetClusters().SelectMany(r => Enumerable.Range((int)r.Offset, (int)r.Count)).ToArray();
+        Assert.Equal(length / fs.ClusterSize, mapped.LongLength);
+        Assert.Equal(mapped.Length, mapped.Distinct().Count());
+        Assert.All(mapped, lcn => Assert.True((bitmap[lcn >> 3] & (1 << (lcn & 7))) != 0));
+        long used = 0;
+        for (long i = 0; i < fs.TotalClusters; ++i)
+            used += (bitmap[i >> 3] >> (int)(i & 7)) & 1;
+        Assert.Equal(fs.TotalClusters - free, used);
+        Assert.Equal(used, file.Context.ClusterBitmap.GetUsedClustersCount());
+        Assert.Equal((long)free * fs.ClusterSize, fs.AvailableSpace);
+        using var entries = file.GetAttribute(AttributeType.Bitmap, null).Open(FileAccess.Read);
+        entries.Position = 576 / 8;
+        int bits = entries.ReadByte();
+        Assert.Equal(records > 576, bits >= 0 && (bits & 1) != 0);
+        return bitmap;
+    }
+
+    [Fact]
+    public void FailedRecordReservationCompensationRetiresTheMount()
+    {
+        using var image = new MemoryStream();
+        using var disk = new AllocationOwnershipTest.Device(image);
+        var geometry = Geometry.FromCapacity(32L << 20);
+        using var fs = NtfsFileSystem.Format(disk, "", geometry, 0, geometry.TotalSectorsLong);
+        using var filler = fs.OpenFile("filler", FileMode.CreateNew);
+        var mft = FillThroughLastRecord(fs);
+        filler.SetLength(fs.AvailableSpace - 15 * fs.ClusterSize);
+        var file = fs.GetFile(0);
+        long target = file.GetAttribute(AttributeType.Bitmap, null).GetClusters().First().Offset * fs.ClusterSize + 576 / 8;
+        bool reserved = false;
+        disk.BeforeWrite = (pos, bytes) =>
+        {
+            long offset = target - pos;
+            if (offset < 0 || offset >= bytes.Length) return;
+            bool set = (bytes[(int)offset] & 1) != 0;
+            if (reserved && !set) throw disk.Error;
+            reserved |= set;
+        };
+
+        var error = Assert.Throws<AggregateException>(() => mft.AllocateRecord(FileRecordFlags.None, false));
+        var causes = error.Flatten().InnerExceptions;
+        Assert.Equal("Out of disk space", Assert.IsType<IOException>(causes[0]).Message);
+        Assert.Same(disk.Error, causes[1]);
+        Assert.True(file.State.IsFaulted);
+        int writes = disk.Mutations;
+        var first = Assert.Throws<IOException>(() => fs.AvailableSpace).InnerException;
+        Assert.Equal(causes, Assert.IsType<AggregateException>(first!.InnerException).Flatten().InnerExceptions);
+        file.State.SetFault("later failure", new IOException());
+        Assert.Same(first, Assert.Throws<IOException>(filler.Flush).InnerException);
+        Assert.Throws<IOException>(() => filler.WriteByte(42));
+        filler.Dispose();
+        fs.Dispose();
+        fs.Dispose();
+        Assert.Equal(writes, disk.Mutations);
+        Assert.True(disk.CanRead);
+    }
+
+    private static MasterFileTable FillThroughLastRecord(NtfsFileSystem fs)
+    {
+        var mft = fs.GetFile(0).Context.Mft;
+        for (int i = 0; mft.GetRecord(575, false) == null; i++)
+            fs.OpenFile($"f{i}", FileMode.CreateNew).Dispose();
+        Assert.Equal(576L * mft.RecordSize, mft.DataAttribute.Length);
+        return mft;
     }
 }

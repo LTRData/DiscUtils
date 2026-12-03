@@ -9,6 +9,26 @@ namespace LibraryTests.Ntfs;
 
 public class CompressionUnitTest
 {
+    [Fact]
+    public void PreparedCompressedUnitClearsTheStoredClusterPadding()
+    {
+        using var image = new SparseMemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        var context = fs.GetFile(0).Context;
+        int cluster = (int)fs.ClusterSize;
+        var logical = Enumerable.Repeat((byte)73, 16 * cluster).ToArray();
+        var reference = new byte[logical.Length];
+        context.Options.Compressor.BlockSize = cluster;
+        Assert.Equal(DiscUtils.Compression.CompressionResult.Compressed,
+            context.Options.Compressor.TryCompress(logical, reference, out int encoded));
+        Assert.InRange(encoded, 1, cluster - 1);
+
+        var destination = Enumerable.Repeat((byte)0xab, logical.Length).ToArray();
+        Assert.Equal(1, CompressedClusterStream.PrepareUnit(context, logical, destination));
+        Assert.Equal(reference.Take(encoded), destination.Take(encoded));
+        Assert.All(destination.Skip(encoded).Take(cluster - encoded), b => Assert.Equal(0, b));
+    }
+
     private static void CreateCompressed(NtfsFileSystem fs, int length)
     {
         using var stream = fs.OpenFile("file", FileMode.CreateNew, FileAccess.ReadWrite,

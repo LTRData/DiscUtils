@@ -95,7 +95,7 @@ internal class Index : IDisposable
         if (_file.StreamExists(AttributeType.Bitmap, _name))
         {
             _indexBitmap = new Bitmap(_file.OpenStream(AttributeType.Bitmap, _name, FileAccess.ReadWrite),
-                long.MaxValue);
+                long.MaxValue, _file.State);
         }
     }
 
@@ -144,9 +144,11 @@ internal class Index : IDisposable
     {
         get
         {
+            _file.State.ThrowIfFaulted();
             foreach (var entry in Enumerate(_rootNode))
             {
                 yield return new KeyValuePair<byte[], byte[]>(entry.KeyBuffer, entry.DataBuffer);
+                _file.State.ThrowIfFaulted();
             }
         }
     }
@@ -169,6 +171,7 @@ internal class Index : IDisposable
 
         set
         {
+            _file.State.ThrowIfFaulted();
             _rootNode.TotalSpaceAvailable = _rootNode.CalcSize() +
                                             _file.MftRecordFreeSpace(AttributeType.IndexRoot, _name);
             if (_rootNode.TryFindEntry(key, out var oldEntry, out var node))
@@ -184,6 +187,17 @@ internal class Index : IDisposable
 
     public void Dispose()
     {
+        if (_file.State.IsFaulted)
+        {
+            var release = new NtfsResourceRelease(_file.State);
+            release.Close(AllocationStream);
+            AllocationStream = null;
+            release.Close(_indexBitmap);
+            _indexBitmap = null;
+            _blockCache.Clear();
+            release.ThrowIfFailed();
+            return;
+        }
         if (_indexBitmap != null)
         {
             _indexBitmap.Dispose();
@@ -201,6 +215,7 @@ internal class Index : IDisposable
 
     public IEnumerable<KeyValuePair<byte[], byte[]>> FindAll(IComparable<byte[]> query, bool validate = false)
     {
+        _file.State.ThrowIfFaulted();
         if (validate && (!IsFileIndex || _root.AttributeType != (uint)AttributeType.FileName ||
             _root.CollationRule != AttributeCollationRule.Filename || _root.IndexAllocationSize != _bpb.IndexBufferSize ||
             _root.RawClustersPerIndexRecord == 0))
@@ -211,6 +226,7 @@ internal class Index : IDisposable
         foreach (var entry in FindAllIn(query, _rootNode, validate, depth: 0))
         {
             yield return new KeyValuePair<byte[], byte[]>(entry.KeyBuffer, entry.DataBuffer);
+            _file.State.ThrowIfFaulted();
         }
     }
 
@@ -221,6 +237,7 @@ internal class Index : IDisposable
 
     public bool Remove(byte[] key)
     {
+        _file.State.ThrowIfFaulted();
         _rootNode.TotalSpaceAvailable = _rootNode.CalcSize() +
                                         _file.MftRecordFreeSpace(AttributeType.IndexRoot, _name);
 
@@ -235,6 +252,7 @@ internal class Index : IDisposable
 
     public bool TryGetValue(byte[] key, out byte[] value)
     {
+        _file.State.ThrowIfFaulted();
 
         if (_rootNode.TryFindEntry(key, out var entry, out var node))
         {
@@ -318,6 +336,7 @@ internal class Index : IDisposable
 
     internal bool ShrinkRoot()
     {
+        _file.State.ThrowIfFaulted();
         if (_rootNode.Depose())
         {
             WriteRootNodeToDisk();
@@ -343,6 +362,7 @@ internal class Index : IDisposable
 
     internal IndexBlock AllocateBlock(IndexEntry parentEntry)
     {
+        _file.State.ThrowIfFaulted();
         if (AllocationStream == null)
         {
             _file.CreateStream(AttributeType.IndexAllocation, _name);
@@ -353,7 +373,7 @@ internal class Index : IDisposable
         {
             _file.CreateStream(AttributeType.Bitmap, _name);
             _indexBitmap = new Bitmap(_file.OpenStream(AttributeType.Bitmap, _name, FileAccess.ReadWrite),
-                long.MaxValue);
+                long.MaxValue, _file.State);
         }
 
         var idx = _indexBitmap.AllocateFirstAvailable(0);
@@ -368,6 +388,7 @@ internal class Index : IDisposable
 
     internal void FreeBlock(long vcn)
     {
+        _file.State.ThrowIfFaulted();
         var idx = _root.GetBlockIndex(vcn);
         _indexBitmap.MarkAbsent(idx);
         _blockCache.Remove(vcn);

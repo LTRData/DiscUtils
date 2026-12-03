@@ -34,17 +34,20 @@ internal sealed class ResidentAttributeRecord : AttributeRecord
     private byte _indexedFlag;
     private SparseMemoryBuffer _memoryBuffer;
 
-    public ResidentAttributeRecord(ReadOnlySpan<byte> buffer, out int length)
+    public ResidentAttributeRecord(ReadOnlySpan<byte> buffer, out int length, NtfsMountState state = null)
     {
         Read(buffer, out length);
+        DataBuffer = state == null ? _memoryBuffer : new NtfsGuardedBuffer(state, _memoryBuffer, this);
     }
 
-    public ResidentAttributeRecord(AttributeType type, string name, ushort id, bool indexed, AttributeFlags flags)
+    public ResidentAttributeRecord(AttributeType type, string name, ushort id, bool indexed, AttributeFlags flags,
+                                   NtfsMountState state = null)
         : base(type, name, id, flags)
     {
         _nonResidentFlag = 0;
         _indexedFlag = (byte)(indexed ? 1 : 0);
         _memoryBuffer = new SparseMemoryBuffer(1024);
+        DataBuffer = state == null ? _memoryBuffer : new NtfsGuardedBuffer(state, _memoryBuffer, this);
     }
 
     public override long AllocatedLength
@@ -53,7 +56,7 @@ internal sealed class ResidentAttributeRecord : AttributeRecord
         set => throw new NotSupportedException();
     }
 
-    public Buffer DataBuffer => _memoryBuffer;
+    public Buffer DataBuffer { get; }
 
     public override long DataLength
     {
@@ -104,7 +107,7 @@ internal sealed class ResidentAttributeRecord : AttributeRecord
 
     public override IBuffer GetReadOnlyDataBuffer(INtfsContext context)
     {
-        return _memoryBuffer;
+        return DataBuffer;
     }
 
     public override CookedDataRuns GetCookedDataRuns() => new();

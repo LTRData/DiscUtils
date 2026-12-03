@@ -57,6 +57,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     public VolumeInformation VolumeInfo { get; }
 
+    private NtfsTransaction.Scope BeginOperation()
+    {
+        _context.State.ThrowIfFaulted();
+        return NtfsTransaction.Begin(_context);
+    }
+
     public override Stream RawStream => _context.RawStream;
 
     /// <summary>
@@ -91,12 +97,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             throw new ArgumentNullException(nameof(stream));
         }
 
+        var suppliedStream = stream;
         stream = HandleJournal(stream, journalMode, out var journal);
         JournalInfo = journal;
 
         _context = new NtfsContext
         {
-            RawStream = stream,
             Options = NtfsOptions,
 
             GetFileByIndex = GetFile,
@@ -120,6 +126,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             throw new InvalidFileSystemException("BIOS Parameter Block is invalid for an NTFS file system");
         }
 
+        var storage = new NtfsStorageStream(_context.State, stream,
+            ReferenceEquals(stream, suppliedStream) ? Ownership.None : Ownership.Dispose);
+        _context.RawStream = storage;
         if (NtfsOptions.ReadCacheEnabled)
         {
             var cacheSettings = new BlockCacheSettings
@@ -141,8 +150,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 cacheSettings.OptimumReadSize = cacheSettings.BlockSize;
             }
 
-            _context.RawStream = new BlockCacheStream(SparseStream.FromStream(stream, Ownership.None),
-                Ownership.None, cacheSettings);
+            var cache = new BlockCacheStream(storage, Ownership.None, cacheSettings);
+            _context.RawStream = new NtfsStorageStream(_context.State, cache, Ownership.Dispose, storage);
         }
 
         // Bootstrap the Master File Table
@@ -274,6 +283,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
         set
         {
+            _context.State.ThrowIfFaulted();
             value ??= string.Empty;
 
             if (value.Length > MaxVolumeLabelLength)
@@ -288,7 +298,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new IOException("Unable to set the volume label: the file system is read-only");
             }
 
-            using (NtfsTransaction.Begin())
+            using (BeginOperation())
             {
                 var volumeFile = GetFile(MasterFileTable.VolumeIndex);
 
@@ -306,8 +316,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// Indicates if the file system supports write operations.
     /// </summary>
     public override bool CanWrite
-        // For now, we don't...
-        => !_context.ReadOnly;
+        => !_context.ReadOnly && !_context.State.IsFaulted;
 
     /// <summary>
     /// Gets the size of each cluster (in bytes).
@@ -333,7 +342,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="overwrite">Whether to permit over-writing of an existing file.</param>
     public override void CopyFile(string sourceFile, string destinationFile, bool overwrite)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var sourceParentDirEntry = GetDirectoryEntry(Utilities.GetDirectoryFromPath(sourceFile));
             if (sourceParentDirEntry == null || !sourceParentDirEntry.Value.IsDirectory)
@@ -425,7 +434,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     private void DeleteDirectoryCore(string path, bool recursive)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var entry = GetDirectoryEntry(path ?? string.Empty);
             if (entry == null || !entry.Value.IsDirectory)
@@ -492,7 +501,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="path">The path of the file to delete.</param>
     public override void DeleteFile(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
@@ -539,7 +548,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>true if the directory exists.</returns>
     public override bool DirectoryExists(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             // Special case - root directory
             if (string.IsNullOrEmpty(path))
@@ -561,7 +570,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>true if the file exists.</returns>
     public override bool FileExists(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
@@ -599,14 +608,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Array of directories matching the search pattern.</returns>
     public override IEnumerable<string> GetDirectories(string path, string searchPattern, SearchOption searchOption)
     {
+        _context.State.ThrowIfFaulted();
         var filter = Utilities.ConvertWildcardsToRegEx(searchPattern, ignoreCase: true);
 
-        using (NtfsTransaction.Begin())
+        foreach (var dir in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: true, files: false, FilterEntry))
         {
-            foreach (var dir in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: true, files: false, FilterEntry))
-            {
-                yield return dir;
-            }
+            yield return dir;
         }
     }
 
@@ -620,14 +627,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Array of files matching the search pattern.</returns>
     public override IEnumerable<string> GetFiles(string path, string searchPattern, SearchOption searchOption)
     {
+        _context.State.ThrowIfFaulted();
         var filter = Utilities.ConvertWildcardsToRegEx(searchPattern, ignoreCase: true);
 
-        using (NtfsTransaction.Begin())
+        foreach (var result in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: false, files: true, FilterEntry))
         {
-            foreach (var result in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: false, files: true, FilterEntry))
-            {
-                yield return result;
-            }
+            yield return result;
         }
     }
 
@@ -638,20 +643,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Array of files and subdirectories.</returns>
     public override IEnumerable<string> GetFileSystemEntries(string path)
     {
-        using (NtfsTransaction.Begin())
+        var parentDirEntry = GetDirectoryEntry(path)
+            ?? throw new DirectoryNotFoundException($"The directory '{path}' does not exist");
+
+        var parentDir = GetDirectory(parentDirEntry.Reference)
+            ?? throw new DirectoryNotFoundException($"The directory '{path}' could not be resolved");
+
+        foreach (var entry in parentDir
+            .GetAllEntries(FilterEntry)
+            .Select(m => Utilities.CombinePaths(path, m.Details.FileName)))
         {
-            var parentDirEntry = GetDirectoryEntry(path)
-                ?? throw new DirectoryNotFoundException($"The directory '{path}' does not exist");
-
-            var parentDir = GetDirectory(parentDirEntry.Reference)
-                ?? throw new DirectoryNotFoundException($"The directory '{path}' could not be resolved");
-
-            foreach (var entry in parentDir
-                .GetAllEntries(FilterEntry)
-                .Select(m => Utilities.CombinePaths(path, m.Details.FileName)))
-            {
-                yield return entry;
-            }
+            yield return entry;
         }
     }
 
@@ -678,24 +680,22 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Array of files and subdirectories matching the search pattern.</returns>
     public override IEnumerable<string> GetFileSystemEntries(string path, string searchPattern)
     {
+        _context.State.ThrowIfFaulted();
         var filter = Utilities.ConvertWildcardsToRegEx(searchPattern, ignoreCase: true);
 
-        using (NtfsTransaction.Begin())
+        var parentDirEntry = GetDirectoryEntry(path)
+            ?? throw new DirectoryNotFoundException($"The directory '{path}' does not exist");
+
+        var parentDir = GetDirectory(parentDirEntry.Reference)
+            ?? throw new DirectoryNotFoundException($"The directory '{path}' could not be resolved");
+
+        var results = parentDir.GetAllEntries(FilterEntry)
+            .Where(dirEntry => filter is null || filter(dirEntry.Details.SearchName))
+            .Select(dirEntry => Utilities.CombinePaths(path, dirEntry.Details.FileName));
+
+        foreach (var result in results)
         {
-            var parentDirEntry = GetDirectoryEntry(path)
-                ?? throw new DirectoryNotFoundException($"The directory '{path}' does not exist");
-
-            var parentDir = GetDirectory(parentDirEntry.Reference)
-                ?? throw new DirectoryNotFoundException($"The directory '{path}' could not be resolved");
-
-            var results = parentDir.GetAllEntries(FilterEntry)
-                .Where(dirEntry => filter is null || filter(dirEntry.Details.SearchName))
-                .Select(dirEntry => Utilities.CombinePaths(path, dirEntry.Details.FileName));
-
-            foreach (var result in results)
-            {
-                yield return result;
-            }
+            yield return result;
         }
     }
 
@@ -709,14 +709,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>Array of files and subdirectories matching the search pattern.</returns>
     public override IEnumerable<string> GetFileSystemEntries(string path, string searchPattern, SearchOption searchOption)
     {
+        _context.State.ThrowIfFaulted();
         var filter = Utilities.ConvertWildcardsToRegEx(searchPattern, ignoreCase: true);
 
-        using (NtfsTransaction.Begin())
+        foreach (var result in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: true, files: true, FilterEntry))
         {
-            foreach (var result in DoSearch(path, filter, searchOption == SearchOption.AllDirectories, dirs: true, files: true, FilterEntry))
-            {
-                yield return result;
-            }
+            yield return result;
         }
     }
 
@@ -727,9 +725,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="destinationDirectoryName">The target directory name.</param>
     public override void MoveDirectory(string sourceDirectoryName, string destinationDirectoryName)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
-            using (NtfsTransaction.Begin())
+            using (BeginOperation())
             {
                 var sourceParentDirEntry =
                     GetDirectoryEntry(Utilities.GetDirectoryFromPath(sourceDirectoryName));
@@ -783,7 +781,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="overwrite">Whether to permit a destination file to be overwritten.</param>
     public override void MoveFile(string sourceName, string destinationName, bool overwrite)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var sourceParentDirEntry = GetDirectoryEntry(Utilities.GetDirectoryFromPath(sourceName));
             if (sourceParentDirEntry == null || !sourceParentDirEntry.Value.IsDirectory)
@@ -837,7 +835,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The attributes of the file or directory.</returns>
     public override FileAttributes GetAttributes(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -853,7 +851,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="newValue">The new attributes of the file or directory.</param>
     public override void SetAttributes(string path, FileAttributes newValue)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -936,7 +934,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The creation time.</returns>
     public override DateTime GetCreationTimeUtc(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -952,7 +950,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="newTime">The new time to set.</param>
     public override void SetCreationTimeUtc(string path, DateTime newTime)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             UpdateStandardInformation(path, delegate (StandardInformation si) { si.CreationTime = newTime; });
         }
@@ -965,7 +963,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The last access time.</returns>
     public override DateTime GetLastAccessTimeUtc(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -981,7 +979,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="newTime">The new time to set.</param>
     public override void SetLastAccessTimeUtc(string path, DateTime newTime)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             UpdateStandardInformation(path, delegate (StandardInformation si) { si.LastAccessTime = newTime; });
         }
@@ -994,7 +992,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The last write time.</returns>
     public override DateTime GetLastWriteTimeUtc(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1010,7 +1008,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="newTime">The new time to set.</param>
     public override void SetLastWriteTimeUtc(string path, DateTime newTime)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             UpdateStandardInformation(path, delegate (StandardInformation si) { si.ModificationTime = newTime; });
         }
@@ -1023,7 +1021,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The length in bytes.</returns>
     public override long GetFileLength(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
@@ -1047,7 +1045,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     public override DiscFileInfo GetFileInfo(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             try
             {
@@ -1082,7 +1080,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                                                dirEntry.Value.Details.LastAccessTime, dirEntry.Value.Details.ModificationTime, attr.Length);
                 }
             }
-            catch
+            catch when (!_context.State.IsFaulted)
             {
             }
 
@@ -1092,7 +1090,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     public override DiscFileSystemInfo GetFileSystemInfo(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             try
             {
@@ -1129,7 +1127,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                                                dirEntry.Value.Details.LastAccessTime, dirEntry.Value.Details.ModificationTime, attr.Length);
                 }
             }
-            catch
+            catch when (!_context.State.IsFaulted)
             {
             }
 
@@ -1139,7 +1137,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     public override DiscDirectoryInfo GetDirectoryInfo(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             try
             {
@@ -1164,7 +1162,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                                                        dirEntry.Value.Details.ModificationTime);
                 }
             }
-            catch
+            catch when (!_context.State.IsFaulted)
             {
             }
 
@@ -1201,7 +1199,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// clusters.  Only dedicated clusters will be returned.</remarks>
     public IEnumerable<Range<long, long>> PathToClusters(string path)
     {
-        return GetStreamForMapping(path).GetClusters();
+        return _context.State.GuardEnumeration(GetStreamForMapping(path).GetClusters());
     }
 
     /// <summary>
@@ -1216,7 +1214,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// not what's stored.  To access the contents of a file, use OpenFile.</remarks>
     public IEnumerable<StreamExtent> PathToExtents(string path)
     {
-        return GetStreamForMapping(path).GetAbsoluteExtents();
+        return _context.State.GuardEnumeration(GetStreamForMapping(path).GetAbsoluteExtents());
     }
 
     /// <summary>
@@ -1255,6 +1253,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="linePrefix">The indent to apply to the start of each line of output.</param>
     public void Dump(TextWriter writer, string linePrefix)
     {
+        _context.State.ThrowIfFaulted();
         writer.WriteLine($"{linePrefix}NTFS File System Dump");
         writer.WriteLine($"{linePrefix}=====================");
 
@@ -1342,7 +1341,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The security descriptor.</returns>
     public RawSecurityDescriptor GetSecurity(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1359,7 +1358,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="securityDescriptor">The new security descriptor.</param>
     public void SetSecurity(string path, RawSecurityDescriptor securityDescriptor)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1378,7 +1377,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="path">The file or directory to change.</param>
     public void RemoveSecurity(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path);
             if (dirEntry == null)
@@ -1403,7 +1402,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="reparsePoint">The new reparse point.</param>
     public void SetReparsePoint(string path, ReparsePoint reparsePoint)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1468,7 +1467,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The reparse point information.</returns>
     public ReparsePoint GetReparsePoint(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1494,7 +1493,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="path">The path to the file or directory to remove the reparse point from.</param>
     public void RemoveReparsePoint(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1523,7 +1522,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// </remarks>
     public string GetShortName(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var parentPath = Utilities.GetDirectoryFromPath(path);
             var parentEntry = GetDirectoryEntry(parentPath);
@@ -1569,12 +1568,13 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="shortName">The shortName, which should not include a path.</param>
     public void SetShortName(string path, string shortName)
     {
+        _context.State.ThrowIfFaulted();
         if (!Utilities.Is8Dot3(shortName, ignoreCase: false))
         {
             throw new ArgumentException("Short name is not a valid 8.3 file name", nameof(shortName));
         }
 
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var parentPath = Utilities.GetDirectoryFromPath(path);
             var parentEntry = GetDirectoryEntry(parentPath);
@@ -1630,7 +1630,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The standard file information.</returns>
     public WindowsFileInformation GetFileStandardInformation(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1656,7 +1656,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="info">The standard file information.</param>
     public void SetFileStandardInformation(string path, WindowsFileInformation info)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             UpdateStandardInformation(
                 path,
@@ -1683,7 +1683,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// </remarks>
     public long GetFileId(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -1713,6 +1713,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             if (attr.AttributeType == AttributeType.Data && !string.IsNullOrEmpty(attr.Name))
             {
                 yield return attr.Name;
+                _context.State.ThrowIfFaulted();
             }
         }
     }
@@ -1899,6 +1900,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The Master File Table.</returns>
     public Internals.MasterFileTable GetMasterFileTable()
     {
+        _context.State.ThrowIfFaulted();
         return new Internals.MasterFileTable(_context, _context.Mft);
     }
 
@@ -1909,7 +1911,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="options">Options controlling attributes of the new Director, or <c>null</c> for defaults.</param>
     public void CreateDirectory(string path, NewFileOptions options)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var pathElements = path.Split(Utilities.PathSeparators, StringSplitOptions.RemoveEmptyEntries);
 
@@ -1986,7 +1988,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <returns>The new stream.</returns>
     public SparseStream OpenFile(string path, FileMode mode, FileAccess access, NewFileOptions options)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
@@ -1998,6 +2000,11 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 if (mode is FileMode.Open or FileMode.Truncate)
                 {
                     throw new FileNotFoundException("No such file", path);
+                }
+
+                if (mode == FileMode.Create && _context.ReadOnly)
+                {
+                    throw new IOException("Cannot create a file on a read-only volume");
                 }
 
                 entry = CreateNewFile(dirEntryPath, options);
@@ -2014,28 +2021,28 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 ?? throw new FileNotFoundException("File not found", path);
 
             var ntfsStream = file.GetStream(attributeType, attributeName);
+            if (ntfsStream == null && mode is FileMode.Open or FileMode.Truncate)
+            {
+                throw new FileNotFoundException("No such attribute on file", path);
+            }
+
+            var truncate = mode is FileMode.Create or FileMode.Truncate;
+            if (truncate && _context.ReadOnly)
+            {
+                throw new IOException("Cannot truncate a file on a read-only volume");
+            }
+
             if (ntfsStream == null)
             {
-                if (mode is FileMode.Open or FileMode.Truncate)
-                {
-                    throw new FileNotFoundException("No such attribute on file", path);
-                }
-
-                file.CreateStream(attributeType, attributeName);
+                ntfsStream = file.CreateStream(attributeType, attributeName);
             }
             else if (baseFileExists && mode == FileMode.CreateNew)
             {
                 throw new IOException("File or stream already exists");
             }
 
-            var stream = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, access)
-                ?? throw new InvalidFileSystemException("File system corrupt");
-
-            if (mode is FileMode.Create or FileMode.Truncate)
-            {
-                stream.SetLength(0);
-            }
-            else if (mode == FileMode.Append)
+            var stream = NtfsFileStream.Open(file, entry.Value, ntfsStream.Value.Attribute, access, truncate);
+            if (mode == FileMode.Append)
             {
                 stream.Position = stream.Length;
             }
@@ -2056,7 +2063,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
      )]
     public SparseStream OpenRawStream(string file, AttributeType type, string name, FileAccess access)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var entry = GetDirectoryEntry(file)
                 ?? throw new FileNotFoundException("No such file", file);
@@ -2073,7 +2080,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="destinationName">The name of the new hard link to the file.</param>
     public void CreateHardLink(string sourceName, string destinationName)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var sourceDirEntry = GetDirectoryEntry(sourceName)
                 ?? throw new FileNotFoundException("Source file not found", sourceName);
@@ -2110,7 +2117,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <remarks>All files have at least one hard link.</remarks>
     public int GetHardLinkCount(string path)
     {
-        using (NtfsTransaction.Begin())
+        using (BeginOperation())
         {
             var dirEntry = GetDirectoryEntry(path)
                 ?? throw new FileNotFoundException("File not found", path);
@@ -2149,6 +2156,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <remarks>Having an accurate geometry in the BPB is essential for booting some Operating Systems (e.g. Windows XP).</remarks>
     public void UpdateBiosGeometry(Geometry geometry)
     {
+        _context.State.ThrowIfFaulted();
         _context.BiosParameterBlock.SectorsPerTrack = (ushort)geometry.SectorsPerTrack;
         _context.BiosParameterBlock.NumHeads = (ushort)geometry.HeadsPerCylinder;
 
@@ -2164,6 +2172,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     internal DirectoryEntry? GetDirectoryEntry(string path)
     {
+        _context.State.ThrowIfFaulted();
         return GetDirectoryEntry(GetDirectory(MasterFileTable.RootDirIndex), path);
     }
 
@@ -2173,13 +2182,34 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="disposing">Whether called from Dispose or from a finalizer.</param>
     protected override void Dispose(bool disposing)
     {
-        if (_context != null && _context.Mft != null)
+        if (disposing && _context?.State.IsFaulted == true)
+        {
+            var release = new NtfsResourceRelease(_context.State);
+            release.Close(_context.Mft);
+            _context.Mft = null;
+            release.Close(_context.ClusterBitmap);
+            foreach (var file in _fileCache.LiveValues)
+                file.ReleaseIndexes(release);
+            _fileCache.Clear();
+            _context.SecurityDescriptors = null;
+            _context.ObjectIds = null;
+            _context.ReparsePoints = null;
+            _context.Quotas = null;
+            release.Close(_context.RawStream);
+            release.Close(_context.Options.Compressor as IDisposable);
+            _context.Options.Compressor = null;
+            base.Dispose(disposing);
+            release.ThrowIfFailed();
+            return;
+        }
+
+        if (_context?.Mft != null)
         {
             if (disposing)
             {
                 _context.Mft.Dispose();
+                ((NtfsStorageStream)_context.RawStream).CloseVolume();
             }
-
             _context.Mft = null;
         }
 
@@ -2319,6 +2349,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
     private NtfsStream GetStreamForMapping(string path)
     {
+        _context.State.ThrowIfFaulted();
         var plainPath = ParsePath(path, out var attributeName, out var attributeType);
         var entry = GetDirectoryEntry(plainPath);
         if (entry == null || entry.Value.IsDirectory)
@@ -2786,7 +2817,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// A plugin system for handling reparse points. Handlers for specific tags can register here
     /// with a delegate that handles such reparse points when they are opened.
     /// </summary>
-    internal static ConcurrentDictionary<uint, NtfsReparsePluginHandler> ReparsePlugins => field ??= new()
+    internal static ConcurrentDictionary<uint, NtfsReparsePluginHandler> ReparsePlugins { get; } = new()
     {
         [Wof.ReparsePointTagWofCompressed] = Wof.OpenWofReparsePoint
     };
