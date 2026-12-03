@@ -39,11 +39,8 @@ namespace DiscUtils.Compression;
 /// Implementation of the LZNT1 algorithm used for compressing NTFS files.
 /// </summary>
 /// <remarks>
-/// LZNT1 data is a sequence of chunks of 4096 uncompressed bytes each (the last one may be shorter). Windows works the same
-/// way: <c>RtlCompressBuffer</c> ignores its chunk-size argument for LZNT1, and <c>RtlDecompressBuffer</c> treats every
-/// chunk as 4096 bytes, padding a shorter one with zeros. <see cref="BlockSize"/> is therefore fixed at 4096. How data outside
-/// the specification decodes is chosen by <see cref="Mode"/>: <see cref="Default"/> is <see cref="LZNT1Mode.Strict"/> and
-/// <see cref="WindowsCompatible"/> is <see cref="LZNT1Mode.Windows"/>.
+/// Standard encoding uses 4096-byte chunks. Smaller encoding chunks are supported for compatibility. Windows
+/// can pad short intermediate chunks on decoding. Encoding chunk size and decoding mode are independent.
 /// </remarks>
 public sealed class LZNT1 : IBlockCompressor
 {
@@ -56,66 +53,71 @@ public sealed class LZNT1 : IBlockCompressor
     // the chunk (see CalcCompressionBits), which only covers 4096 positions.
     private const int FixedBlockSize = 0x1000;
 
-    /// <summary>A shared instance that decodes in <see cref="LZNT1Mode.Strict"/> mode.</summary>
-    public static LZNT1 Default => field ??= new();
+    /// <summary>Creates an independent Windows-mode codec with 4096-byte encoding chunks.</summary>
+    public static LZNT1 Default => new();
 
-    /// <summary>A shared instance that decodes in <see cref="LZNT1Mode.Windows"/> mode, as <c>RtlDecompressBuffer</c> does.</summary>
-    public static LZNT1 WindowsCompatible => field ??= new(LZNT1Mode.Windows);
+    /// <summary>Creates an independent Windows-mode codec with 4096-byte encoding chunks.</summary>
+    public static LZNT1 WindowsCompatible => new();
 
-    /// <summary>Creates an instance that decodes in <see cref="LZNT1Mode.Strict"/> mode.</summary>
-    public LZNT1()
-        : this(LZNT1Mode.Strict)
-    {
-    }
+    /// <summary>Creates a Windows-compatible codec with 4096-byte encoding chunks.</summary>
+    public LZNT1() : this(LZNT1Mode.Windows) { }
 
     /// <summary>Creates an instance that decodes in the given mode.</summary>
     public LZNT1(LZNT1Mode mode)
+    {
+        ValidateMode(mode);
+        Mode = mode;
+    }
+
+    private static void ValidateMode(LZNT1Mode mode)
     {
         if (mode is not (LZNT1Mode.Strict or LZNT1Mode.Windows))
         {
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown LZNT1 mode.");
         }
-
-        Mode = mode;
     }
 
     /// <summary>How data outside the specification decodes; compression does not depend on it.</summary>
     public LZNT1Mode Mode { get; }
 
-    private static ImmutableArray<byte> _compressionBits => field.IsDefault ? field = CalcCompressionBits() : field;
+    private static readonly ImmutableArray<byte> _compressionBits = CalcCompressionBits();
 
-    /// <summary>
-    /// The uncompressed chunk size: always 4096. A value set is ignored, as Windows ignores the chunk size for LZNT1; data
-    /// compressed in smaller chunks would decompress wrongly in Windows (each short compressed chunk is padded to 4096 bytes).
-    /// </summary>
+    /// <summary>Encoding chunk size in bytes, from 1 to 4096. Use 4096 for standard Windows streams.</summary>
     public int BlockSize
     {
-        get => FixedBlockSize;
-        set { }
-    }
+        get;
+        set => field = value is >= 1 and <= FixedBlockSize ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    } = FixedBlockSize;
 
+    /// <summary>Compresses with this instance's chunk size. Configure the instance before use.</summary>
     public CompressionResult TryCompress(ReadOnlySpan<byte> source, Span<byte> compressed, out int compressedLength)
+        => TryCompressCore(source, compressed, BlockSize, out compressedLength);
+
+    /// <summary>Compresses with standard 4096-byte chunks using operation-local state.</summary>
+    public static CompressionResult TryCompressBlock(ReadOnlySpan<byte> source, Span<byte> compressed, out int compressedLength)
+        => TryCompressCore(source, compressed, FixedBlockSize, out compressedLength);
+
+    private static CompressionResult TryCompressCore(ReadOnlySpan<byte> source, Span<byte> compressed, int blockSize, out int compressedLength)
     {
         var sourcePointer = 0;
         var destPointer = 0;
-        compressedLength = compressed.Length;
+        compressedLength = 0;
 
         // Set up the Lz Compression Dictionary
         var lzDictionary = new LzWindowDictionary();
         var nonZeroDataFound = false;
 
-        for (var subBlock = 0; subBlock < source.Length; subBlock += FixedBlockSize)
+        for (var subBlock = 0; subBlock < source.Length; subBlock = sourcePointer)
         {
             lzDictionary.MinMatchAmount = 3;
             var sourceCurrentBlock = sourcePointer;
 
-            var decompressedSize = (uint)Math.Min(source.Length - subBlock, FixedBlockSize);
+            var decompressedSize = (uint)Math.Min(source.Length - subBlock, blockSize);
             uint compressedSize = 0;
 
             // Start compression
-            if (destPointer + 2 > compressed.Length)
+            if (compressed.Length - destPointer < 2)
             {
-                compressedLength = 0;
                 return CompressionResult.Incompressible;
             }
 
@@ -125,7 +127,7 @@ public sealed class LZNT1 : IBlockCompressor
 
             while (sourcePointer - subBlock < decompressedSize)
             {
-                if (destPointer + 1 >= compressedLength)
+                if (destPointer >= compressed.Length)
                 {
                     return CompressionResult.Incompressible;
                 }
@@ -140,16 +142,15 @@ public sealed class LZNT1 : IBlockCompressor
                 for (var i = 0; i < 8; i++)
                 {
                     var lengthBits = 16 - _compressionBits[sourcePointer - subBlock];
-                    var lengthMask = (ushort)((1 << _compressionBits[sourcePointer - subBlock]) - 1);
 
-                    lzDictionary.MaxMatchAmount = Math.Min(1 << lengthBits, FixedBlockSize - 1);
+                    lzDictionary.MaxMatchAmount = Math.Min(1 << lengthBits, blockSize - 1);
 
                     var lzSearchMatch = lzDictionary.Search(source[subBlock..],
                         sourcePointer - subBlock, decompressedSize);
                     if (lzSearchMatch.size > 0)
                     {
                         // There is a compression match
-                        if (destPointer + 2 >= compressedLength)
+                        if (compressed.Length - destPointer < 2)
                         {
                             return CompressionResult.Incompressible;
                         }
@@ -160,7 +161,7 @@ public sealed class LZNT1 : IBlockCompressor
                         var rawLength = lzSearchMatch.size;
 
                         var convertedOffset = (rawOffset - 1) << lengthBits;
-                        var convertedSize = (rawLength - 3) & ((1 << lengthMask) - 1);
+                        var convertedSize = rawLength - 3;
 
                         var convertedData = (ushort)(convertedOffset | convertedSize);
                         EndianUtilities.WriteBytesLittleEndian(convertedData, compressed[destPointer..]);
@@ -174,7 +175,7 @@ public sealed class LZNT1 : IBlockCompressor
                     else
                     {
                         // There wasn't a match
-                        if (destPointer + 1 >= compressedLength)
+                        if (destPointer >= compressed.Length)
                         {
                             return CompressionResult.Incompressible;
                         }
@@ -210,9 +211,8 @@ public sealed class LZNT1 : IBlockCompressor
             if (compressedSize >= decompressedSize)
             {
                 var storedLength = (int)decompressedSize;
-                if (headerPosition + 2 + storedLength > compressed.Length)
+                if (compressed.Length - headerPosition - 2 < storedLength)
                 {
-                    compressedLength = 0;
                     return CompressionResult.Incompressible;
                 }
 
@@ -225,7 +225,7 @@ public sealed class LZNT1 : IBlockCompressor
 
                 // Make sure decompression stops by setting the next two bytes to null, prevents us from having to
                 // clear the rest of the array.
-                if (destPointer + 2 <= compressed.Length)
+                if (compressed.Length - destPointer >= 2)
                 {
                     compressed[destPointer] = 0;
                     compressed[destPointer + 1] = 0;
@@ -266,8 +266,17 @@ public sealed class LZNT1 : IBlockCompressor
     /// chunk or reaching before the start of its chunk, and the cases <see cref="Mode"/> lists.
     /// </returns>
     public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+        => TryDecompressBlock(source, decompressed, Mode, out decompressedSize);
+
+    /// <summary>Decodes in Windows mode. The count includes the output prefix written before failure.</summary>
+    public static bool TryDecompressBlock(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+        => TryDecompressBlock(source, decompressed, LZNT1Mode.Windows, out decompressedSize);
+
+    /// <summary>Decodes using the selected tolerance, independent of the encoding chunk size.</summary>
+    public static bool TryDecompressBlock(ReadOnlySpan<byte> source, Span<byte> decompressed, LZNT1Mode mode, out int decompressedSize)
     {
-        var windows = Mode == LZNT1Mode.Windows;
+        ValidateMode(mode);
+        var windows = mode == LZNT1Mode.Windows;
         var sourceIdx = 0;
         decompressedSize = 0;
 
@@ -279,7 +288,7 @@ public sealed class LZNT1 : IBlockCompressor
         // are always checked, even for an empty output.
         while (firstChunk || nextChunkStart < decompressed.Length)
         {
-            if (sourceIdx + 2 > source.Length)
+            if (source.Length - sourceIdx < 2)
             {
                 // Windows reads the first header unconditionally, so input shorter than a header fails.
                 if (windows && firstChunk)
@@ -354,7 +363,7 @@ public sealed class LZNT1 : IBlockCompressor
                         continue;
                     }
 
-                    if (sourceIdx + 2 > chunkEnd)
+                    if (chunkEnd - sourceIdx < 2)
                     {
                         return false;
                     }
@@ -398,14 +407,14 @@ public sealed class LZNT1 : IBlockCompressor
             // the output.
             nextChunkStart = decompressedSize;
             if (decompressedSize - destSubBlockStart < FixedBlockSize && decompressedSize < decompressed.Length
-                && sourceIdx + 2 <= source.Length && EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]) != 0)
+                && source.Length - sourceIdx >= 2 && EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]) != 0)
             {
                 if (!windows)
                 {
                     return false;
                 }
 
-                nextChunkStart = destSubBlockStart + FixedBlockSize;
+                nextChunkStart = destSubBlockStart + Math.Min(FixedBlockSize, decompressed.Length - destSubBlockStart);
             }
         }
 

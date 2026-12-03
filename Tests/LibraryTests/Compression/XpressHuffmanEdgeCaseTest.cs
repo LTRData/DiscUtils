@@ -307,7 +307,7 @@ public class XpressHuffmanEdgeCaseTest
     private static (bool Ok, byte[] Output, int Consumed) Decompress(byte[] compressed, int outputSize, XpressHuffmanMode mode = XpressHuffmanMode.Strict)
     {
         var output = new byte[outputSize];
-        var ok = new XpressHuffman(mode).TryDecompress(compressed, output, out var consumed, out var written);
+        var ok = XpressHuffman.TryDecompress(compressed, output, mode, out var consumed, out var written);
         Assert.InRange(consumed, 0, compressed.Length);
         Assert.InRange(written, 0, outputSize);
         return (ok, output.AsSpan(0, written).ToArray(), consumed);
@@ -1114,9 +1114,9 @@ public class XpressHuffmanEdgeCaseTest
     [Fact]
     public void SharedInstancesHaveTheirModes()
     {
-        Assert.Equal(XpressHuffmanMode.Strict, XpressHuffman.Default.Mode);
+        Assert.Equal(XpressHuffmanMode.Windows, XpressHuffman.Default.Mode);
         Assert.Equal(XpressHuffmanMode.Windows, XpressHuffman.WindowsCompatible.Mode);
-        Assert.Equal(XpressHuffmanMode.Strict, new XpressHuffman().Mode);
+        Assert.Equal(XpressHuffmanMode.Windows, new XpressHuffman().Mode);
         Assert.Throws<ArgumentOutOfRangeException>(() => new XpressHuffman((XpressHuffmanMode)2));
     }
 
@@ -1125,7 +1125,7 @@ public class XpressHuffmanEdgeCaseTest
     {
         var compressed = Block(LengthsOf(('a', 1)), Lits("aaaa"u8.ToArray()), endSymbol: false);
         var output = new byte[4];
-        Assert.False(((IBlockDecompressor)XpressHuffman.Default).TryDecompress(compressed, output, out _));
+        Assert.False(((IBlockDecompressor)new XpressHuffman(XpressHuffmanMode.Strict)).TryDecompress(compressed, output, out _));
         Assert.True(((IBlockDecompressor)XpressHuffman.WindowsCompatible).TryDecompress(compressed, output, out var written));
         Assert.Equal(4, written);
         Assert.Equal("aaaa"u8.ToArray(), output);

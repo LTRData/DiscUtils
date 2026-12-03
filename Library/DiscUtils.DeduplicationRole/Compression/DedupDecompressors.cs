@@ -15,7 +15,7 @@ internal static class DedupDecompressors
 {
     public static void Lznt1(ReadOnlySpan<byte> input, Span<byte> output)
     {
-        if (!LZNT1.WindowsCompatible.TryDecompress(input, output, out var written) || written != output.Length)
+        if (!LZNT1.TryDecompressBlock(input, output, LZNT1Mode.Windows, out var written) || written != output.Length)
         {
             throw new DedupFormatException("A Data Deduplication LZNT1 chunk is malformed or does not fill its length.");
         }
@@ -28,7 +28,7 @@ internal static class DedupDecompressors
 
         try
         {
-            decoded = XpressLz77.WindowsCompatible.TryDecompress(input, output, out written);
+            decoded = XpressLz77.TryDecompress(input, output, XpressLz77Mode.Windows, out written);
         }
         catch (Exception ex) when (ex is InvalidDataException or IndexOutOfRangeException or ArgumentException)
         {
@@ -43,7 +43,7 @@ internal static class DedupDecompressors
 
     public static void XpressHuffman(ReadOnlySpan<byte> input, Span<byte> output)
     {
-        if (!DiscUtils.Compression.XpressHuffman.WindowsCompatible.TryDecompress(input, output, out _, out var written) || written != output.Length)
+        if (!DiscUtils.Compression.XpressHuffman.TryDecompress(input, output, XpressHuffmanMode.Windows, out _, out var written) || written != output.Length)
         {
             throw new DedupFormatException("A Data Deduplication XPRESS Huffman chunk is malformed or does not fill its length.");
         }

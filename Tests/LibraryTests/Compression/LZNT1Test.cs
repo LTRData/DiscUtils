@@ -149,27 +149,22 @@ public class LZNT1Test
     }
 
     [WindowsOnlyFact]
-    public void FixedChunkEncoderRoundTripsWhenOneKiBIsRequested()
+    public void StandardEncoderRoundTripsWithWindows()
     {
-        // LZNT1 chunks are always 4096 bytes: the requested size is ignored, as Windows ignores it.
-        var compressor = new LZNT1 { BlockSize = 1024 };
-        Assert.Equal(4096, compressor.BlockSize);
-
         var compressedData = new byte[16 * 4096];
-        var r = compressor.TryCompress(_uncompressedData, compressedData, out var compressedLength);
+        var r = LZNT1.TryCompressBlock(_uncompressedData, compressedData, out var compressedLength);
         Assert.Equal(CompressionResult.Compressed, r);
 
         Assert.Equal(_uncompressedData, NativeDecompress(compressedData, 0, compressedLength, CompressionFormat.Lznt1));
 
         var decompressed = new byte[_uncompressedData.Length];
-        Assert.True(compressor.TryDecompress(compressedData.AsSpan(0, compressedLength), decompressed, out var numDecompressed));
+        Assert.True(LZNT1.TryDecompressBlock(compressedData.AsSpan(0, compressedLength), decompressed, out var numDecompressed));
         Assert.Equal(_uncompressedData.Length, numDecompressed);
         Assert.Equal(_uncompressedData, decompressed);
     }
 
     /// <summary>
-    /// A compressed chunk that decompresses to less than 4096 bytes and is followed by another chunk is padded with zeros to 4096 bytes,
-    /// as Windows' decompressor does (data written in chunks smaller than 4096 by older versions of this class reads back this way).
+    /// Strict mode validates the signature bits in each chunk header.
     /// </summary>
     [Theory]
     [InlineData(0x10)] // signature 1, uncompressed
@@ -180,10 +175,10 @@ public class LZNT1Test
         // Header 0x?003: a 4-byte chunk whose signature bits (12 to 14) are not 3.
         byte[] compressed = [0x03, headerHigh, 0x01, 0x02, 0x03, 0x04];
 
-        Assert.False(LZNT1.Default.TryDecompress(compressed, new byte[4], out _));
+        Assert.False(new LZNT1(LZNT1Mode.Strict).TryDecompress(compressed, new byte[4], out _));
 
         compressed[1] = 0x30; // the same chunk with signature 3 is valid
-        Assert.True(LZNT1.Default.TryDecompress(compressed, new byte[4], out var written));
+        Assert.True(new LZNT1(LZNT1Mode.Strict).TryDecompress(compressed, new byte[4], out var written));
         Assert.Equal(4, written);
     }
 
@@ -202,7 +197,22 @@ public class LZNT1Test
         Assert.Equal(expected, decompressed);
 
         // A chunk followed by another must hold 4096 bytes in strict mode.
-        Assert.False(LZNT1.Default.TryDecompress(compressed, decompressed, out _));
+        Assert.False(new LZNT1(LZNT1Mode.Strict).TryDecompress(compressed, decompressed, out _));
+    }
+
+    [WindowsOnlyFact]
+    public void WindowsPadsConfiguredOneKiBChunksBetweenDistinctPayloads()
+    {
+        var input = new byte[2048];
+        input.AsSpan(0, 1024).Fill(65);
+        input.AsSpan(1024).Fill(66);
+        var codec = new LZNT1 { BlockSize = 1024 };
+        var encoded = new byte[32];
+        Assert.Equal(CompressionResult.Compressed, codec.TryCompress(input, encoded, out int length));
+        var expected = new byte[4096 + 1024];
+        input.AsSpan(0, 1024).CopyTo(expected);
+        input.AsSpan(1024).CopyTo(expected.AsSpan(4096));
+        Assert.Equal(expected, NativeDecompress(encoded, 0, length, CompressionFormat.Lznt1));
     }
 
     [WindowsOnlyFact]

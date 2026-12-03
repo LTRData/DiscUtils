@@ -51,7 +51,8 @@ public sealed class NtfsOptions : DiscFileSystemOptions
 
     /// <summary>
     /// Gets or sets the compression algorithm used for compressing and decompressing files (default: <see cref="LZNT1.WindowsCompatible"/>,
-    /// which decodes compressed files as Windows does; use <see cref="LZNT1.Default"/> to reject data outside [MS-XCA]).
+    /// owned by this mount). NTFS writes built-in LZNT1 in 4096-byte chunks. External compressors receive
+    /// the volume cluster size before encoding.
     /// </summary>
     public IBlockCompressor Compressor { get; set; }
 

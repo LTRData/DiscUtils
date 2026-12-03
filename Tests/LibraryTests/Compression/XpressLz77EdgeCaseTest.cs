@@ -217,7 +217,7 @@ public class XpressLz77EdgeCaseTest
     private static (bool Ok, byte[] Output) Decompress(byte[] compressed, int outputSize, XpressLz77Mode mode = XpressLz77Mode.Windows)
     {
         var output = new byte[outputSize];
-        var ok = new XpressLz77(mode).TryDecompress(compressed, output, out var written);
+        var ok = XpressLz77.TryDecompress(compressed, output, mode, out var written);
         return (ok, output.AsSpan(0, written).ToArray());
     }
 
@@ -415,7 +415,7 @@ public class XpressLz77EdgeCaseTest
     {
         var compressed = Encode([.. Lits("abc"), Raw32(3, raw)]);
         AssertRejected(compressed, 400);
-        Assert.Throws<InvalidDataException>(() => XpressLz77.WindowsCompatible.Decompress(compressed, new byte[400]));
+        Assert.Throws<InvalidDataException>(() => XpressLz77.Decompress(compressed, new byte[400]));
     }
 
     [Theory]
@@ -550,7 +550,7 @@ public class XpressLz77EdgeCaseTest
                 Assert.Equal(full.AsSpan(0, output.Length).ToArray(), output);
             }
 
-            Assert.Throws<InvalidDataException>(() => XpressLz77.WindowsCompatible.Decompress(cut, new byte[full.Length]));
+            Assert.Throws<InvalidDataException>(() => XpressLz77.Decompress(cut, new byte[full.Length]));
             AssertMatchesWindows(cut, full.Length);
         }
 
@@ -591,7 +591,7 @@ public class XpressLz77EdgeCaseTest
     [Fact]
     public void DecompressThrowsWhenTheDataDoesNotFillTheOutput()
     {
-        Assert.Throws<InvalidDataException>(() => XpressLz77.WindowsCompatible.Decompress(Encode(Lits("abc")), new byte[4]));
+        Assert.Throws<InvalidDataException>(() => XpressLz77.Decompress(Encode(Lits("abc")), new byte[4]));
     }
 
     [Fact]
@@ -632,9 +632,9 @@ public class XpressLz77EdgeCaseTest
         Assert.False(Decompress(compressed, outputSize).Ok);
         AssertMatchesWindows(compressed, outputSize);
 
-        XpressLz77.Default.Decompress(compressed, Span<byte>.Empty);
-        Assert.Throws<InvalidDataException>(() => XpressLz77.WindowsCompatible.Decompress(compressed, Span<byte>.Empty));
-        Assert.True(((IBlockDecompressor)XpressLz77.Default).TryDecompress(compressed, new byte[outputSize], out _));
+        XpressLz77.Decompress(compressed, Span<byte>.Empty, XpressLz77Mode.Strict);
+        Assert.Throws<InvalidDataException>(() => XpressLz77.Decompress(compressed, Span<byte>.Empty));
+        Assert.True(((IBlockDecompressor)new XpressLz77(XpressLz77Mode.Strict)).TryDecompress(compressed, new byte[outputSize], out _));
         Assert.False(((IBlockDecompressor)XpressLz77.WindowsCompatible).TryDecompress(compressed, new byte[outputSize], out _));
     }
 
@@ -655,7 +655,7 @@ public class XpressLz77EdgeCaseTest
     public void ModesAndInstances()
     {
         Assert.Equal(XpressLz77Mode.Windows, XpressLz77.WindowsCompatible.Mode);
-        Assert.Equal(XpressLz77Mode.Strict, XpressLz77.Default.Mode);
+        Assert.Equal(XpressLz77Mode.Windows, XpressLz77.Default.Mode);
         Assert.Equal(XpressLz77Mode.Windows, new XpressLz77().Mode);
         Assert.Equal(XpressLz77Mode.Strict, new XpressLz77(XpressLz77Mode.Strict).Mode);
     }
@@ -664,7 +664,7 @@ public class XpressLz77EdgeCaseTest
     public void DecodesThroughTheBlockDecompressorInterface()
     {
         Token[] tokens = [.. Lits("abc"), Match(3, 300)];
-        foreach (var decompressor in new IBlockDecompressor[] { XpressLz77.WindowsCompatible, XpressLz77.Default })
+        foreach (var decompressor in new IBlockDecompressor[] { XpressLz77.Default, new XpressLz77(XpressLz77Mode.Strict) })
         {
             var output = new byte[303];
             Assert.True(decompressor.TryDecompress(Encode(tokens), output, out var written));

@@ -4,17 +4,31 @@ using System.IO;
 
 namespace DiscUtils.Compression;
 
+/// <summary>Plain XPRESS decoder. Static calls use operation-local state and default to Windows mode.</summary>
 public sealed class XpressLz77 : IBlockDecompressor
 {
-    /// <summary>A decompressor in <see cref="XpressLz77Mode.Windows"/> mode.</summary>
-    public static XpressLz77 WindowsCompatible => field ??= new();
+    /// <summary>Creates an independent Windows-compatible decoder.</summary>
+    public static XpressLz77 WindowsCompatible => new();
 
-    /// <summary>A decompressor in <see cref="XpressLz77Mode.Strict"/> mode.</summary>
-    public static XpressLz77 Default => field ??= new(XpressLz77Mode.Strict);
+    /// <summary>Creates an independent decoder using the default Windows mode.</summary>
+    public static XpressLz77 Default => new();
 
-    public XpressLz77(XpressLz77Mode mode = XpressLz77Mode.Windows)
+    /// <summary>Creates a Windows-compatible decoder.</summary>
+    public XpressLz77() : this(XpressLz77Mode.Windows) { }
+
+    /// <summary>Creates a decoder using the selected policy.</summary>
+    public XpressLz77(XpressLz77Mode mode)
     {
+        ValidateMode(mode);
         Mode = mode;
+    }
+
+    private static void ValidateMode(XpressLz77Mode mode)
+    {
+        if (mode is not (XpressLz77Mode.Strict or XpressLz77Mode.Windows))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
     }
 
     /// <summary>How this instance treats input on which Windows and [MS-XCA] disagree.</summary>
@@ -22,19 +36,23 @@ public sealed class XpressLz77 : IBlockDecompressor
 
     int IBlockDecompressor.BlockSize { get; set; }
 
+    bool IBlockDecompressor.TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+        => TryDecompress(source, decompressed, Mode, out decompressedSize);
+
     /// <summary>
-    /// Decompress XPRESS (Plain LZ77) stream into <paramref name="output"/>, treating input on which Windows and [MS-XCA] disagree
-    /// as <see cref="Mode"/> says.
+    /// Decompress XPRESS (Plain LZ77) stream into <paramref name="output"/> using Windows mode.
     /// </summary>
     /// <param name="compressed">Entire XPRESS block (no container header)</param>
     /// <param name="output">Buffer at least as large as the decompressed data</param>
     /// <param name="decompressedSize">The number of bytes written to <paramref name="output"/></param>
     /// <returns><see langword="false"/> if the data is malformed or does not fit <paramref name="output"/>.</returns>
-    public bool TryDecompress(ReadOnlySpan<byte> compressed, Span<byte> output, out int decompressedSize)
-        => TryDecompressCore(compressed, output, out decompressedSize, Mode);
+    public static bool TryDecompress(ReadOnlySpan<byte> compressed, Span<byte> output, out int decompressedSize)
+        => TryDecompress(compressed, output, XpressLz77Mode.Windows, out decompressedSize);
 
-    private static bool TryDecompressCore(ReadOnlySpan<byte> compressed, Span<byte> output, out int decompressedSize, XpressLz77Mode mode)
+    /// <summary>Decodes to the end marker using the selected policy. The count includes complete tokens written before failure.</summary>
+    public static bool TryDecompress(ReadOnlySpan<byte> compressed, Span<byte> output, XpressLz77Mode mode, out int decompressedSize)
     {
+        ValidateMode(mode);
         // MS-XCA 2.4 Plain LZ77 Decompression: literal/match flags in 32-bit words, used from the top bit; 16-bit match token.
         // As in the specification and Windows, decoding runs until a match flag finds the input at its end.
 
@@ -45,7 +63,7 @@ public sealed class XpressLz77 : IBlockDecompressor
 
         while (true)
         {
-            if (src + 4 > compressed.Length)
+            if (compressed.Length - src < 4)
             {
                 return false;
             }
@@ -79,7 +97,7 @@ public sealed class XpressLz77 : IBlockDecompressor
                 }
 
                 // Match: first 2 bytes are the primary token
-                if (src + 2 > compressed.Length)
+                if (compressed.Length - src < 2)
                 {
                     return false;
                 }
@@ -136,7 +154,7 @@ public sealed class XpressLz77 : IBlockDecompressor
                         }
                         else
                         {
-                            if (src + 2 > compressed.Length)
+                            if (compressed.Length - src < 2)
                             {
                                 return false;
                             }
@@ -148,7 +166,7 @@ public sealed class XpressLz77 : IBlockDecompressor
 
                             if (extendedLength == 0)
                             {
-                                if (src + 4 > compressed.Length)
+                                if (compressed.Length - src < 4)
                                 {
                                     return false;
                                 }
@@ -202,9 +220,14 @@ public sealed class XpressLz77 : IBlockDecompressor
     /// <param name="compressed">Entire XPRESS block (no container header)</param>
     /// <param name="output">Buffer with decompressed size</param>
     /// <exception cref="InvalidDataException">On malformed input, or data that does not fill <paramref name="output"/></exception>
-    public void Decompress(ReadOnlySpan<byte> compressed, Span<byte> output)
+    public static void Decompress(ReadOnlySpan<byte> compressed, Span<byte> output)
+        => Decompress(compressed, output, XpressLz77Mode.Windows);
+
+    /// <summary>Decodes using the selected policy and requires an exact output length.</summary>
+    /// <exception cref="InvalidDataException">The input is malformed or the decoded size differs from the output length.</exception>
+    public static void Decompress(ReadOnlySpan<byte> compressed, Span<byte> output, XpressLz77Mode mode)
     {
-        if (!TryDecompress(compressed, output, out var decompressedSize) || decompressedSize != output.Length)
+        if (!TryDecompress(compressed, output, mode, out var decompressedSize) || decompressedSize != output.Length)
         {
             throw new InvalidDataException("Malformed XPRESS compressed data");
         }

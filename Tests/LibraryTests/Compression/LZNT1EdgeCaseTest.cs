@@ -161,7 +161,7 @@ public class LZNT1EdgeCaseTest
     private static (bool Ok, byte[] Output) Decompress(byte[] compressed, int outputSize, LZNT1? codec = null)
     {
         var output = new byte[outputSize];
-        var ok = (codec ?? LZNT1.Default).TryDecompress(compressed, output, out var written);
+        var ok = (codec ?? new LZNT1(LZNT1Mode.Strict)).TryDecompress(compressed, output, out var written);
         return (ok, output.AsSpan(0, written).ToArray());
     }
 
@@ -185,7 +185,7 @@ public class LZNT1EdgeCaseTest
     /// </summary>
     private static void AssertModes(byte[] compressed, int outputSize, byte[]? strict, byte[]? windows)
     {
-        AssertResult(LZNT1.Default, compressed, outputSize, strict);
+        AssertResult(new LZNT1(LZNT1Mode.Strict), compressed, outputSize, strict);
         AssertResult(LZNT1.WindowsCompatible, compressed, outputSize, windows);
         AssertMatchesWindows(compressed, outputSize);
     }
@@ -628,7 +628,7 @@ public class LZNT1EdgeCaseTest
     {
         var data = Sample("text", 30000);
         var compressed = NativeCompress(data, 0, data.Length, 4096, CompressionFormat.Lznt1);
-        AssertResult(LZNT1.Default, compressed, outputSize, data.AsSpan(0, outputSize).ToArray());
+        AssertResult(new LZNT1(LZNT1Mode.Strict), compressed, outputSize, data.AsSpan(0, outputSize).ToArray());
         AssertMatchesWindows(compressed, outputSize);
     }
 

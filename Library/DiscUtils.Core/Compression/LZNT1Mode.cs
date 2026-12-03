@@ -2,7 +2,7 @@ namespace DiscUtils.Compression;
 
 /// <summary>
 /// How <see cref="LZNT1"/> decodes data that [MS-XCA] 2.5 does not allow, or that Windows treats differently. Compression is
-/// the same in both modes, and data written by Windows or by <see cref="LZNT1"/> decodes the same way in both.
+/// the same in both modes, and standard 4096-byte encoding decodes the same way in both with a sufficiently large output.
 /// </summary>
 public enum LZNT1Mode
 {

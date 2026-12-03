@@ -8,8 +8,7 @@ namespace DiscUtils.Compression;
 /// XPRESS Huffman decompressor that operates directly on spans.
 /// </summary>
 /// <remarks>
-/// How data outside the specification decodes is chosen by <see cref="Mode"/>: <see cref="Default"/> uses
-/// <see cref="XpressHuffmanMode.Strict"/>, and <see cref="WindowsCompatible"/> uses <see cref="XpressHuffmanMode.Windows"/>.
+/// Static calls use independent buffers and operation-local state. The default decoding mode is Windows.
 /// </remarks>
 public class XpressHuffman : IBlockDecompressor
 {
@@ -19,24 +18,28 @@ public class XpressHuffman : IBlockDecompressor
     private const int TableLength = SymbolCount / 2;
     private const int BlockLength = 65536;
 
-    /// <summary>A shared instance that decodes in <see cref="XpressHuffmanMode.Strict"/> mode.</summary>
-    public static XpressHuffman Default => field ??= new();
+    /// <summary>Creates an independent decoder using the default Windows mode.</summary>
+    public static XpressHuffman Default => new();
 
-    /// <summary>A shared instance that decodes in <see cref="XpressHuffmanMode.Windows"/> mode, as <c>RtlDecompressBufferEx</c> does.</summary>
-    public static XpressHuffman WindowsCompatible => field ??= new(XpressHuffmanMode.Windows);
+    /// <summary>Creates an independent Windows-compatible decoder.</summary>
+    public static XpressHuffman WindowsCompatible => new();
 
-    /// <summary>Creates an instance that decodes in <see cref="XpressHuffmanMode.Strict"/> mode.</summary>
-    public XpressHuffman() : this(XpressHuffmanMode.Strict) { }
+    /// <summary>Creates a Windows-compatible decoder.</summary>
+    public XpressHuffman() : this(XpressHuffmanMode.Windows) { }
 
     /// <summary>Creates an instance that decodes in the given mode.</summary>
     public XpressHuffman(XpressHuffmanMode mode)
+    {
+        ValidateMode(mode);
+        Mode = mode;
+    }
+
+    private static void ValidateMode(XpressHuffmanMode mode)
     {
         if (mode is not (XpressHuffmanMode.Strict or XpressHuffmanMode.Windows))
         {
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown XPRESS Huffman mode.");
         }
-
-        Mode = mode;
     }
 
     /// <summary>How data outside the specification decodes.</summary>
@@ -45,8 +48,7 @@ public class XpressHuffman : IBlockDecompressor
     int IBlockDecompressor.BlockSize { get; set; }
 
     /// <summary>
-    /// Decompresses XPRESS Huffman (LZ77+Huffman, [MS-XCA] 2.1 and 2.2) data into a caller-provided destination buffer, decoding data
-    /// outside the specification as <see cref="Mode"/> says.
+    /// Decompresses XPRESS Huffman (LZ77+Huffman, [MS-XCA] 2.1 and 2.2) data into a caller-provided destination buffer in Windows mode.
     /// </summary>
     /// <remarks>
     /// The output is made in blocks of 65536 bytes; each block's input starts with its own 256-byte table of code lengths. A match may run past
@@ -57,20 +59,22 @@ public class XpressHuffman : IBlockDecompressor
     /// <param name="bytesConsumed">Number of source bytes consumed or read ahead by the decoder.</param>
     /// <param name="bytesWritten">Number of bytes written to destination.</param>
     /// <returns><see langword="true"/> on success, otherwise <see langword="false"/>.</returns>
-    public bool TryDecompress(
+    public static bool TryDecompress(
         ReadOnlySpan<byte> source,
         Span<byte> destination,
         out int bytesConsumed,
         out int bytesWritten)
-        => TryDecompressCore(source, destination, Mode, out bytesConsumed, out bytesWritten);
+        => TryDecompress(source, destination, XpressHuffmanMode.Windows, out bytesConsumed, out bytesWritten);
 
-    private static bool TryDecompressCore(
+    /// <summary>Decodes using the selected policy. Both counts report progress even on failure, including input read ahead.</summary>
+    public static bool TryDecompress(
         ReadOnlySpan<byte> source,
         Span<byte> destination,
         XpressHuffmanMode mode,
         out int bytesConsumed,
         out int bytesWritten)
     {
+        ValidateMode(mode);
         Span<byte> codeLengths = stackalloc byte[SymbolCount];
         Span<ushort> sortedSymbols = stackalloc ushort[SymbolCount];
         Span<ushort> lengthCounts = stackalloc ushort[MaxCodeLength + 1];
@@ -111,7 +115,7 @@ public class XpressHuffman : IBlockDecompressor
                 goto done;
             }
 
-            var blockEnd = Math.Min(destination.Length, outPos + BlockLength);
+            var blockEnd = outPos + Math.Min(destination.Length - outPos, BlockLength);
 
             while (outPos < blockEnd)
             {
@@ -365,7 +369,7 @@ public class XpressHuffman : IBlockDecompressor
     }
 
     bool IBlockDecompressor.TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
-        => TryDecompressCore(source, decompressed, Mode, out _, out decompressedSize);
+        => TryDecompress(source, decompressed, Mode, out _, out decompressedSize);
 
     /// <summary>
     /// The input of an XPRESS Huffman stream as [MS-XCA] 2.2.4 reads it: a byte position, and a bit buffer that always holds the next 32 bits
@@ -437,7 +441,7 @@ public class XpressHuffman : IBlockDecompressor
 
             if (_extraBits < 0)
             {
-                if (_position + 2 > _source.Length)
+                if (_source.Length - _position < 2)
                 {
                     return false;
                 }
@@ -464,7 +468,7 @@ public class XpressHuffman : IBlockDecompressor
 
         public bool TryReadRawUInt16(out ushort value)
         {
-            if (_position + 2 > _source.Length)
+            if (_source.Length - _position < 2)
             {
                 value = 0;
                 return false;
@@ -477,7 +481,7 @@ public class XpressHuffman : IBlockDecompressor
 
         public bool TryReadRawUInt32(out uint value)
         {
-            if (_position + 4 > _source.Length)
+            if (_source.Length - _position < 4)
             {
                 value = 0;
                 return false;
