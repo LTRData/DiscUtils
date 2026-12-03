@@ -762,9 +762,16 @@ public class AllocationOwnershipTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CompressionCancellationCompletesOneDestructiveUnitBeforeStopping(bool publicIo = false)
+    public Task CompressionCancellationCompletesOneDestructiveUnitBeforeStopping(bool publicIo = false) =>
+        CheckCompressionCancellation(publicIo, combined: false);
+
+    [Fact]
+    public Task CombinedFlagsRetainCompletedUnitOnCancellation() => CheckCompressionCancellation(true, true);
+
+    private static async Task CheckCompressionCancellation(bool publicIo, bool combined)
     {
         using var v = new Volume(compressed: true, publicIo: publicIo);
+        if (combined) v.EnableCombinedFlags();
         v.Handle.SetLength(2 * Length);
         var raw = UnitPayload(16, 77);
         var before = raw.Concat(raw).ToArray();
@@ -857,9 +864,16 @@ public class AllocationOwnershipTest
     [InlineData(true, 0)]
     [InlineData(false, 2)]
     [InlineData(true, 2)]
-    public async Task FailedPrivateCompressionGrowthPreservesWarmUnit(bool asyncIo, int original)
+    public Task FailedPrivateCompressionGrowthPreservesWarmUnit(bool asyncIo, int original) =>
+        CheckFailedCompressionGrowth(asyncIo, original, combined: false);
+
+    [Fact]
+    public Task CombinedFlagsCompensatePrivateGrowthAndRetry() => CheckFailedCompressionGrowth(true, 2, true);
+
+    private static async Task CheckFailedCompressionGrowth(bool asyncIo, int original, bool combined)
     {
-        using var v = new Volume(compressed: true);
+        using var v = new Volume(compressed: true, publicIo: combined);
+        if (combined) v.EnableCombinedFlags();
         var before = UnitPayload(original, 23);
         await v.Write(asyncIo, 0, before);
         int owned = CheckUnit(v.Fs, before);
@@ -1064,6 +1078,13 @@ public class AllocationOwnershipTest
             Assert.Single(map.GetClusters());
             _bitmapStart = (int)map.OffsetToAbsolutePos(0);
             _bitmapSize = (int)map.Length;
+        }
+
+        internal void EnableCombinedFlags()
+        {
+            Attr.Flags |= AttributeFlags.Sparse;
+            File.MarkMftRecordDirty();
+            File.UpdateRecordInMft();
         }
 
         internal bool IsBitmap(long pos, int count) => pos < _bitmapStart + _bitmapSize && pos + count > _bitmapStart;
