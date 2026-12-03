@@ -67,6 +67,49 @@ public class BufferForwardingTest
     }
 
     [Fact]
+    public async Task SynchronousBufferFailureCanLeavePartialData()
+    {
+        using var buffer = new ImmediateBuffer();
+        using var stream = new BufferStream(buffer, FileAccess.ReadWrite) { Position = 3 };
+        byte[] bytes = { 0, 7 };
+        Assert.Same(buffer.Failure, await Assert.ThrowsAsync<IOException>(() => stream.ReadAsync(bytes, 0, 1)));
+        Assert.Equal(42, bytes[0]);
+        Assert.Equal(3, stream.Position);
+        Assert.Same(buffer.Failure, await Assert.ThrowsAsync<IOException>(() => stream.WriteAsync(bytes, 1, 1)));
+        Assert.Equal(7, buffer.Accepted);
+        Assert.Equal(3, stream.Position);
+
+        var empty = stream.ReadAsync(Memory<byte>.Empty);
+        Assert.True(empty.IsCompleted);
+        Assert.Equal(0, await empty);
+        Assert.Equal(3, stream.Position);
+    }
+
+    private sealed class ImmediateBuffer : DiscUtils.Streams.Buffer
+    {
+        internal readonly IOException Failure = new("partial submission");
+        internal byte Accepted;
+        public override bool CanRead => true;
+        public override bool CanWrite => true;
+        public override long Capacity => 9;
+        public override ValueTask<int> ReadAsync(long pos, Memory<byte> data, CancellationToken token)
+        {
+            if (data.IsEmpty) return new ValueTask<int>(0);
+            data.Span[0] = 42;
+            throw Failure;
+        }
+        public override ValueTask WriteAsync(long pos, ReadOnlyMemory<byte> data, CancellationToken token)
+        {
+            Accepted = data.Span[0];
+            throw Failure;
+        }
+        public override int Read(long pos, Span<byte> data) => throw new InvalidOperationException();
+        public override void Write(long pos, ReadOnlySpan<byte> data) => throw new InvalidOperationException();
+        public override void SetCapacity(long value) => throw new NotSupportedException();
+        public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count) => [];
+    }
+
+    [Fact]
     public async Task SparseMemoryStreamReleasesWholeChunks()
     {
         using var buffer = new SparseMemoryBuffer(1024);

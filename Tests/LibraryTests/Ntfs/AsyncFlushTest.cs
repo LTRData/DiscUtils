@@ -61,7 +61,8 @@ public class AsyncFlushTest
         var payload = Enumerable.Repeat((byte)41, written).ToArray();
         payload.CopyTo(expected, offset);
         handle.Position = offset;
-        handle.Write(payload, 0, payload.Length);
+        if (asyncFlush) await handle.WriteAsync(payload, 0, payload.Length);
+        else handle.Write(payload, 0, payload.Length);
         handle.SetLength(length);
 
         var mount = fs.GetFile(fs.GetDirectoryEntry("file")!.Value.Reference).Context;
@@ -308,7 +309,7 @@ public class AsyncFlushTest
             mft.DataAttribute.OffsetToAbsolutePos(mft.GetRecordOffset(file.MftReference));
         Assert.NotEqual(Address(child) / fs.ClusterSize, Address(parent) / fs.ClusterSize);
         handle.Position = 1;
-        handle.WriteByte(7);
+        await handle.WriteAsync(new byte[] { 7 }.AsMemory());
         disk.RejectAt = target == "first" ? -1 : Address(target == "parent" ? parent : child);
         try
         {
