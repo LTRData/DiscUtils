@@ -35,3 +35,12 @@ internal static class NtfsTestVolume
         return entry.Open(data, FileAccess.ReadWrite);
     }
 }
+
+internal sealed class NtfsDatasetTheoryAttribute : TheoryAttribute
+{
+    public NtfsDatasetTheoryAttribute()
+    {
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISCUTILS_DATASET")))
+            Skip = "Set DISCUTILS_DATASET to the Test-Fixtures dataset directory.";
+    }
+}
