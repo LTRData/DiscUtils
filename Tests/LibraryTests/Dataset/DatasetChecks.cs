@@ -18,6 +18,7 @@ internal static class DatasetChecks
         foreach (var (path, length) in dataset.Files)
         {
             Assert.False(string.IsNullOrEmpty(path));
+            if (dataset.IsExcluded(path)) continue;
             var info = new FileInfo(dataset.Full(path));
 
             if (!info.Exists)

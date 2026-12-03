@@ -11,17 +11,17 @@ namespace LibraryTests.Ntfs;
 public class WindowsCompressionFixtureTest
 {
     // These SHA-256 values, sizes and ranges come from the independent Windows manifests.
-    [NtfsDatasetTheory]
-    [InlineData("w2016-kitchen", 49152)]
-    [InlineData("w2019-kitchen", 49152)]
-    [InlineData("w2025-kitchen", 49152)]
-    [InlineData("w2025-kitchen-512", 46592)]
-    [InlineData("w2025-kitchen-64k", 0)]
-    [InlineData("w2025-kitchen-largefrs", 49152)]
-    [InlineData("w2028pre-kitchen", 49152)]
+    [Theory]
+    [NtfsFixtureData("w2016-kitchen", 49152)]
+    [NtfsFixtureData("w2019-kitchen", 49152)]
+    [NtfsFixtureData("w2025-kitchen", 49152)]
+    [NtfsFixtureData("w2025-kitchen-512", 46592)]
+    [NtfsFixtureData("w2025-kitchen-64k", 0)]
+    [NtfsFixtureData("w2025-kitchen-largefrs", 49152)]
+    [NtfsFixtureData("w2028pre-kitchen", 49152)]
     public async Task ReadWindowsCompressionWorkload(string fixture, int combinedStoredSize)
     {
-        var path = Path.Combine(Environment.GetEnvironmentVariable("DISCUTILS_DATASET")!, "ntfs", fixture + ".vhdx");
+        var path = NtfsDatasetTest.Fixtures.Path(fixture + ".vhdx");
         using var disk = new DiscUtils.Vhdx.Disk(path, FileAccess.Read);
         using var volume = disk.Partitions!.Partitions.Single(p =>
         {

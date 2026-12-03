@@ -331,13 +331,12 @@ public class MftMirrorTest
         }
     }
 
-    [NtfsDatasetTheory]
-    [InlineData("30-seed-c95bfcc2cb5746aaab5a90d3cc0953ab", 38)]
-    [InlineData("20-security-d1f5eff52c9e43549e001e1e46ed71dc", 39)]
+    [Theory]
+    [NtfsFixtureData("30-seed-c95bfcc2cb5746aaab5a90d3cc0953ab", 38, "win-build26100-512e-64k-")]
+    [NtfsFixtureData("20-security-d1f5eff52c9e43549e001e1e46ed71dc", 39, "win-build26100-512e-64k-")]
     public void NativeHighRecordsRemainOutsideMirror(string stage, int slot)
     {
-        var path = Path.Combine(Environment.GetEnvironmentVariable("DISCUTILS_DATASET")!, "ntfs", "mft-mirror",
-            "windows-server-2025", "512e-64k", $"win-build26100-512e-64k-{stage}.vhdx");
+        var path = NtfsDatasetTest.Fixtures.Path($"win-build26100-512e-64k-{stage}.vhdx");
         using var source = System.IO.File.OpenRead(path);
         using var overlay = new SnapshotStream(source, Ownership.None);
         overlay.Snapshot();

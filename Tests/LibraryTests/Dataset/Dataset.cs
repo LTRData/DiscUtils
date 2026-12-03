@@ -8,8 +8,7 @@ namespace LibraryTests.Dataset;
 /// <summary>
 ///     A lab dataset of Windows-built images with manifests, kept in the Test-Fixtures repository (https://github.com/LTRData/Test-Fixtures,
 ///     see its <c>dataset\README.md</c>); <see cref="ReFs.ReFsDataset.ReFs" /> is the ReFS one. Every dataset is a folder <c>&lt;driver&gt;</c>
-///     (<c>ntfs</c>, <c>refs</c>) of one datasets folder: the <c>dataset</c> folder of the Test-Fixtures checkout <see cref="RootVariable" />
-///     names when it is set, else this repository's own <c>dataset</c> folder (for example unpacked from a dataset archive with
+///     (<c>ntfs</c>, <c>refs</c>) of one datasets folder: the directory named by <see cref="RootVariable" /> or its <c>dataset</c> child, else this repository's own <c>dataset</c> folder (for example unpacked from a dataset archive with
 ///     <c>lab-orchestrator archive-expand --dest dataset\&lt;driver&gt;</c>, Test-Fixtures' <c>tools\lab</c>). A dataset whose folder is not
 ///     there is skipped.
 /// </summary>
@@ -24,10 +23,10 @@ namespace LibraryTests.Dataset;
 ///         attribute that calls <see cref="SkipReason" />, and an opener built on <see cref="DatasetImage" />, which refuses a disk format it cannot open.
 ///     </para>
 /// </remarks>
-internal abstract class Dataset
+internal class Dataset
 {
     /// <summary>
-    ///     The Test-Fixtures checkout, whose <c>dataset</c> folder holds a folder per driver; without it, this repository's <c>dataset</c> folder.
+    ///     The directory containing the provider folders, or the Test-Fixtures checkout containing that directory.
     /// </summary>
     public const string RootVariable = "DISCUTILS_DATASET";
 
@@ -37,12 +36,19 @@ internal abstract class Dataset
     private readonly HashSet<string> _excluded;
     private List<(string Path, long Length)>? _files;
 
+    private readonly Lazy<string?> _root;
+
     internal Dataset(string prefix, string driver)
+        : this(prefix, driver, Environment.GetEnvironmentVariable(RootVariable), AppContext.BaseDirectory,
+            Environment.GetEnvironmentVariable(prefix + "_EXCLUDE_IMAGES")) { }
+
+    internal Dataset(string prefix, string driver, string? configuredRoot, string baseDirectory, string? exclusions = null)
     {
         Prefix = prefix;
-        Root = DatasetsFolder() is { } datasets ? System.IO.Path.Combine(datasets, driver) : null;
+        // Defer configuration errors to the test body so xUnit can still discover the case.
+        _root = new Lazy<string?>(() => ProviderFolder(driver, configuredRoot, baseDirectory));
         _excluded = new HashSet<string>(
-            (Environment.GetEnvironmentVariable(ExcludeVariable) ?? string.Empty).Split([';'], StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()),
+            (exclusions ?? string.Empty).Split([';'], StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()),
             StringComparer.OrdinalIgnoreCase);
     }
 
@@ -52,7 +58,7 @@ internal abstract class Dataset
     public string ExcludeVariable => Prefix + "_EXCLUDE_IMAGES";
 
     /// <summary>The dataset folder (<c>&lt;datasets folder&gt;\&lt;driver&gt;</c>), or null when there is no datasets folder.</summary>
-    public string? Root { get; }
+    public string? Root => _root.Value;
 
     public bool Available => Root is not null && Directory.Exists(Root);
 
@@ -88,16 +94,21 @@ internal abstract class Dataset
     /// </summary>
     public string? SkipReason(string? image = null)
     {
-        if (!Available)
-        {
-            return Root is null
-                ? $"No {Prefix} dataset ({RootVariable}, the Test-Fixtures checkout, is not set and there is no dataset folder in the repository)."
-                : $"No {Prefix} dataset at {Root}.";
-        }
-
         try
         {
-            return image is not null && Image(image) is null ? $"{image} is not listed in {Root}\\{ListFileName}." : null;
+            if (!Available)
+            {
+                return Root is null ? $"No {Prefix} dataset configured or found in the repository." : $"No {Prefix} dataset at {Root}.";
+            }
+
+            if (image is null || Image(image) is not null)
+            {
+                return null;
+            }
+
+            return _excluded.Any(p => string.Equals(System.IO.Path.GetFileNameWithoutExtension(p), image, StringComparison.OrdinalIgnoreCase))
+                ? $"{image} is excluded by {ExcludeVariable}."
+                : $"{image} is not listed in {Root}/{ListFileName}.";
         }
         catch (Exception)
         {
@@ -106,7 +117,7 @@ internal abstract class Dataset
     }
 
     /// <summary>Whether <paramref name="path" />'s file name is listed in <see cref="ExcludeVariable" />.</summary>
-    public bool IsExcluded(string path) => _excluded.Count > 0 && _excluded.Contains(System.IO.Path.GetFileName(path));
+    public bool IsExcluded(string path) => _excluded.Count > 0 && _excluded.Contains(System.IO.Path.GetFileName(path.Replace('\\', '/')));
 
     /// <summary>The full path of the listed file named <paramref name="fileName" />, or null when the list does not name it (or it is excluded).</summary>
     public string? TryPath(string fileName) => Find(f => System.IO.Path.GetFileName(f).Equals(fileName, StringComparison.OrdinalIgnoreCase), fileName);
@@ -171,30 +182,40 @@ internal abstract class Dataset
     private string? Find(Func<string, bool> match, string what)
     {
         var found = Files.Select(f => f.Path.Replace('\\', System.IO.Path.DirectorySeparatorChar)).Where(p => match(p) && !IsExcluded(p)).ToList();
-        return found.Count switch
-        {
-            0 => null,
-            1 => Full(found[0]),
-            _ => throw new InvalidOperationException($"{what} is listed {found.Count} times in {Root}\\{ListFileName}: {string.Join(", ", found)}.")
-        };
+        if (found.Count == 0) return null;
+        if (found.Count > 1)
+            throw new InvalidOperationException($"{what} is listed {found.Count} times in {Root}/{ListFileName}: {string.Join(", ", found)}.");
+
+        var path = Full(found[0]);
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"{found[0]} is listed in {Root}/{ListFileName} but missing.", path);
+        return path;
     }
 
-    /// <summary>
-    ///     The <c>dataset</c> folder of the Test-Fixtures checkout <see cref="RootVariable" /> names, else this repository's <c>dataset</c>
-    ///     folder when it exists.
-    /// </summary>
-    private static string? DatasetsFolder()
+    private static string? ProviderFolder(string driver, string? configuredRoot, string baseDirectory)
     {
-        if (Environment.GetEnvironmentVariable(RootVariable) is { Length: > 0 } root)
+        if (!string.IsNullOrEmpty(configuredRoot))
         {
-            return System.IO.Path.Combine(root, "dataset");
+            var root = System.IO.Path.GetFullPath(configuredRoot);
+            var nested = System.IO.Path.Combine(root, "dataset");
+            bool HasProviders(string path) => Directory.Exists(System.IO.Path.Combine(path, driver)) ||
+                (Directory.Exists(path) && Directory.EnumerateDirectories(path).Any(p => File.Exists(System.IO.Path.Combine(p, ListFileName))));
+
+            var direct = HasProviders(root);
+            var child = HasProviders(nested);
+            if (direct && child)
+                throw new InvalidDataException($"{RootVariable} '{root}' is ambiguous: both it and '{nested}' contain provider folders.");
+            if (!direct && !child)
+                throw new DirectoryNotFoundException($"{RootVariable} '{root}' contains no provider folders directly or under 'dataset'.");
+
+            return System.IO.Path.Combine(direct ? root : nested, driver);
         }
 
-        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        for (var directory = new DirectoryInfo(baseDirectory); directory is not null; directory = directory.Parent)
         {
             if (File.Exists(System.IO.Path.Combine(directory.FullName, "DiscUtils.slnx")))
             {
-                var local = System.IO.Path.Combine(directory.FullName, "dataset");
+                var local = System.IO.Path.Combine(directory.FullName, "dataset", driver);
                 return Directory.Exists(local) ? local : null;
             }
         }
