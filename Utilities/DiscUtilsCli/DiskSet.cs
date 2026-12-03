@@ -75,9 +75,9 @@ internal sealed class DiskSet : IDisposable
 
             return set;
         }
-        catch
+        catch (Exception error)
         {
-            set.Dispose();
+            OpenedImage.DisposeAll([set], error);
             throw;
         }
     }
@@ -147,9 +147,13 @@ internal sealed class DiskSet : IDisposable
 
     public void Dispose()
     {
-        foreach (var disk in Disks)
+        try
         {
-            disk.Dispose();
+            OpenedImage.DisposeAll(Disks);
+        }
+        finally
+        {
+            Disks.Clear();
         }
     }
 

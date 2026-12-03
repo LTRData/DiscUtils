@@ -15,11 +15,14 @@ internal sealed class OpenedImage : IDisposable
     public const int WholeDisk = -1;
 
     private readonly bool _ownsDisks;
+    private readonly Stream? _ownedVolume;
+    private bool _disposed;
 
-    private OpenedImage(DiskSet disks, bool ownsDisks, DiscFileSystem fileSystem, string fileSystemName, string volume, int volumeIndex)
+    private OpenedImage(DiskSet disks, bool ownsDisks, DiscFileSystem fileSystem, string fileSystemName, string volume, int volumeIndex, Stream? ownedVolume = null)
     {
         Disks = disks;
         _ownsDisks = ownsDisks;
+        _ownedVolume = ownedVolume;
         FileSystem = fileSystem;
         FileSystemName = fileSystemName;
         Volume = volume;
@@ -47,12 +50,22 @@ internal sealed class OpenedImage : IDisposable
 
     public void Dispose()
     {
-        FileSystem.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        DisposeAll([FileSystem, _ownedVolume, _ownsDisks ? Disks : null]);
+    }
 
-        if (_ownsDisks)
+    internal static void DisposeAll(IEnumerable<IDisposable?> owners, Exception? openingError = null)
+    {
+        List<Exception>? errors = null;
+        foreach (var owner in owners)
         {
-            Disks.Dispose();
+            try { owner?.Dispose(); }
+            catch (Exception ex) { (errors ??= []).Add(ex); }
         }
+        if (errors is not null && openingError is not null) errors.Insert(0, openingError);
+        if (errors?.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+        if (errors is not null) throw new AggregateException(errors);
     }
 
     public static OpenedImage Open(string path, ImageOptions options) => Open([path], options);
@@ -66,9 +79,9 @@ internal sealed class OpenedImage : IDisposable
         {
             return Open(disks, options, ownsDisks: true);
         }
-        catch
+        catch (Exception error)
         {
-            disks.Dispose();
+            DisposeAll([disks], error);
             throw;
         }
     }
@@ -126,7 +139,7 @@ internal sealed class OpenedImage : IDisposable
                 return null;
             }
 
-            return new OpenedImage(disks, ownsDisks, OpenVolume(chosen, detected, options), detected.Name, chosen.Identity, index);
+            return OpenVolume(disks, ownsDisks, chosen, detected, options, index);
         }
 
         for (var i = 0; i < volumes.Length; i++)
@@ -134,7 +147,7 @@ internal sealed class OpenedImage : IDisposable
             // A failed volume (a disk of its set missing) cannot be read; another volume may still be.
             if (volumes[i].Status != LogicalVolumeStatus.Failed && FileSystemManager.DetectFileSystems(volumes[i]).FirstOrDefault() is { } detected)
             {
-                return new OpenedImage(disks, ownsDisks, OpenVolume(volumes[i], detected, options), detected.Name, volumes[i].Identity, i);
+                return OpenVolume(disks, ownsDisks, volumes[i], detected, options, i);
             }
         }
 
@@ -162,8 +175,25 @@ internal sealed class OpenedImage : IDisposable
         return new OpenedImage(disks, ownsDisks, fileSystem, whole.Name, "whole disk", WholeDisk);
     }
 
-    private static DiscFileSystem OpenVolume(VolumeInfo volume, FileSystemInfo detected, ImageOptions options) =>
-        detected.Name == "ReFS" ? new ReFsFileSystem(volume.Open(), ReFsOptions(options)) : detected.Open(volume);
+    internal static OpenedImage OpenVolume(DiskSet disks, bool ownsDisks, VolumeInfo volume, FileSystemInfo detected, ImageOptions options, int index)
+    {
+        var identity = volume.Identity;
+        // Other providers may use the VolumeInfo (for example its geometry). Preserve their existing open contract.
+        if (detected.Name != "ReFS")
+            return new OpenedImage(disks, ownsDisks, detected.Open(volume), detected.Name, identity, index);
+
+        var stream = volume.Open();
+        try
+        {
+            var fs = new ReFsFileSystem(stream, ReFsOptions(options));
+            return new OpenedImage(disks, ownsDisks, fs, detected.Name, identity, index, stream);
+        }
+        catch (Exception error)
+        {
+            DisposeAll([stream], error);
+            throw;
+        }
+    }
 
     private static ReFsFileSystemOptions ReFsOptions(ImageOptions options) =>
         new ReFsFileSystemOptions
