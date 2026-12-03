@@ -323,3 +323,10 @@ To check NuGet documentation after a Release build or pack, run:
 ```
 
 The check verifies that every library/integration package declares and contains its local README and matches its project description. Pass `-PackageDirectory` if packages are written outside the repository. The same check runs in CI after the Release build.
+
+## Developer documentation
+
+- [Build and test instructions](BUILD.md)
+- [Architecture](ARCHITECTURE.md)
+- [Contributing](CONTRIBUTING.md)
+- [AI coding agent instructions](AGENTS.md)
