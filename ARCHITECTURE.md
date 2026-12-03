@@ -24,4 +24,10 @@ A disk container exposes logical sector data, not container headers. A filesyste
 
 Keep ownership, access mode, allocation mappings and unsupported behavior explicit. Read-only inspection is distinct from recovery or mutation. Writable metadata updates must preserve allocation and consistency invariants, including failure and reopen behavior. See [NTFS durability notes](docs/ntfs-journal-replay-durability.md) for an example, not a universal algorithm.
 
+## Shared transformations and consistency boundaries
+
+Keep reusable compression, checksum, hash and cryptographic algorithm implementations in the appropriate shared library. Format implementations own framing, mapping and format-specific policy; they should not fork an algorithm solely to obtain different default settings. Prefer stateless thread-safe static convenience methods, isolated configuration and common algorithm cores. Preserve existing source and binary entry points. See [the implementation guidelines](IMPLEMENTATION_GUIDELINES.md#54-compression-hashing-and-other-data-transformations).
+
+Separate logical data, initialized data, physical allocation and metadata publication. Writable operations need explicit ownership transfer and failure boundaries, including retained and cached views. Ordinary flush is not a universal durability barrier, and an error does not imply complete rollback. The NTFS-specific notes in [docs](docs/) illustrate mount-local operation context, fault containment, allocation compensation, representation changes and async forwarding; other formats should establish their own equivalent contracts where applicable.
+
 Use the current source for API signatures and [registration notes](docs/native-aot-format-registration.md) for discovery changes. The implementation guide is the normative repository-specific checklist; this map is intentionally shorter.
