@@ -35,13 +35,24 @@ public sealed class NtfsOptions : DiscFileSystemOptions
         HideHiddenFiles = true;
         HideSystemFiles = true;
         HideDosFileNames = true;
-        Compressor = LZNT1.Default;
+        Compressor = LZNT1.WindowsCompatible;
         ReadCacheEnabled = true;
         FileLengthFromDirectoryEntries = false;
+        ReadDeduplicatedFiles = true;
     }
 
     /// <summary>
-    /// Gets or sets the compression algorithm used for compressing files.
+    /// Gets or sets a value indicating whether a file optimized by the Windows Server Data Deduplication role (reparse tag 0x80000013) is read
+    /// as Windows reads it, from the volume's chunk store under <c>System Volume Information\Dedup</c> (default: <c>true</c>). The logical data stream is read-only.
+    /// When <c>false</c>, ordinary opens access the underlying sparse stub, including for writes on writable mounts.
+    /// See <c>LTRData.DiscUtils.DeduplicationRole</c>.
+    /// </summary>
+    public bool ReadDeduplicatedFiles { get; set; }
+
+    /// <summary>
+    /// Gets or sets the compression algorithm used for compressing and decompressing files (default: <see cref="LZNT1.WindowsCompatible"/>,
+    /// owned by this mount). NTFS writes built-in LZNT1 in 4096-byte chunks. External compressors receive
+    /// the volume cluster size before encoding.
     /// </summary>
     public IBlockCompressor Compressor { get; set; }
 

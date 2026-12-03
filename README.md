@@ -56,6 +56,8 @@ Filesystem constructors normally expect a stream beginning at the filesystem, su
 | [HFS+](Library/DiscUtils.HfsPlus/README.md) | Yes | No | No | Unix metadata and allocation extents; not APFS |
 | [ISO 9660 / Joliet](Library/DiscUtils.Iso9660/README.md) | Yes | Yes | No | CDReader also supports Rock Ridge; CDBuilder builds new images, including bootable-image scenarios |
 | [NTFS](Library/DiscUtils.Ntfs/README.md) | Yes | Yes | Yes | Alternate data streams, security metadata and guarded `$LogFile` journal recovery |
+| [ReFS 3.x](Library/DiscUtils.ReFs/README.md) | Yes (experimental) | No | No | Alternate data streams, Windows metadata, extended attributes, LZ4/Zstandard compression, checksum verification and opt-in in-memory log replay; used and available space from the mounted checkpoint, excluding the Windows runtime reserve adjustment |
+| [Data Deduplication](Library/DiscUtils.DeduplicationRole/README.md) (Windows Server role) | Yes | No | No | Reads files optimized by Data Deduplication from their chunk store; NTFS and ReFS use it transparently when such a file is opened (`DedupFileSystemReader` requires access to reparse data, the stored stream and the volume’s chunk store for explicit reconstruction); LZNT1/XPRESS chunk compression, hash verification |
 | [SquashFS](Library/DiscUtils.SquashFs/README.md) | Yes | Yes | No | Separate reader and builder; zlib included, other codecs require callbacks |
 | [UDF](Library/DiscUtils.Udf/README.md) | Yes | UDF 2.01 | No | Virtual image builder; size/used/free-space reader properties are not implemented |
 | [XFS](Library/DiscUtils.Xfs/README.md) | Yes | No | No | Unix metadata and allocation extents |
@@ -133,7 +135,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 
 ## Utilities
 
-[Utilities](Utilities) contains applications for image creation, conversion, extraction, inspection and diagnostics. They may have additional platform requirements beyond the libraries.
+[Utilities](Utilities) contains applications for image creation, conversion, extraction, inspection and diagnostics. The existing command-line utilities remain supported. `DiscUtilsCli` is an experimental tool for exercising the ReFS and Windows Data Deduplication readers and exploring a possible unified CLI. Its commands, output and platform support may change. It is not intended for production use. Library qualification is independent of this experiment.
 
 | Utility | Purpose | Requirements / scope |
 | --- | --- | --- |
@@ -142,6 +144,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 | [DiskDump](Utilities/DiskDump) | Inspect disks, partitioning and detected filesystems | Depends on the selected format and transport |
 | [FileExtract](Utilities/FileExtract) | Extract files from supported disk/filesystem images | Depends on the selected format and transport |
 | [ISOCreate](Utilities/ISOCreate) | Build an ISO or UDF image from source files | ISO 9660 by default; `-udf` selects UDF 2.01 |
+| [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image interactively | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
 
 The source tree contains further tools, including BCD, NTFS, VHD and VHDX diagnostics. Consult each utility's help for arguments and restrictions.
 
@@ -323,3 +326,10 @@ To check NuGet documentation after a Release build or pack, run:
 ```
 
 The check verifies that every library/integration package declares and contains its local README and matches its project description. Pass `-PackageDirectory` if packages are written outside the repository. The same check runs in CI after the Release build.
+
+## Developer documentation
+
+- [Build and test instructions](BUILD.md)
+- [Architecture](ARCHITECTURE.md)
+- [Contributing](CONTRIBUTING.md)
+- [AI coding agent instructions](AGENTS.md)

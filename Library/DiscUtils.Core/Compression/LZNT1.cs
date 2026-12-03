@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) 2008-2011, Kenneth Bell
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
@@ -39,51 +39,95 @@ namespace DiscUtils.Compression;
 /// Implementation of the LZNT1 algorithm used for compressing NTFS files.
 /// </summary>
 /// <remarks>
-/// Due to apparent bugs in Window's LZNT1 decompressor, it is <b>strongly</b> recommended that
-/// only the block size of 4096 is used.  Other block sizes corrupt data on decompression.
+/// Standard encoding uses 4096-byte chunks. Smaller encoding chunks are supported for compatibility. Windows
+/// can pad short intermediate chunks on decoding. Encoding chunk size and decoding mode are independent.
 /// </remarks>
 public sealed class LZNT1 : IBlockCompressor
 {
     private const ushort SubBlockIsCompressedFlag = 0x8000;
+    private const ushort SubBlockSignatureMask = 0x7000;
+    private const ushort SubBlockSignature = 0x3000;
     private const ushort SubBlockSizeMask = 0x0fff;
 
-    // LZNT1 appears to ignore the actual block size requested, most likely due to
-    // a bug in the decompressor, which assumes 4KB block size.  To be bug-compatible,
-    // we assume each block is 4KB on decode also.
+    // The uncompressed size of an LZNT1 chunk. The offset/length split of a back reference depends on the position within
+    // the chunk (see CalcCompressionBits), which only covers 4096 positions.
     private const int FixedBlockSize = 0x1000;
 
-    public static LZNT1 Default => field ??= new();
+    /// <summary>Creates an independent Windows-mode codec with 4096-byte encoding chunks.</summary>
+    public static LZNT1 Default => new();
 
-    private static ImmutableArray<byte> _compressionBits => field.IsDefault ? field = CalcCompressionBits() : field;
+    /// <summary>Creates an independent Windows-mode codec with 4096-byte encoding chunks.</summary>
+    public static LZNT1 WindowsCompatible => new();
 
-    public int BlockSize { get; set; } = 4096;
+    /// <summary>Creates a Windows-compatible codec with 4096-byte encoding chunks.</summary>
+    public LZNT1() : this(LZNT1Mode.Windows) { }
 
+    /// <summary>Creates an instance that decodes in the given mode.</summary>
+    public LZNT1(LZNT1Mode mode)
+    {
+        ValidateMode(mode);
+        Mode = mode;
+    }
+
+    private static void ValidateMode(LZNT1Mode mode)
+    {
+        if (mode is not (LZNT1Mode.Strict or LZNT1Mode.Windows))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown LZNT1 mode.");
+        }
+    }
+
+    /// <summary>How data outside the specification decodes; compression does not depend on it.</summary>
+    public LZNT1Mode Mode { get; }
+
+    private static readonly ImmutableArray<byte> _compressionBits = CalcCompressionBits();
+
+    /// <summary>Encoding chunk size in bytes, from 1 to 4096. Use 4096 for standard Windows streams.</summary>
+    public int BlockSize
+    {
+        get;
+        set => field = value is >= 1 and <= FixedBlockSize ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    } = FixedBlockSize;
+
+    /// <summary>Compresses with this instance's chunk size. Configure the instance before use.</summary>
     public CompressionResult TryCompress(ReadOnlySpan<byte> source, Span<byte> compressed, out int compressedLength)
+        => TryCompressCore(source, compressed, BlockSize, out compressedLength);
+
+    /// <summary>Compresses with standard 4096-byte chunks using operation-local state.</summary>
+    public static CompressionResult TryCompressBlock(ReadOnlySpan<byte> source, Span<byte> compressed, out int compressedLength)
+        => TryCompressCore(source, compressed, FixedBlockSize, out compressedLength);
+
+    private static CompressionResult TryCompressCore(ReadOnlySpan<byte> source, Span<byte> compressed, int blockSize, out int compressedLength)
     {
         var sourcePointer = 0;
         var destPointer = 0;
-        compressedLength = compressed.Length;
+        compressedLength = 0;
 
-        // Set up the Lz Compression Dictionary 
+        // Set up the Lz Compression Dictionary
         var lzDictionary = new LzWindowDictionary();
         var nonZeroDataFound = false;
 
-        for (var subBlock = 0; subBlock < source.Length; subBlock += BlockSize)
+        for (var subBlock = 0; subBlock < source.Length; subBlock = sourcePointer)
         {
             lzDictionary.MinMatchAmount = 3;
             var sourceCurrentBlock = sourcePointer;
 
-            var decompressedSize = (uint)Math.Min(source.Length - subBlock, BlockSize);
+            var decompressedSize = (uint)Math.Min(source.Length - subBlock, blockSize);
             uint compressedSize = 0;
 
-            // Start compression 
+            // Start compression
+            if (compressed.Length - destPointer < 2)
+            {
+                return CompressionResult.Incompressible;
+            }
+
             var headerPosition = destPointer;
             compressed[destPointer] = compressed[destPointer + 1] = 0;
             destPointer += 2;
 
             while (sourcePointer - subBlock < decompressedSize)
             {
-                if (destPointer + 1 >= compressedLength)
+                if (destPointer >= compressed.Length)
                 {
                     return CompressionResult.Incompressible;
                 }
@@ -91,23 +135,22 @@ public sealed class LZNT1 : IBlockCompressor
                 byte bitFlag = 0x0;
                 var flagPosition = destPointer;
 
-                compressed[destPointer] = bitFlag; // It will be filled in later 
+                compressed[destPointer] = bitFlag; // It will be filled in later
                 compressedSize++;
                 destPointer++;
 
                 for (var i = 0; i < 8; i++)
                 {
                     var lengthBits = 16 - _compressionBits[sourcePointer - subBlock];
-                    var lengthMask = (ushort)((1 << _compressionBits[sourcePointer - subBlock]) - 1);
 
-                    lzDictionary.MaxMatchAmount = Math.Min(1 << lengthBits, BlockSize - 1);
+                    lzDictionary.MaxMatchAmount = Math.Min(1 << lengthBits, blockSize - 1);
 
                     var lzSearchMatch = lzDictionary.Search(source[subBlock..],
                         sourcePointer - subBlock, decompressedSize);
                     if (lzSearchMatch.size > 0)
                     {
                         // There is a compression match
-                        if (destPointer + 2 >= compressedLength)
+                        if (compressed.Length - destPointer < 2)
                         {
                             return CompressionResult.Incompressible;
                         }
@@ -118,7 +161,7 @@ public sealed class LZNT1 : IBlockCompressor
                         var rawLength = lzSearchMatch.size;
 
                         var convertedOffset = (rawOffset - 1) << lengthBits;
-                        var convertedSize = (rawLength - 3) & ((1 << lengthMask) - 1);
+                        var convertedSize = rawLength - 3;
 
                         var convertedData = (ushort)(convertedOffset | convertedSize);
                         EndianUtilities.WriteBytesLittleEndian(convertedData, compressed[destPointer..]);
@@ -132,7 +175,7 @@ public sealed class LZNT1 : IBlockCompressor
                     else
                     {
                         // There wasn't a match
-                        if (destPointer + 1 >= compressedLength)
+                        if (destPointer >= compressed.Length)
                         {
                             return CompressionResult.Incompressible;
                         }
@@ -152,37 +195,46 @@ public sealed class LZNT1 : IBlockCompressor
                         compressedSize++;
                     }
 
-                    // Check for out of bounds 
+                    // Check for out of bounds
                     if (sourcePointer - subBlock >= decompressedSize)
                     {
                         break;
                     }
                 }
 
-                // Write the real flag. 
+                // Write the real flag.
                 compressed[flagPosition] = bitFlag;
             }
 
-            // If compressed size >= block size just store block
-            if (compressedSize >= BlockSize)
+            // If the chunk did not shrink, store it uncompressed. The last chunk can be shorter than 4096 bytes, so the
+            // stored length is the chunk's own length.
+            if (compressedSize >= decompressedSize)
             {
+                var storedLength = (int)decompressedSize;
+                if (compressed.Length - headerPosition - 2 < storedLength)
+                {
+                    return CompressionResult.Incompressible;
+                }
+
                 // Set the header to indicate non-compressed block
-                EndianUtilities.WriteBytesLittleEndian((ushort)(0x3000 | (BlockSize - 1)), compressed[
+                EndianUtilities.WriteBytesLittleEndian((ushort)(0x3000 | (storedLength - 1)), compressed[
                     headerPosition..]);
 
-                source.Slice(sourceCurrentBlock, BlockSize).CopyTo(compressed[(headerPosition + 2)..]);
-                destPointer = headerPosition + 2 + BlockSize;
+                source.Slice(sourceCurrentBlock, storedLength).CopyTo(compressed[(headerPosition + 2)..]);
+                destPointer = headerPosition + 2 + storedLength;
 
-                // Make sure decompression stops by setting the next two bytes to null, prevents us from having to 
+                // Make sure decompression stops by setting the next two bytes to null, prevents us from having to
                 // clear the rest of the array.
-                compressed[destPointer] = 0;
-                compressed[destPointer + 1] = 0;
+                if (compressed.Length - destPointer >= 2)
+                {
+                    compressed[destPointer] = 0;
+                    compressed[destPointer + 1] = 0;
+                }
             }
             else
             {
                 // Set the header to indicate compressed and the right length
-                EndianUtilities.WriteBytesLittleEndian((ushort)(0xb000 | (compressedSize - 1)), compressed[
-                    headerPosition..]);
+                EndianUtilities.WriteBytesLittleEndian((ushort)(0xb000 | (compressedSize - 1)), compressed[headerPosition..]);
             }
 
             lzDictionary.Reset();
@@ -204,94 +256,165 @@ public sealed class LZNT1 : IBlockCompressor
         return CompressionResult.AllZeros;
     }
 
+    /// <summary>
+    /// Decompresses LZNT1 data ([MS-XCA] 2.5): a sequence of chunks, each with a 16-bit header, that decompress to 4096 bytes each except the
+    /// last. Decoding stops at a zero header, at the end of <paramref name="source"/> or when <paramref name="decompressed"/> is full.
+    /// A single byte left after the last chunk is ignored. Data outside the specification decodes as <see cref="Mode"/> says.
+    /// </summary>
+    /// <returns>
+    /// <see langword="false"/> when the data is malformed: a chunk that runs past the input, a back reference cut off by the end of its
+    /// chunk or reaching before the start of its chunk, and the cases <see cref="Mode"/> lists.
+    /// </returns>
     public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+        => TryDecompressBlock(source, decompressed, Mode, out decompressedSize);
+
+    /// <summary>Decodes in Windows mode. The count includes the output prefix written before failure.</summary>
+    public static bool TryDecompressBlock(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+        => TryDecompressBlock(source, decompressed, LZNT1Mode.Windows, out decompressedSize);
+
+    /// <summary>Decodes using the selected tolerance, independent of the encoding chunk size.</summary>
+    public static bool TryDecompressBlock(ReadOnlySpan<byte> source, Span<byte> decompressed, LZNT1Mode mode, out int decompressedSize)
     {
+        ValidateMode(mode);
+        var windows = mode == LZNT1Mode.Windows;
         var sourceIdx = 0;
         decompressedSize = 0;
 
-        while (sourceIdx < source.Length)
+        // Where the next chunk's output starts: after the previous chunk, or at the next 4096-byte boundary after a short one.
+        var nextChunkStart = 0;
+        var firstChunk = true;
+
+        // As in Windows, decoding goes on while the next chunk would start inside the output; the first chunk's header and size
+        // are always checked, even for an empty output.
+        while (firstChunk || nextChunkStart < decompressed.Length)
         {
+            if (source.Length - sourceIdx < 2)
+            {
+                // Windows reads the first header unconditionally, so input shorter than a header fails.
+                if (windows && firstChunk)
+                {
+                    return false;
+                }
+
+                break;
+            }
+
             var header = EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]);
             sourceIdx += 2;
 
-            // Look for null-terminating sub-block header
-            if (header == 0)
+            // A zero header is the End_of_buffer terminal ([MS-XCA] 2.5.1.2). Windows reads a zero first header as a 1-byte
+            // uncompressed chunk.
+            if (header == 0 && !(windows && firstChunk))
             {
                 break;
             }
 
+            firstChunk = false;
+
+            // Bits 12 to 14 are the chunk signature, which "MUST always be 3" ([MS-XCA] 2.5.1.2). Windows does not check it.
+            if (!windows && (header & SubBlockSignatureMask) != SubBlockSignature)
+            {
+                return false;
+            }
+
+            var chunkLength = (header & SubBlockSizeMask) + 1;
+            if (chunkLength > source.Length - sourceIdx)
+            {
+                return false;
+            }
+
+            // An empty output: the first chunk was only checked.
+            if (nextChunkStart >= decompressed.Length)
+            {
+                break;
+            }
+
+            decompressed[decompressedSize..nextChunkStart].Clear();
+            decompressedSize = nextChunkStart;
+
+            var chunkEnd = sourceIdx + chunkLength;
+            var destSubBlockStart = decompressedSize;
+
             if ((header & SubBlockIsCompressedFlag) == 0)
             {
-                var blockSize = (header & SubBlockSizeMask) + 1;
-                source.Slice(sourceIdx, blockSize).CopyTo(decompressed[decompressedSize..]);
-                sourceIdx += blockSize;
-                decompressedSize += blockSize;
+                var count = Math.Min(chunkLength, decompressed.Length - decompressedSize);
+                source.Slice(sourceIdx, count).CopyTo(decompressed[decompressedSize..]);
+                sourceIdx = chunkEnd;
+                decompressedSize += count;
             }
-            else
+
+            while (sourceIdx < chunkEnd)
             {
-                // compressed
-                var destSubBlockStart = decompressedSize;
-                var srcSubBlockEnd = sourceIdx + (header & SubBlockSizeMask) + 1;
-                while (sourceIdx < srcSubBlockEnd)
+                var tag = source[sourceIdx];
+                ++sourceIdx;
+
+                for (var token = 0; token < 8 && sourceIdx < chunkEnd; ++token, tag >>= 1)
                 {
-                    var tag = source[sourceIdx];
-                    ++sourceIdx;
-
-                    for (var token = 0; token < 8; ++token)
+                    if (decompressedSize >= decompressed.Length)
                     {
-                        // We might have hit the end of the sub block whilst still working though
-                        // a tag - abort if we have...
-                        if (sourceIdx >= srcSubBlockEnd)
+                        // The output is full: stop at the end of the chunk.
+                        sourceIdx = chunkEnd;
+                        break;
+                    }
+
+                    if ((tag & 1) == 0)
+                    {
+                        decompressed[decompressedSize++] = source[sourceIdx++];
+                        continue;
+                    }
+
+                    if (chunkEnd - sourceIdx < 2)
+                    {
+                        return false;
+                    }
+
+                    // A chunk is compressed until "at least 4096 bytes" are in it ([MS-XCA] 2.5.3), so it may hold more; past
+                    // 4096 bytes the split stays at 12 displacement bits, the most there are, as in Windows.
+                    var lengthBits = 16 - _compressionBits[Math.Min(decompressedSize - destSubBlockStart, FixedBlockSize - 1)];
+                    var lengthMask = (1 << lengthBits) - 1;
+
+                    var phraseToken = EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]);
+                    sourceIdx += 2;
+
+                    var destBackAddr = decompressedSize - (phraseToken >> lengthBits) - 1;
+                    if (destBackAddr < destSubBlockStart)
+                    {
+                        return false;
+                    }
+
+                    var length = (phraseToken & lengthMask) + 3;
+                    if (length > decompressed.Length - decompressedSize)
+                    {
+                        // Windows fails on a back reference that does not fit the output; strict mode fills the output.
+                        if (windows)
                         {
-                            break;
+                            return false;
                         }
 
-                        if ((tag & 1) == 0)
-                        {
-                            if (decompressedSize >= decompressed.Length)
-                            {
-                                return true;
-                            }
+                        length = decompressed.Length - decompressedSize;
+                    }
 
-                            decompressed[decompressedSize] = source[sourceIdx];
-                            ++decompressedSize;
-                            ++sourceIdx;
-                        }
-                        else
-                        {
-                            var lengthBits = (ushort)(16 - _compressionBits[decompressedSize - destSubBlockStart]);
-                            var lengthMask = (ushort)((1 << lengthBits) - 1);
-
-                            var phraseToken = EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]);
-                            sourceIdx += 2;
-
-                            var destBackAddr = decompressedSize - (phraseToken >> lengthBits) - 1;
-                            var length = (phraseToken & lengthMask) + 3;
-
-                            for (var i = 0; i < length; ++i)
-                            {
-                                decompressed[decompressedSize++] =
-                                    decompressed[destBackAddr++];
-                            }
-                        }
-
-                        tag >>= 1;
+                    for (var i = 0; i < length; ++i)
+                    {
+                        decompressed[decompressedSize++] = decompressed[destBackAddr++];
                     }
                 }
+            }
 
-                // Bug-compatible - if we decompressed less than 4KB, jump to next 4KB boundary.  If
-                // that would leave less than a 4KB remaining, abort with data decompressed so far.
-                if (decompressedSize + FixedBlockSize > decompressed.Length)
+            // A chunk followed by another one stands for at least 4096 bytes ("input streams are compressed in units of 4096
+            // bytes", [MS-XCA] 2.5.3). Strict mode rejects a shorter one, unless the output filled up inside it. Windows pads it
+            // with zeros, but stops without padding (and without reading the next chunk) when that starts at or past the end of
+            // the output.
+            nextChunkStart = decompressedSize;
+            if (decompressedSize - destSubBlockStart < FixedBlockSize && decompressedSize < decompressed.Length
+                && source.Length - sourceIdx >= 2 && EndianUtilities.ToUInt16LittleEndian(source[sourceIdx..]) != 0)
+            {
+                if (!windows)
                 {
-                    return true;
+                    return false;
                 }
 
-                if (decompressedSize < destSubBlockStart + FixedBlockSize)
-                {
-                    var skip = destSubBlockStart + FixedBlockSize - decompressedSize;
-                    decompressed.Slice(decompressedSize, skip).Clear();
-                    decompressedSize += skip;
-                }
+                nextChunkStart = destSubBlockStart + Math.Min(FixedBlockSize, decompressed.Length - destSubBlockStart);
             }
         }
 

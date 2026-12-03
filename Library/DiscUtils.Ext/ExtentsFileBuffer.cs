@@ -278,7 +278,8 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 else
                 {
                     _context.RawStream.Position = physicalBlock * blockSize + blockOffset;
-                    numRead = await _context.RawStream.ReadAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                    await _context.RawStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                    numRead = toRead;
                 }
             }
 

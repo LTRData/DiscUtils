@@ -4,6 +4,10 @@ namespace DiscUtils.Ntfs;
 
 internal interface INtfsContext
 {
+    NtfsMountState State { get; }
+
+    object MountId { get; }
+
     AllocateFileFn AllocateFile { get; }
 
     AttributeDefinitions AttributeDefinitions { get; }
@@ -27,6 +31,9 @@ internal interface INtfsContext
     ObjectIds ObjectIds { get; }
 
     NtfsOptions Options { get; }
+
+    /// <summary>Reads files optimized by Data Deduplication from this volume's chunk store; null when the context has no file system.</summary>
+    DeduplicationRole.DedupReader Deduplication { get; }
 
     Quotas Quotas { get; }
     Stream RawStream { get; }
