@@ -53,6 +53,10 @@ public class RegistryHive : IDisposable
     /// </summary>
     private readonly bool _binsOrdered;
 
+    // LoadBin seeks to the declared offset and then parses the header it finds there. Only when
+    // each offset matches its physical position can a writer identify each bin unambiguously.
+    private readonly bool _binOffsetsMatchFile = true;
+
     /// <summary>Loaded bins by <see cref="BinHeader.FileOffset"/>; see <see cref="LoadBin"/>.</summary>
     private readonly Dictionary<int, Bin> _binCache = [];
 
@@ -314,6 +318,7 @@ public class RegistryHive : IDisposable
                 throw new RegistryCorruptException($"Registry hive is corrupt: the hive bin at offset 0x{pos:X} has size {header.BinSize}");
             }
 
+            _binOffsetsMatchFile &= header.FileOffset == pos;
             _bins.Add(header);
 
             pos += header.BinSize;
@@ -362,23 +367,28 @@ public class RegistryHive : IDisposable
     {
         if (FileStream is not null)
         {
-            if (disposing)
+            try
             {
-                if (_ownsStream == Ownership.Dispose)
+                if (disposing)
                 {
-                    FileStream.Dispose();
-                }
-                else if (FileStream.CanWrite)
-                {
-                    FileStream.Flush();
+                    if (_ownsStream == Ownership.Dispose)
+                    {
+                        FileStream.Dispose();
+                    }
+                    else if (FileStream.CanWrite)
+                    {
+                        FileStream.Flush();
+                    }
                 }
             }
-
-            FileStream = null;
-            _binCache.Clear();
-            _freeSpaceTree = null;
-            _freeSpaceLeaves = 0;
-            _freeSpaceBins = 0;
+            finally
+            {
+                FileStream = null;
+                _binCache.Clear();
+                _freeSpaceTree = null;
+                _freeSpaceLeaves = 0;
+                _freeSpaceBins = 0;
+            }
         }
     }
 
@@ -614,7 +624,7 @@ public class RegistryHive : IDisposable
     {
         EnsureWritable();
 
-        var minSize = MathUtilities.RoundUp(capacity + 4, 8); // Allow for size header and ensure multiple of 8
+        var minSize = MathUtilities.RoundUp(checked(capacity + 4), 8); // Include the cell header.
 
         // First fit in file order, as before, but the free-space tree jumps straight to the first bin that can
         // hold the cell (or that isn't loaded yet, so its free space is unknown) instead of trying every full
@@ -765,6 +775,13 @@ public class RegistryHive : IDisposable
         if (!FileStream.CanWrite)
         {
             throw new NotSupportedException("The registry hive was opened on a stream that does not support writing.");
+        }
+
+        if (!_binsOrdered || !_binOffsetsMatchFile)
+        {
+            // A linear allocator would still write through a potentially aliased Bin. Retain the
+            // original lookup for forensic reads, and refuse cell mutations before changing the cache.
+            throw new RegistryCorruptException("Cannot modify a hive with inconsistent bin locations.");
         }
     }
 
@@ -931,7 +948,7 @@ public class RegistryHive : IDisposable
             return cached;
         }
 
-        FileStream.Position = BinStart + binHeader.FileOffset;
+        FileStream.Position = BinStart + (long)binHeader.FileOffset;
         var bin = new Bin(this, FileStream);
         _binCache.Add(binHeader.FileOffset, bin);
         return bin;
@@ -943,15 +960,17 @@ public class RegistryHive : IDisposable
 
         var newBinHeader = new BinHeader
         {
-            FileOffset = lastBin.FileOffset + lastBin.BinSize
+            FileOffset = checked(lastBin.FileOffset + lastBin.BinSize)
         };
-        newBinHeader.BinSize = MathUtilities.RoundUp(minSize + newBinHeader.Size, 4 * Sizes.OneKiB);
+        newBinHeader.BinSize = MathUtilities.RoundUp(checked(minSize + newBinHeader.Size), 4 * Sizes.OneKiB);
+        // Keep the new extent representable and adjacent before writing even its header.
+        var newLength = checked(newBinHeader.FileOffset + newBinHeader.BinSize);
 
         var buffer = ArrayPool<byte>.Shared.Rent(newBinHeader.Size);
         try
         {
             newBinHeader.WriteTo(buffer);
-            FileStream.Position = BinStart + newBinHeader.FileOffset;
+            FileStream.Position = BinStart + (long)newBinHeader.FileOffset;
             FileStream.Write(buffer, 0, newBinHeader.Size);
         }
         finally
@@ -964,7 +983,7 @@ public class RegistryHive : IDisposable
         FileStream.Write(cellHeader);
 
         // Update hive with new length
-        _header.Length = newBinHeader.FileOffset + newBinHeader.BinSize;
+        _header.Length = newLength;
         _header.Timestamp = DateTime.UtcNow;
         _header.Sequence1++;
         _header.Sequence2++;
@@ -976,7 +995,7 @@ public class RegistryHive : IDisposable
         FileStream.Write(hiveHeader);
 
         // Make sure the file is initialized to desired position
-        FileStream.Position = BinStart + _header.Length - 1;
+        FileStream.Position = BinStart + (long)newLength - 1;
         FileStream.WriteByte(0);
 
         _bins.Add(newBinHeader);

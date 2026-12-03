@@ -21,10 +21,12 @@
 //
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using DiscUtils.Registry;
+using DiscUtils.Streams;
 
 namespace LibraryTests.Registry;
 
@@ -35,6 +37,69 @@ namespace LibraryTests.Registry;
 /// </summary>
 public class RegistryHiveFreeSpaceTreeTest
 {
+    [Theory]
+    [InlineData(0, false)]       // aliases the preceding bin's cache entry
+    [InlineData(8, false)]       // overlaps the preceding bin
+    [InlineData(4096, true)]     // sorted, but the last header points past its physical location
+    public void AmbiguousBinIdentityAllowsInspectionAndRefusesWrites(int displacement, bool ordered)
+    {
+        var bytes = RegistryWorkload.BuildHive(seed: 5, operations: 1200);
+        var offsets = RegistryWorkload.BinOffsets(bytes);
+        var declared = (ordered ? offsets[^1] : offsets[^2]) + displacement;
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(RegistryHive.BinStart + offsets[^1] + 4), declared);
+        var original = (byte[])bytes.Clone();
+        using var backing = new MemoryStream(bytes);
+        using var stream = new FaultInjectingStream(backing) { FailingWrite = 1 };
+        using (var hive = new RegistryHive(stream))
+        {
+            Assert.Equal(ordered, hive.BinsOrdered);
+            Assert.NotNull(hive.Root.Name);
+            Assert.Throws<RegistryCorruptException>(() => hive.AllocateRawCell(8));
+            Assert.Throws<RegistryCorruptException>(() => hive.Root.CreateSubKey("new child"));
+            Assert.False(stream.WriteFailed);
+            Assert.Empty(hive.FindCacheInconsistencies());
+        }
+
+        Assert.Equal(original, bytes);
+        using var reopened = new RegistryHive(new MemoryStream(bytes, writable: false));
+        Assert.NotNull(reopened.Root.Name);
+    }
+
+    [Theory]
+    [InlineData(Ownership.Dispose)]
+    [InlineData(Ownership.None)]
+    public void FailedStreamCleanupStillDisposesHive(Ownership ownership)
+    {
+        var bytes = RegistryWorkload.BuildHive(seed: 7, operations: 50);
+        using var backing = new MemoryStream(bytes);
+        var failure = new IOException("injected cleanup failure");
+        var stream = new FaultInjectingStream(backing) { CleanupFailure = failure };
+        var hive = new RegistryHive(stream, ownership);
+        hive.AllocateRawCell(8); // populate the bin cache and the free-space tree
+        Assert.Same(failure, Assert.Throws<IOException>(hive.Dispose));
+        Assert.Throws<ObjectDisposedException>(() => hive.Root);
+        Assert.Throws<ObjectDisposedException>(() => hive.AllocateRawCell(8));
+        hive.Dispose();
+        Assert.Equal(ownership == Ownership.Dispose, stream.DisposeAttempted);
+    }
+
+    [Fact]
+    public void UnrepresentableBinEndFailsBeforeWriting()
+    {
+        var (backing, original) = NewHive();
+        original.Dispose();
+        var bytes = backing.ToArray();
+        var stream = new FaultInjectingStream(backing) { FailingWrite = 1 };
+        using var hive = new RegistryHive(stream);
+        const int largestAlignedBin = int.MaxValue & ~4095;
+        Assert.Throws<OverflowException>(() => hive.AllocateRawCell(largestAlignedBin - BinHeader.HeaderSize - 4));
+        Assert.False(stream.WriteFailed);
+        Assert.Equal(bytes, backing.ToArray());
+        Assert.Empty(hive.FindCacheInconsistencies());
+        stream.FailingWrite = 0;
+        Allocate(backing, hive, 8);
+    }
+
     [Fact]
     public void ExactFitReusesFreedCell()
     {
@@ -259,7 +324,20 @@ public class RegistryHiveFreeSpaceTreeTest
         int expected;
         using (var fresh = FreshInstance(stream))
         {
-            expected = fresh.AllocateRawCell(capacity);
+            // Independent linear first-fit oracle, using the same within-bin allocation rule as #103.
+            var size = MathUtilities.RoundUp(capacity + 4, 8);
+            var last = fresh.Bins[^1];
+            expected = last.FileOffset + last.BinSize + BinHeader.HeaderSize;
+            foreach (var header in fresh.Bins)
+            {
+                fresh.FileStream.Position = RegistryHive.BinStart + (long)header.FileOffset;
+                var index = new Bin(fresh, fresh.FileStream).AllocateCell(size);
+                if (index >= 0)
+                {
+                    expected = index;
+                    break;
+                }
+            }
         }
 
         var actual = hive.AllocateRawCell(capacity);
