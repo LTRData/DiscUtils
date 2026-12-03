@@ -22,7 +22,6 @@
 
 using DiscUtils.Streams;
 using System;
-using System.Buffers;
 using System.IO;
 
 namespace DiscUtils.Ntfs.Internals;
@@ -78,76 +77,8 @@ internal static class Wof
 
         var metadata = new WofExternalInfo(reparsePoint.Content);
 
-        var uncompressedSize = attr.Length;
-
-        var chunkTableBitShift = uncompressedSize > uint.MaxValue ? 3 : 2;
-
-        var chunkOrder = metadata.compressionFormat switch
-        {
-            CompressionFormat.XPress4K => 12,
-            CompressionFormat.XPress8K => 13,
-            CompressionFormat.XPress16K => 14,
-            CompressionFormat.LZX => 15,
-            _ => throw new NotImplementedException()
-        };
-
-        var chunkSize = 1 << chunkOrder;
-
-        var numChunks = (int)((uncompressedSize + chunkSize - 1) >> chunkOrder);
-
-        var chunkTableSize = (numChunks - 1) << chunkTableBitShift;
-
-        var chunkTable = new long[numChunks - 1];
-
-        var compressed = compressedStream.Open(FileAccess.Read);
-
-        byte[] allocated = null;
-
-        var chunkTableBytes = chunkTableSize > 512
-            ? (allocated = ArrayPool<byte>.Shared.Rent(chunkTableSize)).AsSpan(0, chunkTableSize)
-            : stackalloc byte[chunkTableSize];
-
-        try
-        {
-            compressed.ReadExactly(chunkTableBytes);
-
-            if (chunkTableBitShift == 3)
-            {
-                for (var i = 0; i < numChunks - 1; i++)
-                {
-                    chunkTable[i] = EndianUtilities.ToInt64LittleEndian(chunkTableBytes[(i * sizeof(long))..]);
-                }
-            }
-            else
-            {
-                for (var i = 0; i < numChunks - 1; i++)
-                {
-                    chunkTable[i] = EndianUtilities.ToUInt32LittleEndian(chunkTableBytes[(i * sizeof(uint))..]);
-                }
-            }
-        }
-        finally
-        {
-            if (allocated is not null)
-            {
-                ArrayPool<byte>.Shared.Return(allocated);
-            }
-        }
-
-        attr.PrimaryRecord.InitializedDataLength = uncompressedSize;
-
-        var decompressStream = new WofStream(uncompressedSize,
-                                             chunkOrder,
-                                             chunkSize,
-                                             numChunks,
-                                             chunkTableSize,
-                                             chunkTable,
-                                             metadata.compressionFormat,
-                                             compressed);
-
-        var aligningStream = new AligningStream(decompressStream,
-                                                Ownership.Dispose,
-                                                chunkSize);
+        var decompressed = WofStream.Open(compressedStream.Open(FileAccess.Read), attr.Length, metadata.compressionFormat);
+        var aligningStream = new AligningStream(decompressed, Ownership.Dispose, decompressed.ChunkSize);
 
         // If opened for reading only, return this stream in place of primary stream to get seamless
         // decompressing behavior
@@ -159,14 +90,24 @@ internal static class Wof
 
         // If opened for writing, we decompress all into primary stream and remove the compressed data stream
 
-        var stream = attr.Open(access);
-
-        aligningStream.CopyTo(stream);
-
-        aligningStream.Dispose();
-
-        file.RemoveStream(compressedStream);
-
-        return stream;
+        SparseStream stream = null;
+        try
+        {
+            using (aligningStream)
+            {
+                stream = attr.Open(access);
+                aligningStream.CopyTo(stream);
+                if (stream.Position != attr.Length)
+                    throw new EndOfStreamException("Incomplete WOF materialization");
+            }
+            stream.Position = 0;
+            file.RemoveStream(compressedStream);
+            return stream;
+        }
+        catch
+        {
+            stream?.Dispose();
+            throw;
+        }
     }
 }
