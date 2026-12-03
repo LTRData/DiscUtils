@@ -13,11 +13,6 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
     {
         options ??= new ReFsFileSystemOptions();
 
-        if (!ReFsBootSector.Detect(stream))
-        {
-            throw new InvalidFileSystemException("Invalid boot sector - probably not a ReFS file system.");
-        }
-
         Context = new ReFsContext
         {
             RawStream = stream,
@@ -57,8 +52,7 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
 
     public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(ReFsFileSystem));
+        ThrowIfDisposed();
         if (mode == FileMode.Open && access == FileAccess.Read && Utilities.GetFileFromPath(path.AsSpan()).IndexOf(':') < 0)
         {
             // Give the caller ownership of its stream, including its stub and last decoded chunk.
@@ -89,7 +83,7 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
 
     internal ReFsVolume Volume => Context.Volume;
 
-    private ReFsFile Resolve(string path) =>
+    internal ReFsFile Resolve(string path) =>
         GetFile(path) ?? throw new FileNotFoundException("File not found", path);
 
     /// <summary>Gets the names of the alternate data streams of a file or directory (empty if none).</summary>
@@ -112,9 +106,9 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
     public ReparsePoint? GetReparsePoint(string path)
     {
         // A third-party tag's content is its owner GUID followed by the data, as in the on-disk REPARSE_GUID_DATA_BUFFER after the 8-byte header.
-        if (Resolve(path).Entry.Reparse is { } reparse)
+        if (Resolve(path).Entry.GetReparsePoint() is { } reparse)
         {
-            var reparseData = reparse.ReparseGuid is { } owner ? [.. owner.ToByteArray(), .. reparse.Data] : reparse.Data;
+            var reparseData = reparse.ReparseGuid is { } owner ? [.. owner.ToByteArray(), .. reparse.Data] : (byte[])reparse.Data.Clone();
             return new ReparsePoint(unchecked((int)reparse.Tag), reparseData);
         }
 
@@ -185,8 +179,15 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
 
     internal Stream OpenStream(string path, string streamName)
     {
+        ThrowIfDisposed();
         var entry = Resolve(path).Entry;
         return Context.Opener.OpenRead(entry, streamName.Length == 0 ? null : streamName);
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(ReFsFileSystem));
     }
 
     internal ReFsRedoLog? ReadRedoLog()

@@ -46,7 +46,12 @@ internal sealed class ReFsDirectory : ReFsFile, IVfsDirectory<ReFsDirEntry, ReFs
 
         if (separator >= 0 && fileName.Length > 0)
         {
-            return GetEntryByName(fileName);
+            var file = GetEntryByName(fileName);
+            if (file is null || file.IsDirectory || Context.Volume.FindDataStream(file.Entry, name.Substring(separator + 1)) is not { } stream)
+                return null!;
+
+            // Unnamed aliases keep the listed length, which can differ from the opened length on a dirty image.
+            return stream.Name.Length == 0 ? file : new ReFsDirEntry(file.Entry with { Length = stream.Length }, Context.NextCacheId());
         }
 
         // Name matching follows the volume's stored upcase table, so ask the volume.

@@ -77,16 +77,11 @@ internal class ReFsFile : IVfsFileWithStreams
     /// <summary>Opens a named stream, or returns <c>null</c> if the file has no such stream.</summary>
     public SparseStream OpenExistingStream(string name)
     {
-        foreach (var stream in Entry.Streams)
-        {
-            if (!stream.IsSnapshot && string.Equals(stream.Name, name, StringComparison.OrdinalIgnoreCase))
-            {
-                var data = Context.Opener.OpenRead(Entry, stream.Name.Length == 0 ? null : stream.Name);
-                return data as SparseStream ?? SparseStream.FromStream(data, Ownership.Dispose);
-            }
-        }
+        if (Context.Volume.FindDataStream(Entry, name) is not { } stream)
+            return null!;
 
-        return null!;
+        var data = Context.Opener.OpenRead(Entry, stream.Name.Length == 0 ? null : stream.Name);
+        return data as SparseStream ?? SparseStream.FromStream(data, Ownership.Dispose);
     }
 
     public SparseStream CreateStream(string name) => throw new NotSupportedException();

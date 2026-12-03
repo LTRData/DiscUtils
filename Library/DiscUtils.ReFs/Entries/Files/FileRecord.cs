@@ -238,19 +238,19 @@ internal readonly ref struct FileRecord
     public List<ReFsStreamInfo> GetStreams() => ListStreams(out _, out _);
 
     /// <summary>The data streams (as <see cref="GetStreams" />) and the reparse point (as <see cref="GetReparsePoint" />), from one walk over the rows.</summary>
-    public (List<ReFsStreamInfo> Streams, ReFsReparsePointDto? Reparse) GetStreamsAndReparsePoint()
+    public (List<ReFsStreamInfo> Streams, ReFsReparsePointDto? Reparse, bool HasReparseRow) GetStreamsAndReparsePoint()
     {
-        var streams = ListStreams(out var reparse, out var hasReparse);
-        return (streams, hasReparse ? ReFsReparsePointDto.From(ReparsePoint.TryParse(reparse)) : null);
+        var streams = ListStreams(out var reparse, out var rows);
+        return (streams, rows == 1 ? ReFsReparsePointDto.From(ReparsePoint.TryParse(reparse)) : null, rows != 0);
     }
 
     /// <summary>The data streams; also hands back the value of the last reparse point row, which the same walk passes.</summary>
-    private List<ReFsStreamInfo> ListStreams(out ReadOnlySpan<byte> reparse, out bool hasReparse)
+    private List<ReFsStreamInfo> ListStreams(out ReadOnlySpan<byte> reparse, out int reparseRows)
     {
         List<ReFsStreamInfo> streams = [];
         var hasUnnamed = false;
         reparse = default;
-        hasReparse = false;
+        reparseRows = 0;
 
         foreach (var row in Rows)
         {
@@ -259,7 +259,7 @@ internal readonly ref struct FileRecord
             if (kind == FileRowKind.ReparseData)
             {
                 reparse = row.Value;
-                hasReparse = true;
+                reparseRows++;
                 continue;
             }
 
@@ -320,33 +320,16 @@ internal readonly ref struct FileRecord
     /// <summary>The reparse point of the file; null when it has none (or its data is malformed).</summary>
     public ReFsReparsePointDto? GetReparsePoint()
     {
+        bool found = false;
         ReFsReparsePointDto? reparse = null;
-
         foreach (var row in Rows)
         {
-            if (Classify(row) == FileRowKind.ReparseData)
-            {
-                reparse = ReFsReparsePointDto.From(ReparsePoint.TryParse(row.Value));
-            }
+            if (Classify(row) != FileRowKind.ReparseData) continue;
+            if (found) return null;
+            found = true;
+            reparse = ReFsReparsePointDto.From(ReparsePoint.TryParse(row.Value));
         }
-
         return reparse;
-    }
-
-    /// <summary>The reparse point row of the file with its raw data (for tags whose data this library decodes elsewhere); null when it has none.</summary>
-    internal ReparsePoint? GetReparsePointRow()
-    {
-        ReparsePoint? point = null;
-
-        foreach (var row in Rows)
-        {
-            if (Classify(row) == FileRowKind.ReparseData)
-            {
-                point = ReparsePoint.TryParse(row.Value);
-            }
-        }
-
-        return point;
     }
 
     /// <summary>Finds a data stream by name (case-insensitive; null or empty for the unnamed stream, which every file has).</summary>

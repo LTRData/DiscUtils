@@ -31,6 +31,22 @@ internal sealed record ReFsEntry(
     /// <summary>Reparse data (e.g. symlink target) for files that carry it; null otherwise.</summary>
     public ReFsReparsePointDto? Reparse { get; init; }
 
+    /// <summary>The independent tag from the backing file record's standard information.</summary>
+    internal uint StoredReparseTag { get; init; }
+
+    internal bool HasReparseRow { get; init; }
+
+    internal ReFsReparsePointDto? GetReparsePoint()
+    {
+        if (Reparse is null && (HasReparseRow || StoredReparseTag != 0 || Attributes.HasFlag(ReFsAttributes.ReparsePoint)))
+            throw new ReFsFormatException($"'{Name}' has no readable reparse metadata.");
+
+        if ((StoredReparseTag != 0 || Reparse?.Tag == DeduplicationRole.DedupReader.ReparseTag) && Reparse?.Tag != StoredReparseTag)
+            throw new ReFsFormatException($"'{Name}' has conflicting reparse tags.");
+
+        return Reparse;
+    }
+
     /// <summary>Whether redo-log replay created or changed this entry (only with <see cref="ReFsFileSystemOptions.ReplayLog" />).</summary>
     public ReFsReplayState Replay { get; init; }
 
@@ -78,6 +94,8 @@ internal sealed record ReFsEntry(
         && Modified == other.Modified
         && Changed == other.Changed
         && Accessed == other.Accessed
+        && HasReparseRow == other.HasReparseRow
+        && StoredReparseTag == other.StoredReparseTag
         && Equals(Reparse, other.Reparse)
         && Replay == other.Replay
         && Streams.SequenceEqual(other.Streams);

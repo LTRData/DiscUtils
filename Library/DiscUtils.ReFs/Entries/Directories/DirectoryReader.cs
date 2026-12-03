@@ -98,16 +98,21 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     }
 
     /// <summary>The value (an embedded table) of the directory's own metadata row, copied out of its page (or the replayed row).</summary>
-    public byte[] ReadOwnRowValue(ulong directoryObjectId)
+    public byte[] ReadOwnRowValue(ulong directoryObjectId) =>
+        FindOwnRowValue(directoryObjectId) ?? throw new ReFsFormatException($"Directory 0x{directoryObjectId:X} has no metadata row.");
+
+    private byte[]? FindOwnRowValue(ulong directoryObjectId)
     {
-        if (overlay.TryGetTable(directoryObjectId, out var replayed) && replayed!.TryGet(OwnRowKey, out var row) && row?.Value is not null)
+        if (overlay.TryGetTable(directoryObjectId, out var replayed) && replayed!.TryGet(OwnRowKey, out var row))
         {
-            return row.Value;
+            if (row?.Incomplete is { } reason)
+                throw new NotSupportedException($"Directory metadata replay is incomplete: {reason}");
+            return row?.Value;
         }
 
         if (!TryGetStoredRoot(directoryObjectId, out var ownRoot))
         {
-            throw new ReFsFormatException($"Directory 0x{directoryObjectId:X} has no metadata row.");
+            return null;
         }
 
         var page = pages.Read(ownRoot);
@@ -136,26 +141,20 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             }
         }
 
-        throw new ReFsFormatException($"Directory 0x{directoryObjectId:X} has no metadata row.");
+        return null;
     }
 
     /// <summary>
     ///     True when the directory is flagged case-sensitive: lookups in it match the exact spelling only, as Windows does for a default (case-insensitive)
-    ///     open. A missing or unreadable metadata row counts as not flagged. Cached per directory.
+    ///     open. A directory without its own metadata row uses ordinary name matching. Only successful reads are cached.
     /// </summary>
     public bool IsCaseSensitive(ulong directoryObjectId) => _caseSensitive.GetOrAdd(directoryObjectId, ReadCaseSensitive);
 
     private bool ReadCaseSensitive(ulong directoryObjectId)
     {
-        try
-        {
-            return StandardInformation.Parse(new EmbeddedTable(ReadOwnRowValue(directoryObjectId)).Payload, tree.StandardInformationMinimumLength)
-                                      .InternalFlags.HasFlag(StandardInformationInternalFlags.CaseSensitiveDirectory);
-        }
-        catch (ReFsFormatException)
-        {
-            return false;
-        }
+        var value = FindOwnRowValue(directoryObjectId);
+        return value is not null && StandardInformation.Parse(new EmbeddedTable(value).Payload, tree.StandardInformationMinimumLength)
+            .InternalFlags.HasFlag(StandardInformationInternalFlags.CaseSensitiveDirectory);
     }
 
     /// <summary>The security id stored in the directory's own metadata row.</summary>
@@ -399,36 +398,23 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     ///     A directory's times as Windows shows them: the standard information of the directory's own metadata row (key 0x10, stored or replayed) wins
     ///     over the name row in the parent. Derived from images. Evidence: ReFS 3.1 can log new times only in the own row (lab copy
     ///     w2016-dirtynames, directory 'd'; the parent's row is not updated), and on w2025-churn1 the stored name rows of 19 of 400 directories hold older
-    ///     change times than their stored own rows, which Windows' read-back shows. When the own row cannot be read the name row is used.
-    /// </summary>
-    /// <summary>
-    ///     The directory's times and reparse point from its own metadata row, which is read once for both. A row that cannot be read leaves the entry as
-    ///     listed, except that a flagged directory still fails on a corrupt or missing row (as when the reparse point read the row a second time).
+    ///     change times than their stored own rows, which Windows' read-back shows. Ordinary directories without an own row use
+    ///     the listed times. A malformed row is an error, and a flagged directory requires its own reparse metadata.
     /// </summary>
     private ReFsEntry WithOwnRow(ReFsEntry directory)
     {
         var reparse = directory.Attributes.HasFlag(ReFsAttributes.ReparsePoint);
-        byte[] value;
-
-        try
+        var value = FindOwnRowValue(directory.ObjectId);
+        if (value is null)
         {
-            value = ReadOwnRowValue(directory.ObjectId);
-        }
-        catch (Exception ex) when (ex is ReFsFormatException || (!reparse && ex is ReFsCorruptionException or DirectoryNotFoundException))
-        {
+            if (reparse)
+                throw new ReFsFormatException($"Directory '{directory.Name}' is missing its reparse metadata.");
             return directory;
         }
 
-        // A payload too short for standard information also fails the record parse, so the entry keeps neither times nor reparse point.
         var payload = new EmbeddedTable(value).Payload;
-
-        if (payload.Length < Math.Max(tree.StandardInformationMinimumLength, StandardInformation.MinimumLength))
-        {
-            return directory;
-        }
-
         var own = StandardInformation.Parse(payload, tree.StandardInformationMinimumLength);
-        return WithReparsePoint(directory with { Created = own.Created, Modified = own.Modified, Changed = own.Changed, Accessed = own.Accessed }, value);
+        return WithReparsePoint(directory with { Created = own.Created, Modified = own.Modified, Changed = own.Changed, Accessed = own.Accessed, StoredReparseTag = own.ReparseTag }, value);
     }
 
     /// <summary>
@@ -552,23 +538,20 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     /// <summary>
     ///     A directory's reparse point (junction, directory symbolic link) is a row of its own metadata record, in its own
     ///     table; the name row in the parent only carries the attribute. The record is parsed only for flagged directories.
-    ///     A directory whose record cannot be parsed is listed without reparse data.
+    ///     A flagged directory requires a readable reparse point.
     /// </summary>
     private ReFsEntry WithReparsePoint(ReFsEntry directory, byte[] ownRow)
     {
-        if (!directory.Attributes.HasFlag(ReFsAttributes.ReparsePoint))
+        if (directory.StoredReparseTag == 0 && !directory.Attributes.HasFlag(ReFsAttributes.ReparsePoint))
         {
             return directory;
         }
 
-        try
-        {
-            return directory with { Reparse = new FileRecord(tree, ownRow).GetReparsePoint() };
-        }
-        catch (ReFsFormatException)
-        {
-            return directory;
-        }
+        var point = new FileRecord(tree, ownRow).GetReparsePoint()
+                    ?? throw new ReFsFormatException($"Directory '{directory.Name}' has no readable reparse point.");
+        var result = directory with { Reparse = point };
+        result.GetReparsePoint();
+        return result;
     }
 
     /// <summary>
@@ -642,7 +625,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     {
         var record = new FileRecord(tree, value);
         var info = record.Info;
-        var (streams, reparse) = record.GetStreamsAndReparsePoint();
+        var (streams, reparse, hasReparseRow) = record.GetStreamsAndReparsePoint();
 
         return new ReFsEntry(
             name,
@@ -658,6 +641,8 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             info.Accessed,
             streams)
         {
+            HasReparseRow = hasReparseRow,
+            StoredReparseTag = info.ReparseTag,
             Reparse = reparse,
             SecurityId = info.SecurityId,
             KeptFileId = info.KeptFileId,

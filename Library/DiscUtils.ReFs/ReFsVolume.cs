@@ -119,6 +119,20 @@ internal sealed class ReFsVolume : IStreamOpener
 
     internal TreeReader Tree => _tree;
 
+    internal ReFsStreamInfo? FindDataStream(ReFsEntry entry, string name)
+    {
+        if (name.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase))
+            name = name.Substring(0, name.Length - ":$DATA".Length);
+
+        foreach (var stream in entry.Streams)
+        {
+            if (!stream.IsSnapshot && (stream.Name == name || _upcase.Value.Equal(stream.Name, name)))
+                return stream;
+        }
+
+        return null;
+    }
+
     internal Checkpoint Checkpoint => _checkpoint;
 
     internal ObjectTable Objects => _objects;
@@ -420,22 +434,6 @@ internal sealed class ReFsVolume : IStreamOpener
         return names.Count == 0 ? "None" : string.Join(", ", names);
     }
 
-    /// <summary>
-    /// The data of the reparse point of <paramref name="entry"/> as stored (after its tag and length), or null when the entry has none. Unlike
-    /// <see cref="ReFsEntry.Reparse"/>, this returns the data of any tag, such as Data Deduplication's.
-    /// </summary>
-    public byte[]? GetReparseData(ReFsEntry entry)
-    {
-        if (entry.Reparse is null)
-        {
-            return null;
-        }
-
-        var location = entry.Location ?? throw new InvalidOperationException("The entry was not produced by a volume enumeration.");
-        return new FileRecord(_tree, location.ReadValue(_tree.Pages)).GetReparsePointRow()?.Data
-               ?? throw new ReFsFormatException($"'{entry.Name}' is listed with a reparse point that cannot be read.");
-    }
-
     private static ReFsVolume Mount(IBlockSource volume, bool verifyChecksums, bool verifyData, bool replayLog, int? replayTransactions)
     {
         var boot = ReadBootSector(volume);
@@ -651,6 +649,8 @@ internal sealed class ReFsVolume : IStreamOpener
             throw;
         }
 
+        if (!ReFsBootSector.IsBootSector(bootBytes))
+            throw new InvalidFileSystemException("Invalid boot sector - probably not a ReFS file system.");
         return new BootSector(bootBytes);
     }
 }

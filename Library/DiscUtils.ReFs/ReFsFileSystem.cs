@@ -54,7 +54,7 @@ public sealed class ReFsFileSystem : VfsFileSystemFacade, IWindowsFileSystem, De
     /// <summary>True when the redo log was replayed in memory (see <see cref="ReFsFileSystemOptions.ReplayLog"/>).</summary>
     public bool ReplayEnabled => Real.Volume.ReplayEnabled;
 
-    private VfsReFsFileSystem Real => GetRealFileSystem<VfsReFsFileSystem>();
+    internal VfsReFsFileSystem Real => GetRealFileSystem<VfsReFsFileSystem>();
 
     /// <inheritdoc cref="DeduplicationRole.IDedupAwareFileSystem.ReadsDeduplicatedFiles"/>
     bool DeduplicationRole.IDedupAwareFileSystem.ReadsDeduplicatedFiles => Real.ReadsDeduplicatedFiles;

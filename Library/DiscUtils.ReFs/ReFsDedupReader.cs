@@ -22,13 +22,6 @@ internal sealed class ReFsDedupReader : IStreamOpener, IDisposable
         _reader = new DedupReader(new Source(volume), volume.VerifyDataChecksums);
     }
 
-    /// <summary>Whether <paramref name="entry" /> is a file optimized by Data Deduplication (reparse tag 0x80000013).</summary>
-    public static bool IsDeduplicated(ReFsEntry entry)
-    {
-        ArgumentNullException.ThrowIfNull(entry);
-        return entry.Reparse?.Tag == DedupReader.ReparseTag;
-    }
-
     public void Dispose()
     {
         _reader.Dispose();
@@ -41,13 +34,12 @@ internal sealed class ReFsDedupReader : IStreamOpener, IDisposable
     public Stream OpenRead(ReFsEntry entry, string? stream = null)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        if (!string.IsNullOrEmpty(stream) || !IsDeduplicated(entry))
+        if (!string.IsNullOrEmpty(stream) || entry.GetReparsePoint() is not { Tag: DedupReader.ReparseTag } point)
         {
             return _volume.OpenRead(entry, stream);
         }
 
-        var data = _volume.GetReparseData(entry) ?? throw new ReFsFormatException($"'{entry.Name}' is listed with a Data Deduplication reparse point that cannot be read.");
-        return _reader.Open(data, _volume.OpenRead(entry));
+        return _reader.Open(point.Data, _volume.OpenRead(entry));
     }
 
     private sealed class Source(ReFsVolume volume) : IDedupSource
