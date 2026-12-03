@@ -36,6 +36,8 @@ public class BufferStream : SparseStream
     private FileAccess _access;
     private IBuffer _buffer;
 
+    // Unknown subclasses retain SparseStream's virtual synchronous fallback.
+    private readonly bool _forwardAsync;
     private long _position;
 
     /// <summary>
@@ -47,6 +49,7 @@ public class BufferStream : SparseStream
     {
         _buffer = buffer;
         _access = access;
+        _forwardAsync = GetType() == typeof(BufferStream) || this is SparseMemoryStream;
     }
 
     /// <summary>
@@ -266,23 +269,47 @@ public class BufferStream : SparseStream
         return _buffer.GetExtentsInRange(start, count);
     }
 
-    // A canceled fallback skips the synchronous virtual method that normally validates access.
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (cancellationToken.IsCancellationRequested)
+        if (_forwardAsync || cancellationToken.IsCancellationRequested)
         {
             CheckReadAccess();
         }
-        return base.ReadAsync(buffer, cancellationToken);
+        if (!_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            return base.ReadAsync(buffer, cancellationToken);
+        }
+        return ReadBufferAsync(_position, buffer, cancellationToken);
+    }
+
+    private async ValueTask<int> ReadBufferAsync(long position, Memory<byte> buffer, CancellationToken token)
+    {
+        int read = await _buffer.ReadAsync(position, buffer, token).ConfigureAwait(false);
+        _position = position + read;
+        return read;
     }
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (cancellationToken.IsCancellationRequested)
+        if (_forwardAsync || cancellationToken.IsCancellationRequested)
         {
             CheckWriteAccess();
         }
-        return base.WriteAsync(buffer, cancellationToken);
+        if (!_forwardAsync || cancellationToken.IsCancellationRequested)
+        {
+            return base.WriteAsync(buffer, cancellationToken);
+        }
+        if (buffer.IsEmpty && _buffer.CanWrite)
+        {
+            return default;
+        }
+        return WriteBufferAsync(_position, buffer, cancellationToken);
+    }
+
+    private async ValueTask WriteBufferAsync(long position, ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        await _buffer.WriteAsync(position, buffer, token).ConfigureAwait(false);
+        _position = position + buffer.Length;
     }
 
     public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
@@ -291,7 +318,24 @@ public class BufferStream : SparseStream
         {
             CheckWriteAccess();
         }
-        await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+        if (!_forwardAsync)
+        {
+            await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        CheckWriteAccess();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0 && _buffer.CanWrite)
+        {
+            return;
+        }
+        long position = _position;
+        await _buffer.ClearAsync(position, count, cancellationToken).ConfigureAwait(false);
+        _position = position + count;
     }
 
     private void CheckReadAccess()
