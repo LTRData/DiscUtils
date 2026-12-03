@@ -7,9 +7,9 @@ namespace DiscUtils.ReFs.Diagnostics;
 /// which kinds, and how many were never written (they read as zeros and have nothing to check).
 /// </summary>
 /// <param name="Bytes">Bytes read.</param>
-/// <param name="VerifiedBytes">Bytes checked against a checksum.</param>
+/// <param name="VerifiedBytes">Logical bytes covered by at least one successful checksum, counted once for the sequential scan.</param>
 /// <param name="UnwrittenBytes">Bytes never written.</param>
-/// <param name="Kinds">The checksum kinds that were checked.</param>
+/// <param name="Kinds">The checksum kinds used to establish the reported logical coverage.</param>
 public sealed record ReFsDataVerification(ulong Bytes, ulong VerifiedBytes, ulong UnwrittenBytes, IReadOnlyList<ReFsChecksumKind> Kinds)
 {
     /// <summary>True when any of the data was checked against a checksum.</summary>

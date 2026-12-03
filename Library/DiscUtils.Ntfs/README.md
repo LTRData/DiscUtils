@@ -37,6 +37,8 @@ Supports alternate data streams, security descriptors, reparse points, hard link
 
 `ReadDeduplicatedFiles = false` exposes the physical stub. Raw writes, edits to reparse points, and direct access to the chunk store require the caller to manage consistency. DiscUtils does not implement rehydration, chunk reference-count maintenance or garbage collection. Rename and hard-link APIs use ordinary NTFS namespace semantics. Their interaction with the Windows deduplication service has not been qualified.
 
+The Windows Server 2025 NTFS fixture provides independent checks of ten optimized unnamed streams and an alternate stream against Windows lengths and SHA-256 hashes. The transplanted chunk-store test is additional coverage.
+
 ### NTFS journal recovery
 
 DiscUtils can inspect the NTFS `$LogFile` journal after an unclean shutdown and replay supported metadata changes. `NtfsJournal.Analyze(volumeStream)` reports the recovery state without writing; `NtfsFileSystem.JournalInfo` describes what happened when opening a filesystem.

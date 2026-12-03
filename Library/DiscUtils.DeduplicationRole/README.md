@@ -11,6 +11,8 @@ When the role optimizes a file, Windows moves its data into a chunk store under 
 leaves a sparse stub with a reparse point (tag `IO_REPARSE_TAG_DEDUP`, `0x80000013`). Read without the dedup filter, such a file is all zeros,
 apart from ranges written after the optimization. This library reads the file the way Windows does with the filter loaded.
 
+The pinned [Windows fixture dataset](https://github.com/LTRData/Test-Fixtures/tree/52dc653e3c985b43495be41fd823ea47fec600c3) includes independently optimized Server 2025 NTFS and ReFS images. Materialize Git LFS objects with `git lfs pull` and set `DISCUTILS_DATASET` to the checkout's `dataset` directory.
+
 ## Capabilities
 
 | Capability | Support |

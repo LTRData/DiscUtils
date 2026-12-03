@@ -99,7 +99,7 @@ public sealed class ReFsFileSystem : VfsFileSystemFacade, IWindowsFileSystem, De
 
     /// <summary>
     /// Reads every stream of a file (as stored: a file optimized by Data Deduplication is read as its stub, not from the chunk store) and
-    /// reports how much of its data was checked against checksums (experimental). A checksum
+    /// reports logical bytes covered by successful checksums, counted once through logical EOF (experimental). Written bytes with only placeholder or absent digests are unchecked. A checksum
     /// mismatch throws <see cref="InvalidFileSystemException"/>. Data checksums are checked only when <see cref="ReFsFileSystemOptions.VerifyDataChecksums"/>
     /// is set. <paramref name="progress"/> receives the bytes of each read on the calling thread.
     /// </summary>

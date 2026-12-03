@@ -10,10 +10,9 @@ public sealed class ReFsFileSystemOptions
     public bool VerifyDataChecksums { get; set; } = true;
 
     /// <summary>
-    /// EXPERIMENTAL, off by default. Applies the committed redo-log records written after the last checkpoint in memory, so a volume
-    /// that was not cleanly dismounted shows its latest directory changes. Nothing is ever written to the stream. Files whose data
-    /// allocation was changed in the log cannot be read and fail with <see cref="System.NotSupportedException"/>. Opening fails with
-    /// <see cref="System.NotSupportedException"/> when the log holds operations that cannot be applied.
+    /// Experimental, off by default. Applies supported committed operations after the checkpoint in memory.
+    /// Some data-allocation changes can be reconstructed. Files with incomplete replay can be listed but their data
+    /// opens are refused. Unsupported operations can prevent replay. The backing stream is read-only during replay.
     /// </summary>
     public bool ReplayLog { get; set; }
 
