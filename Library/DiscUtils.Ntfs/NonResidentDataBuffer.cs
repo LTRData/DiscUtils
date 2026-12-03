@@ -30,7 +30,7 @@ using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ntfs;
 
-internal class NonResidentDataBuffer : Buffer, IMappedBuffer
+internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
 {
     protected readonly AttributeRecord _sourceRecord;
     protected ClusterStream _activeStream;
@@ -78,6 +78,8 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     public override bool CanWrite => false;
 
     public override void Flush() => CheckRepresentation();
+
+    void IFlushGuard.ValidateFlush() => CheckRepresentation();
 
     public override long Capacity => VirtualClusterCount * _bytesPerCluster;
 

@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 namespace DiscUtils.Ntfs;
 
 // Covers buffers that can service even writes entirely from the resident record.
-internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, AttributeRecord record = null) : Streams.Buffer
+internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, AttributeRecord record = null) : Streams.Buffer, IFlushGuard
 {
     private IBuffer Storage
     {
@@ -37,4 +37,6 @@ internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, At
     public override void Clear(long pos, int count) => Storage.Clear(pos, count);
     public override ValueTask ClearAsync(long pos, int count, CancellationToken token) => Storage.ClearAsync(pos, count, token);
     public override void Flush() => Storage.Flush();
+
+    void IFlushGuard.ValidateFlush() => (Storage as IFlushGuard)?.ValidateFlush();
 }

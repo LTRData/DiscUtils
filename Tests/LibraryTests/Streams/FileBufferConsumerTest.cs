@@ -96,6 +96,10 @@ public class FileBufferConsumerTest
         foreach (long offset in new[] { 1L, Math.Max(0, file.Length - 7), file.Length })
         {
             sync.Position = file.Position = offset;
+            sync.Flush();
+            await file.FlushAsync();
+            Assert.Equal(offset, sync.Position);
+            Assert.Equal(offset, file.Position);
             byte[] expected = new byte[513], actual = new byte[513];
             int count = sync.Read(expected, 1, 511);
             Assert.Equal(count, await file.ReadAsync(actual.AsMemory(1, 511)));

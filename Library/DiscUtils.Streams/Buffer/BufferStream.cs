@@ -31,7 +31,7 @@ namespace DiscUtils.Streams;
 /// <summary>
 /// Converts a Buffer into a Stream.
 /// </summary>
-public class BufferStream : SparseStream
+public class BufferStream : SparseStream, IFlushGuard
 {
     private FileAccess _access;
     private IBuffer _buffer;
@@ -105,7 +105,51 @@ public class BufferStream : SparseStream
     /// <summary>
     /// Flushes all data to the underlying storage.
     /// </summary>
-    public override void Flush() { }
+    public override void Flush()
+    {
+        CheckDisposed();
+        if ((_access & FileAccess.Write) != 0 && CanWrite && _buffer.CanWrite)
+        {
+            _buffer.Flush();
+        }
+        else
+        {
+            (_buffer as IFlushGuard)?.ValidateFlush();
+        }
+    }
+
+    /// <inheritdoc />
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            CheckDisposed();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                (_buffer as IFlushGuard)?.ValidateFlush();
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            // IBuffer has only ordinary synchronous flush. Honor derived stream overrides.
+            Flush();
+            return Task.CompletedTask;
+        }
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested &&
+                                                       error.CancellationToken == cancellationToken)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return Task.FromException(error);
+        }
+    }
+
+    void IFlushGuard.ValidateFlush()
+    {
+        CheckDisposed();
+        (_buffer as IFlushGuard)?.ValidateFlush();
+    }
 
     /// <summary>
     /// Reads a number of bytes from the stream.

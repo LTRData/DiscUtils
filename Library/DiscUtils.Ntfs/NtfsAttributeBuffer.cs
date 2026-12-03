@@ -30,7 +30,7 @@ using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ntfs;
 
-internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
+internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 {
     private readonly NtfsAttribute _attribute;
     private readonly File _file;
@@ -57,6 +57,8 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
     }
 
     public override void Flush() => State?.ThrowIfFaulted();
+
+    void IFlushGuard.ValidateFlush() => State?.ThrowIfFaulted();
 
     public long MapPosition(long pos)
     {

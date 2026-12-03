@@ -29,7 +29,7 @@ using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
 
-internal sealed class NtfsFileStream : SparseStream
+internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 {
     public SparseStream BaseStream { get; private set; }
 
@@ -210,6 +210,8 @@ internal sealed class NtfsFileStream : SparseStream
             UpdateMetadata();
         }
     }
+
+    void IFlushGuard.ValidateFlush() => AssertOpen();
 
     public override int Read(byte[] buffer, int offset, int count)
     {

@@ -11,7 +11,7 @@ namespace DiscUtils.Ntfs;
 // Used on both sides of the volume cache. The outer check covers cache hits,
 // the inner check covers new device calls made by an existing cache operation.
 internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Ownership ownership,
-    NtfsStorageStream cachedDevice = null) : MappedStream
+    NtfsStorageStream cachedDevice = null) : MappedStream, IFlushGuard
 {
     private Stream _stream = stream;
     private NtfsStorageStream _cachedDevice = cachedDevice;
@@ -92,6 +92,8 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
     }
 
     public override void Flush() => Storage.Flush();
+
+    void IFlushGuard.ValidateFlush() => _ = Storage;
     public override Task FlushAsync(CancellationToken token) => Storage.FlushAsync(token);
     public override void Flush(bool flushToDisk) => FlushWrappedStream(Storage, flushToDisk);
 

@@ -1421,7 +1421,7 @@ internal class File
     /// Wrapper for Resident/Non-Resident attribute streams, that remains valid
     /// despite the attribute oscillating between resident and not.
     /// </summary>
-    internal sealed class FileStream : SparseStream
+    internal sealed class FileStream : SparseStream, IFlushGuard
     {
         private readonly NtfsAttribute _attr;
         private readonly File _file;
@@ -1529,6 +1529,8 @@ internal class File
         {
             CheckedStream.Flush();
         }
+
+        void IFlushGuard.ValidateFlush() => CheckMount();
 
         public override int Read(byte[] buffer, int offset, int count)
         {
