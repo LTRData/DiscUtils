@@ -624,6 +624,118 @@ public class AllocationOwnershipTest
         Assert.Equal(expected, retry.ReadAllBytes(path));
     }
 
+    private static byte[] UnitPayload(int noiseClusters, int seed)
+    {
+        var result = new byte[Length];
+        if (noiseClusters == 0) return result;
+        var random = new byte[noiseClusters * Cluster];
+        new Random(seed).NextBytes(random);
+        random.CopyTo(result, 0);
+        return result;
+    }
+
+    private static int CheckUnit(NtfsFileSystem fs, byte[] logical)
+    {
+        var attr = Data(fs);
+        var runs = ((NonResidentAttributeRecord)attr.PrimaryRecord).DataRuns;
+        int stored = (int)runs.TakeWhile(r => !r.IsSparse).Sum(r => r.RunLength);
+        Assert.Equal(16, runs.Sum(r => r.RunLength));
+        Assert.Equal(stored, attr.GetClusters().Sum(r => r.Count));
+        Assert.Equal(stored * Cluster, attr.CompressedDataSize);
+        Assert.Equal(logical, attr.GetDataBuffer().ReadExactly(0, Length));
+        foreach (var run in attr.GetClusters())
+            for (long i = 0; i < run.Count; ++i) Assert.True(fs.IsClusterInUse(run.Offset + i));
+        return stored;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompressionTransitionsReuseStorageAtFullCapacity(bool asyncIo)
+    {
+        foreach (int original in new[] { 0, 2, 6, 16 })
+        foreach (int target in new[] { 0, 2, 6, 16 })
+        {
+            using var v = new Volume(compressed: true);
+            var before = UnitPayload(original, 41);
+            var after = UnitPayload(target, 97);
+            await v.Write(asyncIo, 0, before);
+            int oldCount = CheckUnit(v.Fs, before);
+            Assert.Equal(original == 0 ? 0 : original == 16 ? 16 : original + 1, oldCount);
+            using var filler = v.Fs.OpenFile("filler", FileMode.Create);
+            filler.SetLength(v.Fs.AvailableSpace);
+            filler.Flush();
+            Assert.Equal(0, v.Fs.AvailableSpace);
+            int targetCount = target == 0 ? 0 : target == 16 ? 16 : target + 1;
+            if (targetCount > oldCount)
+            {
+                await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, after));
+                Assert.Equal(oldCount, CheckUnit(v.Fs, before));
+                Assert.Equal(0, v.Fs.AvailableSpace);
+                v.Handle.Flush();
+                using (var unchanged = v.Snapshot()) Assert.Equal(oldCount, CheckUnit(unchanged, before));
+                filler.SetLength(filler.Length - (targetCount - oldCount) * Cluster);
+            }
+            await v.Write(asyncIo, 0, after);
+            Assert.Equal(targetCount, CheckUnit(v.Fs, after));
+            Assert.Equal(Math.Max(0, oldCount - targetCount) * Cluster, v.Fs.AvailableSpace);
+            v.Handle.Flush();
+            using var copy = v.Snapshot();
+            Assert.Equal(targetCount, CheckUnit(copy, after));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    public async Task FailedPrivateCompressionGrowthPreservesWarmUnit(bool asyncIo, int original)
+    {
+        using var v = new Volume(compressed: true);
+        var before = UnitPayload(original, 23);
+        await v.Write(asyncIo, 0, before);
+        int owned = CheckUnit(v.Fs, before);
+        v.Handle.Flush();
+        var bitmap = v.BitmapBytes();
+        var part = UnitPayload(7, 37).Take(7 * Cluster).ToArray();
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (!v.IsBitmap(pos, bytes.Length)) v.Disk.FailAfter(bytes, 137);
+        };
+        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, Cluster, part)));
+        v.Disk.BeforeWrite = null;
+        Assert.Equal(bitmap, v.BitmapBytes());
+        Assert.Equal(owned, CheckUnit(v.Fs, before));
+        v.Handle.Flush();
+        using (var copy = v.Snapshot()) Assert.Equal(owned, CheckUnit(copy, before));
+        await v.Write(asyncIo, Cluster, part);
+        part.CopyTo(before, Cluster);
+        v.Handle.Flush();
+        using var retry = v.Snapshot();
+        Assert.True(CheckUnit(retry, before) > owned);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FullyRawCompressedUnitRetainsOrdinaryPartialWriteSemantics(bool asyncIo)
+    {
+        using var v = new Volume(compressed: true);
+        var before = UnitPayload(16, 11);
+        var after = UnitPayload(16, 91);
+        await v.Write(asyncIo, 0, before);
+        Assert.Equal(16, CheckUnit(v.Fs, before));
+        v.Disk.BeforeWrite = (_, bytes) => v.Disk.FailAfter(bytes, 137);
+        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, after)));
+        v.Disk.BeforeWrite = null;
+        Array.Copy(after, before, 137);
+        Assert.Equal(16, CheckUnit(v.Fs, before));
+        v.Handle.Flush();
+        using var copy = v.Snapshot();
+        Assert.Equal(16, CheckUnit(copy, before));
+    }
+
     private static SparseStream FragmentFreeSpace(Volume v)
     {
         var filler = v.Fs.OpenFile("filler", FileMode.Create);
