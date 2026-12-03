@@ -31,9 +31,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Utilities\DiscUtils.Diagnostics\DiscUtils.Diagnostics.csproj" />
+    <ProjectReference Include="..\..\Utilities\DiscUtils.Windows\DiscUtils.Windows.csproj" />
+    <ProjectReference Include="..\..\Utilities\DiscUtilsCli\DiscUtilsCli.csproj" Condition="'$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net10.0' Or '$(TargetFramework)' == 'net11.0'" />
     <ProjectReference Include="..\..\Utilities\ISOCreate\ISOCreate.csproj" />
     <ProjectReference Include="..\..\Library\DiscUtils.Core\DiscUtils.Core.csproj" />
     <ProjectReference Include="..\..\Library\DiscUtils\DiscUtils.csproj" />
+    <ProjectReference Include="..\..\Library\DiscUtils.ReFs\DiscUtils.ReFs.csproj" />
+    <ProjectReference Include="..\..\Library\DiscUtils.DeduplicationRole\DiscUtils.DeduplicationRole.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="!$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'netstandard2.0'))">

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using DiscUtils.Compression;
 using DiscUtils.Ntfs;
 using DiscUtils.Streams;
 
@@ -27,6 +28,73 @@ public class CompressionUnitTest
         Assert.Equal(1, CompressedClusterStream.PrepareUnit(context, logical, destination));
         Assert.Equal(reference.Take(encoded), destination.Take(encoded));
         Assert.All(destination.Skip(encoded).Take(cluster - encoded), b => Assert.Equal(0, b));
+    }
+
+    [Fact]
+    public async Task IndependentMountsKeepTheirOwnCompressorSettings()
+    {
+        using var firstImage = new SparseMemoryStream();
+        using var secondImage = new SparseMemoryStream();
+        using var first = NtfsTestVolume.Format(firstImage);
+        using var second = NtfsTestVolume.Format(secondImage);
+        var builtIn = Assert.IsType<LZNT1>(first.NtfsOptions.Compressor);
+        builtIn.BlockSize = 1024;
+        Assert.Equal(4096, second.NtfsOptions.Compressor.BlockSize);
+        var custom = new RecordingCompressor();
+        second.NtfsOptions.Compressor = custom;
+
+        static void WriteUnit(NtfsFileSystem fs, byte fill)
+        {
+            var data = Enumerable.Repeat(fill, (int)fs.ClusterSize * 16).ToArray();
+            CreateCompressed(fs, data.Length);
+            using (var stream = fs.OpenFile("file", FileMode.Open, FileAccess.Write))
+                stream.Write(data, 0, data.Length);
+        }
+
+        await Task.WhenAll(Task.Run(() => WriteUnit(first, 65)), Task.Run(() => WriteUnit(second, 66)));
+        Assert.Equal(1024, builtIn.BlockSize);
+        Assert.Equal((int)second.ClusterSize, custom.SizeDuringCompression);
+        using var firstReader = new NtfsFileSystem(firstImage);
+        using var secondReader = new NtfsFileSystem(secondImage);
+        Assert.Equal(Enumerable.Repeat((byte)65, (int)first.ClusterSize * 16), firstReader.ReadAllBytes("file"));
+        Assert.Equal(Enumerable.Repeat((byte)66, (int)second.ClusterSize * 16), secondReader.ReadAllBytes("file"));
+    }
+
+    [Theory]
+    [InlineData(512)]
+    [InlineData(1024)]
+    public void SmallClusterGeometryUsesStandardChunksAndConfiguresExternalCodecs(int clusterSize)
+    {
+        var context = new NtfsContext
+        {
+            BiosParameterBlock = new BiosParameterBlock { BytesPerSector = 512, SectorsPerCluster = clusterSize / 512 },
+            Options = new NtfsOptions()
+        };
+        var data = Enumerable.Repeat((byte)99, 16 * clusterSize).ToArray();
+        var expected = new byte[data.Length];
+        Assert.Equal(CompressionResult.Compressed, LZNT1.TryCompressBlock(data, expected, out int length));
+        var physical = new byte[data.Length];
+        Assert.Equal(1, CompressedClusterStream.PrepareUnit(context, data, physical));
+        Assert.Equal(expected.Take(length), physical.Take(length));
+        var custom = new RecordingCompressor();
+        context.Options.Compressor = custom;
+        Assert.Equal(1, CompressedClusterStream.PrepareUnit(context, data, physical));
+        Assert.Equal(clusterSize, custom.SizeDuringCompression);
+    }
+
+    private sealed class RecordingCompressor : IBlockCompressor
+    {
+        public int BlockSize { get; set; }
+        public int SizeDuringCompression { get; private set; }
+
+        public CompressionResult TryCompress(ReadOnlySpan<byte> source, Span<byte> compressed, out int compressedLength)
+        {
+            SizeDuringCompression = BlockSize;
+            return LZNT1.TryCompressBlock(source, compressed, out compressedLength);
+        }
+
+        public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> decompressed, out int decompressedSize)
+            => LZNT1.TryDecompressBlock(source, decompressed, out decompressedSize);
     }
 
     private static void CreateCompressed(NtfsFileSystem fs, int length)

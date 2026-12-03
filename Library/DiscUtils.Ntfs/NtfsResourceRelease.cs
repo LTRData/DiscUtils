@@ -5,7 +5,7 @@ using System.Runtime.ExceptionServices;
 
 namespace DiscUtils.Ntfs;
 
-// Used only during faulted teardown, when each independent owner must get its release attempt.
+// Collect close failures when each independent owner must get its release attempt.
 internal sealed class NtfsResourceRelease(NtfsMountState state)
 {
     private List<Exception> _errors;

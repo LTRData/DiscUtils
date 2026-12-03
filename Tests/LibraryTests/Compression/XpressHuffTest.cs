@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) 2008-2011, Kenneth Bell
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
@@ -161,5 +161,24 @@ public class XpressHuffTest
         Assert.Equal(_uncompressedData.Length, bytesWritten);
 
         Assert.Equal(_uncompressedData, decompressed);
+    }
+
+    [WindowsOnlyTheory]
+    [MemberData(nameof(RoundTripSamples), MemberType = typeof(NativeCompression))]
+    public void DecompressMatchesWindowsCompressor(string kind, int length)
+    {
+        var original = Sample(kind, length);
+        foreach (var engine in new ushort[] { 0, EngineMaximum })
+        {
+            if (TryNativeCompress(original, 0, original.Length, 4096, CompressionFormat.XpressHuff, engine) is not { } compressed)
+            {
+                continue;
+            }
+
+            var decompressed = new byte[original.Length];
+            Assert.True(XpressHuffman.TryDecompress(compressed, decompressed, out _, out var written), $"engine 0x{engine:X}: decoding failed");
+            Assert.Equal(original.Length, written);
+            Assert.Equal(original, decompressed);
+        }
     }
 }

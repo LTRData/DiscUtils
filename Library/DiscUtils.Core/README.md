@@ -23,6 +23,23 @@ dotnet add package LTRData.DiscUtils.Core
 
 Includes partition/volume discovery, Windows dynamic-volume mapping and file transport. Core does not contain the NTFS, FAT, ISO, VHD or other individual format implementations; reference those packages separately. Register Core for generic RAW disk and local-file transport access. Filesystem constructors generally expect a volume stream, not a whole partitioned disk.
 
+## Block compression
+
+Use the static methods for independent operations on caller-owned input and output buffers. They keep decoding state local to the call and can run concurrently with separate buffers. All three decoders default to Windows mode. Pass the corresponding mode enum for strict decoding. The modes describe tested differences between Windows and [MS-XCA](https://learn.microsoft.com/openspecs/windows_protocols/ms-xca).
+
+| Operation | Buffer and result |
+| --- | --- |
+| `XpressHuffman.TryDecompress` | Pass the exact uncompressed length as the destination. It decodes successive 64 KiB blocks. Both counts report progress, including words read ahead. Windows mode accepts the single one-bit-symbol table and checks complete trailing tables. |
+| `XpressLz77.TryDecompress` | Reads through the end marker. The returned size may be smaller than the destination. Windows mode rejects a marker-only stream and strict mode accepts it. `XpressLz77.Decompress` requires an exact fit and throws `InvalidDataException` on malformed data or a size mismatch. |
+| `LZNT1.TryDecompressBlock` | Reports the decoded prefix length. Windows mode can pad short intermediate chunks to 4096 bytes and ignores the header signature. Strict mode validates the signature and rejects short intermediate chunks when the next chunk is needed. |
+| `LZNT1.TryCompressBlock` | Encodes standard 4096-byte chunks. Use the returned prefix for `Compressed`. `AllZeros` and `Incompressible` have no encoded payload. |
+
+A failed decode can leave a written prefix. Check the Boolean result and the expected decoded length before using the output. The mode enums document differences at output boundaries, end markers and invalid tables. Windows compatibility covers the behaviors exercised by the native comparison tests.
+
+Each `Default` or `WindowsCompatible` selector on these three codecs creates an independently configurable Windows-mode instance. Retain the instance when using `IBlockDecompressor` repeatedly. XPRESS uses the mode supplied to its constructor for interface calls. Its interface block-size property has no effect on decoding. Configure instances before sharing them and give each active operation separate buffers.
+
+The instance methods on `LZNT1` preserve historical encoding chunk sizes from 1 through 4096. Its `BlockSize` applies only to encoding. Smaller intermediate chunks can decode with padding on Windows, so use 4096 for interoperable multi-chunk streams. NTFS always writes standard chunks with the built-in codec. A mount passes its cluster size to an external compressor before encoding.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:

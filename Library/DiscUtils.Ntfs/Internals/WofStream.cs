@@ -49,7 +49,7 @@ internal sealed class WofStream : SparseStream
         _chunkOrder = order;
         _tableSize = tableSize;
         _offsets = offsets;
-        _decompressor = order == 15 ? new Lzx(windowBits: 15) : XpressHuffman.Default;
+        _decompressor = order == 15 ? new Lzx(windowBits: 15) : XpressHuffman.WindowsCompatible;
     }
 
     // Takes ownership of the named stream, including when its table cannot be read.

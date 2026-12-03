@@ -396,8 +396,18 @@ internal sealed class CompressedClusterStream : ClusterStream
     {
         var cluster = context.BiosParameterBlock.BytesPerCluster;
         var compressor = context.Options.Compressor;
-        compressor.BlockSize = cluster;
-        var result = compressor.TryCompress(logical, encoded, out var length);
+        CompressionResult result;
+        int length;
+        if (compressor is LZNT1)
+        {
+            result = LZNT1.TryCompressBlock(logical, encoded, out length);
+        }
+        else
+        {
+            compressor.BlockSize = cluster;
+            result = compressor.TryCompress(logical, encoded, out length);
+        }
+
         if (result == CompressionResult.AllZeros) return 0;
         if (result == CompressionResult.Compressed)
         {

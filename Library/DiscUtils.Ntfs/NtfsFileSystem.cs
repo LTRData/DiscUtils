@@ -43,7 +43,7 @@ namespace DiscUtils.Ntfs;
 /// Class for accessing NTFS file systems.
 /// </summary>
 public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
-    IFileSystemWithClusterMap, IWindowsFileSystem, IDiagnosticTraceable
+    IFileSystemWithClusterMap, IWindowsFileSystem, IDiagnosticTraceable, DeduplicationRole.IDedupAwareFileSystem
 {
     private const FileAttributes NonSettableFileAttributes =
         FileAttributes.Directory | FileAttributes.Offline | FileAttributes.ReparsePoint;
@@ -113,6 +113,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             ForgetFile = ForgetFile,
             ReadOnly = !stream.CanWrite
         };
+
+        // Reads the chunk store only when a deduplicated file is opened (see NtfsOptions.ReadDeduplicatedFiles).
+        _context.Deduplication = new DeduplicationRole.DedupReader(new DeduplicationRole.DiscFileSystemDedupSource(this));
 
         _fileCache = new ObjectCache<long, File>();
 
@@ -251,6 +254,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// </summary>
     public NtfsOptions NtfsOptions => (NtfsOptions)Options;
 
+    /// <inheritdoc cref="DeduplicationRole.IDedupAwareFileSystem.ReadsDeduplicatedFiles"/>
+    bool DeduplicationRole.IDedupAwareFileSystem.ReadsDeduplicatedFiles => NtfsOptions.ReadDeduplicatedFiles;
+
     /// <summary>
     /// The maximum length of an NTFS volume label, in characters.
     /// </summary>
@@ -359,6 +365,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var origFile = GetFile(sourceEntry.Value.Reference);
+            // CopyFile copies physical attributes and cannot create an independent logical copy of an optimized file.
+            Deduplication.RejectModification(origFile);
 
             var destParentDirEntry = GetDirectoryEntry(Utilities.GetDirectoryFromPath(destinationFile));
             if (destParentDirEntry == null || !destParentDirEntry.Value.IsDirectory)
@@ -480,6 +488,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 continue;
 
             var file = GetFile(entry.Reference) ?? throw new IOException("Invalid directory entry");
+            Deduplication.RejectModification(file);
             var names = GetFileNameEntries(parent, file, entry);
             if (names.Length == 2)
                 pairedNames.Add(names[1].Details);
@@ -527,6 +536,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             if (string.IsNullOrEmpty(attributeName) && attributeType == AttributeType.Data)
             {
+                Deduplication.RejectModification(file);
                 var names = GetFileNameEntries(parentDir, file, dirEntry.Value);
                 UnlinkFile(parentDir, file, names);
             }
@@ -871,6 +881,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var file = GetFile(dirEntry.Reference);
+
+            if (!dirEntry.IsDirectory && (changedAttribs & (FileAttributes.SparseFile | FileAttributes.Compressed)) != 0)
+                Deduplication.RejectModification(file);
 
             if ((changedAttribs & FileAttributes.SparseFile) != 0)
             {
@@ -2027,6 +2040,11 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var truncate = mode is FileMode.Create or FileMode.Truncate;
+            // Even a read-access Create or Truncate can resize an existing stream. Check before creating an attribute.
+            if (baseFileExists && attributeType == AttributeType.Data && string.IsNullOrEmpty(attributeName)
+                && (truncate || mode == FileMode.Append || ntfsStream == null))
+                Deduplication.RejectModification(file);
+
             if (truncate && _context.ReadOnly)
             {
                 throw new IOException("Cannot truncate a file on a read-only volume");
@@ -2182,9 +2200,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="disposing">Whether called from Dispose or from a finalizer.</param>
     protected override void Dispose(bool disposing)
     {
+        // Container handles belong to this mount. Close them while the MFT is still available,
+        // and give the other owners their release attempt even if a container close fails.
+        var release = disposing && _context != null ? new NtfsResourceRelease(_context.State) : null;
+        if (disposing && _context?.Deduplication is { } reader)
+        {
+            _context.Deduplication = null;
+            release.Close(reader);
+        }
+
         if (disposing && _context?.State.IsFaulted == true)
         {
-            var release = new NtfsResourceRelease(_context.State);
             release.Close(_context.Mft);
             _context.Mft = null;
             release.Close(_context.ClusterBitmap);
@@ -2225,6 +2251,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         base.Dispose(disposing);
+        release?.ThrowIfFailed();
     }
 
     private void CheckMoveAncestry(FileRecordReference source, FileRecordReference destinationParent)
@@ -2277,6 +2304,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         var oldFile = GetFile(entry.Reference);
+        Deduplication.RejectModification(oldFile);
         var names = GetFileNameEntries(parent, oldFile, entry);
         UnlinkFile(parent, oldFile, names);
         return names;
@@ -2819,7 +2847,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// </summary>
     internal static ConcurrentDictionary<uint, NtfsReparsePluginHandler> ReparsePlugins { get; } = new()
     {
-        [Wof.ReparsePointTagWofCompressed] = Wof.OpenWofReparsePoint
+        [Wof.ReparsePointTagWofCompressed] = Wof.OpenWofReparsePoint,
+        [Deduplication.ReparsePointTagDedup] = Deduplication.OpenDedupReparsePoint
     };
 
     /// <summary>
