@@ -53,7 +53,7 @@ internal sealed class DiscContentBuffer : Buffer
         _userName = userName;
         _password = password;
 
-        var response = SendRequest(() =>
+        using var response = SendRequest(() =>
         {
             var wr = (HttpWebRequest)WebRequest.Create(uri);
             wr.Method = "HEAD";
@@ -69,69 +69,39 @@ internal sealed class DiscContentBuffer : Buffer
 
     public override long Capacity { get; }
 
-    public override int Read(long pos, byte[] buffer, int offset, int count)
+    public override int Read(long pos, byte[] buffer, int offset, int count) =>
+        Read(pos, buffer.AsSpan(offset, count));
+
+    public override int Read(long pos, Span<byte> buffer)
     {
-        var response = SendRequest(() =>
-        {
-            var wr = (HttpWebRequest)WebRequest.Create(_uri);
-            wr.Method = "GET";
-            wr.AddRange((int)pos, (int)(pos + count - 1));
-            return wr;
-        });
-
-        using var s = response.GetResponseStream();
-        var total = (int)response.ContentLength;
-        var read = 0;
-        while (read < Math.Min(total, count))
-        {
-            read += s.Read(buffer, offset + read, count - read);
-        }
-
-        return read;
+        if (pos >= Capacity || buffer.IsEmpty) return 0;
+        int count = (int)Math.Min(buffer.Length, Capacity - pos);
+        using var response = SendRequest(() => CreateRangeRequest(pos, count));
+        using var stream = response.GetResponseStream();
+        if (response.ContentLength < 0) return stream.Read(buffer[..count]);
+        count = (int)Math.Min(count, response.ContentLength);
+        stream.ReadExactly(buffer[..count]);
+        return count;
     }
 
     public override async ValueTask<int> ReadAsync(long pos, Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        var response = await SendRequestAsync(() =>
-        {
-            var wr = (HttpWebRequest)WebRequest.Create(_uri);
-            wr.Method = "GET";
-            wr.AddRange((int)pos, (int)(pos + buffer.Length - 1));
-            return wr;
-        }).ConfigureAwait(false);
-
-        using var s = response.GetResponseStream();
-        var total = (int)response.ContentLength;
-        var read = 0;
-        while (read < Math.Min(total, buffer.Length))
-        {
-            read += await s.ReadAsync(buffer[read..], cancellationToken).ConfigureAwait(false);
-        }
-
-        return read;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (pos >= Capacity || buffer.IsEmpty) return 0;
+        int count = (int)Math.Min(buffer.Length, Capacity - pos);
+        using var response = await SendRequestAsync(() => CreateRangeRequest(pos, count), cancellationToken).ConfigureAwait(false);
+        using var stream = response.GetResponseStream();
+        if (response.ContentLength < 0) return await stream.ReadAsync(buffer[..count], cancellationToken).ConfigureAwait(false);
+        count = (int)Math.Min(count, response.ContentLength);
+        await stream.ReadExactlyAsync(buffer[..count], cancellationToken).ConfigureAwait(false);
+        return count;
     }
 
-    public override int Read(long pos, Span<byte> buffer)
+    private HttpWebRequest CreateRangeRequest(long pos, int count)
     {
-        var count = buffer.Length;
-
-        var response = SendRequest(() =>
-        {
-            var wr = (HttpWebRequest)WebRequest.Create(_uri);
-            wr.Method = "GET";
-            wr.AddRange((int)pos, (int)(pos + count - 1));
-            return wr;
-        });
-
-        using var s = response.GetResponseStream();
-        var total = (int)response.ContentLength;
-        var read = 0;
-        while (read < Math.Min(total, buffer.Length))
-        {
-            read += s.Read(buffer[read..]);
-        }
-
-        return read;
+        var request = (HttpWebRequest)WebRequest.Create(_uri);
+        request.AddRange(pos, pos + count - 1);
+        return request;
     }
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
@@ -202,7 +172,7 @@ internal sealed class DiscContentBuffer : Buffer
         {
             var wresp = (HttpWebResponse)we.Response;
 
-            if (wresp.StatusCode == HttpStatusCode.Unauthorized)
+            if (wresp?.StatusCode == HttpStatusCode.Unauthorized)
             {
                 var authParams = ParseAuthenticationHeader(wresp.Headers["WWW-Authenticate"], out var authMethod);
 
@@ -227,7 +197,7 @@ internal sealed class DiscContentBuffer : Buffer
         }
     }
 
-    private async ValueTask<HttpWebResponse> SendRequestAsync(WebRequestCreator wrc)
+    private async ValueTask<HttpWebResponse> SendRequestAsync(WebRequestCreator wrc, CancellationToken token)
     {
         var wr = wrc();
         if (_authHeader != null)
@@ -237,13 +207,13 @@ internal sealed class DiscContentBuffer : Buffer
 
         try
         {
-            return (HttpWebResponse)await wr.GetResponseAsync().ConfigureAwait(false);
+            return await GetResponseAsync(wr, token).ConfigureAwait(false);
         }
         catch (WebException we)
         {
             var wresp = (HttpWebResponse)we.Response;
 
-            if (wresp.StatusCode == HttpStatusCode.Unauthorized)
+            if (wresp?.StatusCode == HttpStatusCode.Unauthorized)
             {
                 var authParams = ParseAuthenticationHeader(wresp.Headers["WWW-Authenticate"], out var authMethod);
 
@@ -261,10 +231,23 @@ internal sealed class DiscContentBuffer : Buffer
                 wr = wrc();
                 wr.Headers["Authorization"] = _authHeader;
 
-                return (HttpWebResponse)await wr.GetResponseAsync().ConfigureAwait(false);
+                return await GetResponseAsync(wr, token).ConfigureAwait(false);
             }
 
             throw;
+        }
+    }
+
+    private static async Task<HttpWebResponse> GetResponseAsync(HttpWebRequest request, CancellationToken token)
+    {
+        using var registration = token.Register(request.Abort);
+        try
+        {
+            return (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false);
+        }
+        catch (WebException) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
         }
     }
 

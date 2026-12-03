@@ -53,7 +53,7 @@ internal readonly struct NtfsStream
     public T GetContent<T>()
         where T : IByteArraySerializable, IDiagnosticTraceable, new()
     {
-        using var s = Open(FileAccess.Read);
+        using var s = new BufferStream(Attribute.GetDataBuffer(), FileAccess.Read);
         var value = new T();
 
         byte[] allocated = null;
@@ -84,7 +84,7 @@ internal readonly struct NtfsStream
     /// <returns>The content.</returns>
     public byte[] GetContent()
     {
-        using var s = Open(FileAccess.Read);
+        using var s = new BufferStream(Attribute.GetDataBuffer(), FileAccess.Read);
 
         var buffer = s.ReadExactly((int)s.Length);
 
@@ -99,6 +99,7 @@ internal readonly struct NtfsStream
     public void SetContent<T>(T value)
         where T : IByteArraySerializable, IDiagnosticTraceable, new()
     {
+        _file.State.ThrowIfFaulted();
         byte[] allocated = null;
 
         var buffer = value.Size <= 1024
@@ -126,7 +127,7 @@ internal readonly struct NtfsStream
     /// <param name="content">The new value for the stream.</param>
     public void SetContent(ReadOnlySpan<byte> content)
     {
-        using var s = Open(FileAccess.Write);
+        using var s = new BufferStream(Attribute.GetDataBuffer(), FileAccess.Write);
         s.Write(content);
         s.SetLength(content.Length);
     }

@@ -35,28 +35,37 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     private readonly File _file;
 
     public NonResidentAttributeBuffer(File file, NtfsAttribute attribute)
-        : base(file.Context, CookRuns(attribute), file.IndexInMft == MasterFileTable.MftIndex)
+        : base(file.Context, CookRuns(attribute), file.IndexInMft == MasterFileTable.MftIndex, file, attribute)
     {
         _file = file;
         _attribute = attribute;
 
         _activeStream = (attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) switch
         {
-            AttributeFlags.Sparse => new SparseClusterStream(_attribute, _rawStream),
-            AttributeFlags.Compressed => new CompressedClusterStream(_context, _attribute, _rawStream),
+            AttributeFlags.Sparse => new SparseClusterStream(_attribute, _rawStream, (int)_bytesPerCluster),
+            AttributeFlags.Compressed or (AttributeFlags.Compressed | AttributeFlags.Sparse) =>
+                new CompressedClusterStream(_context, _attribute, _rawStream),
             AttributeFlags.None => _rawStream,
             _ => throw new NotImplementedException($"Unhandled attribute type '{attribute.Flags}'"),
         };
     }
 
-    public override bool CanWrite => _context.RawStream.CanWrite && _file != null;
+    public override bool CanWrite => !_sourceRecord.Retired && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
 
-    public override long Capacity => PrimaryAttributeRecord.DataLength;
+    public override long Capacity
+    {
+        get
+        {
+            CheckRepresentation();
+            return PrimaryAttributeRecord.DataLength;
+        }
+    }
 
     private NonResidentAttributeRecord PrimaryAttributeRecord => _attribute.PrimaryRecord as NonResidentAttributeRecord;
 
     public void AlignVirtualClusterCount()
     {
+        CheckRepresentation();
         _file.MarkMftRecordDirty();
         _activeStream.ExpandToClusters(MathUtilities.Ceil(_attribute.Length, _bytesPerCluster),
             (NonResidentAttributeRecord)_attribute.LastExtent, false);
@@ -66,9 +75,11 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
+        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
         if (value == Capacity)
         {
             return;
@@ -77,6 +88,9 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         _file.MarkMftRecordDirty();
 
         var newClusterCount = MathUtilities.Ceil(value, _bytesPerCluster);
+        var coverage = _activeStream == _rawStream ? newClusterCount :
+            MathUtilities.RoundUp(newClusterCount, _attribute.CompressionUnitSize);
+        _ = checked(coverage * _bytesPerCluster);
 
         if (value < Capacity)
         {
@@ -86,14 +100,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             _activeStream.ExpandToClusters(newClusterCount, (NonResidentAttributeRecord)_attribute.LastExtent, true);
 
-            PrimaryAttributeRecord.AllocatedLength = _cookedRuns.NextVirtualCluster * _bytesPerCluster;
-        }
-
-        PrimaryAttributeRecord.DataLength = value;
-
-        if (PrimaryAttributeRecord.InitializedDataLength > value)
-        {
-            PrimaryAttributeRecord.InitializedDataLength = value;
+            PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
+            PrimaryAttributeRecord.DataLength = value;
         }
 
         _cookedRuns.CollapseRuns();
@@ -103,9 +111,13 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
         if (value == Capacity)
         {
             return;
@@ -114,23 +126,20 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         _file.MarkMftRecordDirty();
 
         var newClusterCount = MathUtilities.Ceil(value, _bytesPerCluster);
+        var coverage = _activeStream == _rawStream ? newClusterCount :
+            MathUtilities.RoundUp(newClusterCount, _attribute.CompressionUnitSize);
+        _ = checked(coverage * _bytesPerCluster);
 
         if (value < Capacity)
         {
-            Truncate(value);
+            await TruncateAsync(value, cancellationToken).ConfigureAwait(false);
         }
         else
         {
             await _activeStream.ExpandToClustersAsync(newClusterCount, (NonResidentAttributeRecord)_attribute.LastExtent, true, cancellationToken).ConfigureAwait(false);
 
-            PrimaryAttributeRecord.AllocatedLength = _cookedRuns.NextVirtualCluster * _bytesPerCluster;
-        }
-
-        PrimaryAttributeRecord.DataLength = value;
-
-        if (PrimaryAttributeRecord.InitializedDataLength > value)
-        {
-            PrimaryAttributeRecord.InitializedDataLength = value;
+            PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
+            PrimaryAttributeRecord.DataLength = value;
         }
 
         _cookedRuns.CollapseRuns();
@@ -140,82 +149,20 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
-        if (count == 0)
-        {
-            return;
-        }
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        if (pos + count > Capacity)
-        {
-            SetCapacity(pos + count);
-        }
-
-        // Write zeros from end of current initialized data to the start of the new write
-        if (pos > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            InitializeData(pos);
-        }
-
-        var allocatedClusters = 0;
-
-        var focusPos = pos;
-        while (focusPos < pos + count)
-        {
-            var vcn = focusPos / _bytesPerCluster;
-            var remaining = pos + count - focusPos;
-            var clusterOffset = focusPos - vcn * _bytesPerCluster;
-
-            if (vcn * _bytesPerCluster != focusPos || remaining < _bytesPerCluster)
-            {
-                // Unaligned or short write
-                var toWrite = (int)Math.Min(remaining, _bytesPerCluster - clusterOffset);
-
-                _activeStream.ReadClusters(vcn, 1, _ioBuffer, 0);
-                System.Buffer.BlockCopy(buffer, (int)(offset + (focusPos - pos)), _ioBuffer, (int)clusterOffset, toWrite);
-                allocatedClusters += _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
-
-                focusPos += toWrite;
-            }
-            else
-            {
-                // Aligned, full cluster writes...
-                var fullClusters = (int)(remaining / _bytesPerCluster);
-                allocatedClusters += _activeStream.WriteClusters(vcn, fullClusters, buffer,
-                    (int)(offset + (focusPos - pos)));
-
-                focusPos += fullClusters * _bytesPerCluster;
-            }
-        }
-
-        if (pos + count > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.InitializedDataLength = pos + count;
-        }
-
-        if (pos + count > PrimaryAttributeRecord.DataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.DataLength = pos + count;
-        }
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize += allocatedClusters * _bytesPerCluster;
-        }
-
-        _cookedRuns.CollapseRuns();
+        Write(pos, buffer.AsSpan(offset, count));
     }
 
     public override void Write(long pos, ReadOnlySpan<byte> buffer)
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -224,7 +171,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             return;
         }
 
-        if (pos + buffer.Length > Capacity)
+        if (pos < 0) throw new ArgumentOutOfRangeException(nameof(pos));
+        if (checked(pos + buffer.Length) > Capacity)
         {
             SetCapacity(pos + buffer.Length);
         }
@@ -235,8 +183,6 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             InitializeData(pos);
         }
 
-        var allocatedClusters = 0;
-
         var focusPos = pos;
         while (focusPos < pos + buffer.Length)
         {
@@ -249,40 +195,28 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
                 // Unaligned or short write
                 var toWrite = (int)Math.Min(remaining, _bytesPerCluster - clusterOffset);
 
-                _activeStream.ReadClusters(vcn, 1, _ioBuffer, 0);
+                ReadLogicalCluster(vcn);
                 buffer.Slice((int)(focusPos - pos), toWrite).CopyTo(_ioBuffer.AsSpan((int)clusterOffset));
-                allocatedClusters += _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
+                _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
 
                 focusPos += toWrite;
             }
             else
             {
                 // Aligned, full cluster writes...
-                var fullClusters = (int)(remaining / _bytesPerCluster);
-                allocatedClusters += _activeStream.WriteClusters(vcn, fullClusters,
+                var fullClusters = MutationGroup(vcn, remaining, false);
+                if (_activeStream is SparseClusterStream && vcn * _bytesPerCluster >= PrimaryAttributeRecord.InitializedDataLength &&
+                    !_rawStream.IsClusterStored(vcn))
+                {
+                    _rawStream.AllocateClusters(vcn, fullClusters);
+                    fullClusters = _rawStream.RunLength(vcn, fullClusters, out _);
+                }
+                _activeStream.WriteClusters(vcn, fullClusters,
                     buffer[(int)(focusPos - pos)..]);
 
                 focusPos += fullClusters * _bytesPerCluster;
             }
-        }
-
-        if (pos + buffer.Length > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.InitializedDataLength = pos + buffer.Length;
-        }
-
-        if (pos + buffer.Length > PrimaryAttributeRecord.DataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.DataLength = pos + buffer.Length;
-        }
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize += allocatedClusters * _bytesPerCluster;
+            AdvanceInitialized(focusPos);
         }
 
         _cookedRuns.CollapseRuns();
@@ -292,15 +226,19 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (buffer.IsEmpty)
         {
             return;
         }
 
-        if (pos + buffer.Length > Capacity)
+        if (pos < 0) throw new ArgumentOutOfRangeException(nameof(pos));
+        if (checked(pos + buffer.Length) > Capacity)
         {
             await SetCapacityAsync(pos + buffer.Length, cancellationToken).ConfigureAwait(false);
         }
@@ -311,11 +249,10 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             await InitializeDataAsync(pos, cancellationToken).ConfigureAwait(false);
         }
 
-        var allocatedClusters = 0;
-
         var focusPos = pos;
         while (focusPos < pos + buffer.Length)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var vcn = focusPos / _bytesPerCluster;
             var remaining = pos + buffer.Length - focusPos;
             var clusterOffset = focusPos - vcn * _bytesPerCluster;
@@ -325,40 +262,28 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
                 // Unaligned or short write
                 var toWrite = (int)Math.Min(remaining, _bytesPerCluster - clusterOffset);
 
-                await _activeStream.ReadClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                await ReadLogicalClusterAsync(vcn, cancellationToken).ConfigureAwait(false);
                 buffer.Slice((int)(focusPos - pos), toWrite).CopyTo(_ioBuffer.AsMemory((int)clusterOffset));
-                allocatedClusters += _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
+                await _activeStream.WriteClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
 
                 focusPos += toWrite;
             }
             else
             {
                 // Aligned, full cluster writes...
-                var fullClusters = (int)(remaining / _bytesPerCluster);
-                allocatedClusters += await _activeStream.WriteClustersAsync(vcn, fullClusters,
+                var fullClusters = MutationGroup(vcn, remaining, false);
+                if (_activeStream is SparseClusterStream && vcn * _bytesPerCluster >= PrimaryAttributeRecord.InitializedDataLength &&
+                    !_rawStream.IsClusterStored(vcn))
+                {
+                    await _rawStream.AllocateClustersAsync(vcn, fullClusters, cancellationToken).ConfigureAwait(false);
+                    fullClusters = _rawStream.RunLength(vcn, fullClusters, out _);
+                }
+                await _activeStream.WriteClustersAsync(vcn, fullClusters,
                     buffer[(int)(focusPos - pos)..], cancellationToken).ConfigureAwait(false);
 
                 focusPos += fullClusters * _bytesPerCluster;
             }
-        }
-
-        if (pos + buffer.Length > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.InitializedDataLength = pos + buffer.Length;
-        }
-
-        if (pos + buffer.Length > PrimaryAttributeRecord.DataLength)
-        {
-            _file.MarkMftRecordDirty();
-
-            PrimaryAttributeRecord.DataLength = pos + buffer.Length;
-        }
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize += allocatedClusters * _bytesPerCluster;
+            AdvanceInitialized(focusPos);
         }
 
         _cookedRuns.CollapseRuns();
@@ -368,7 +293,13 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to erase bytes from file not opened for write");
+        }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
         }
 
         if (count == 0)
@@ -376,7 +307,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             return;
         }
 
-        if (pos + count > Capacity)
+        if (pos < 0) throw new ArgumentOutOfRangeException(nameof(pos));
+        if (checked(pos + count) > Capacity)
         {
             SetCapacity(pos + count);
         }
@@ -388,8 +320,6 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             InitializeData(pos);
         }
-
-        var releasedClusters = 0;
 
         var focusPos = pos;
         while (focusPos < pos + count)
@@ -405,9 +335,9 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
                 if (_activeStream.IsClusterStored(vcn))
                 {
-                    _activeStream.ReadClusters(vcn, 1, _ioBuffer, 0);
+                    ReadLogicalCluster(vcn);
                     Array.Clear(_ioBuffer, (int)clusterOffset, toClear);
-                    releasedClusters -= _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
+                    _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
                 }
 
                 focusPos += toClear;
@@ -415,26 +345,12 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             else
             {
                 // Aligned, full cluster clears...
-                var fullClusters = (int)(remaining / _bytesPerCluster);
-                releasedClusters += _activeStream.ClearClusters(vcn, fullClusters);
+                var fullClusters = MutationGroup(vcn, remaining, true);
+                _activeStream.ClearClusters(vcn, fullClusters);
 
                 focusPos += fullClusters * _bytesPerCluster;
             }
-        }
-
-        if (pos + count > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            PrimaryAttributeRecord.InitializedDataLength = pos + count;
-        }
-
-        if (pos + count > PrimaryAttributeRecord.DataLength)
-        {
-            PrimaryAttributeRecord.DataLength = pos + count;
-        }
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize -= releasedClusters * _bytesPerCluster;
+            AdvanceInitialized(focusPos);
         }
 
         _cookedRuns.CollapseRuns();
@@ -444,15 +360,24 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
+            CheckRepresentation();
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
+
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (count == 0)
         {
             return;
         }
 
-        if (pos + count > Capacity)
+        if (pos < 0) throw new ArgumentOutOfRangeException(nameof(pos));
+        if (checked(pos + count) > Capacity)
         {
             await SetCapacityAsync(pos + count, cancellationToken).ConfigureAwait(false);
         }
@@ -465,11 +390,10 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             await InitializeDataAsync(pos, cancellationToken).ConfigureAwait(false);
         }
 
-        var releasedClusters = 0;
-
         var focusPos = pos;
         while (focusPos < pos + count)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var vcn = focusPos / _bytesPerCluster;
             var remaining = pos + count - focusPos;
             var clusterOffset = focusPos - vcn * _bytesPerCluster;
@@ -481,9 +405,9 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
                 if (_activeStream.IsClusterStored(vcn))
                 {
-                    await _activeStream.ReadClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                    await ReadLogicalClusterAsync(vcn, cancellationToken).ConfigureAwait(false);
                     Array.Clear(_ioBuffer, (int)clusterOffset, toClear);
-                    releasedClusters -= await _activeStream.WriteClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                    await _activeStream.WriteClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
                 }
 
                 focusPos += toClear;
@@ -491,29 +415,60 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             else
             {
                 // Aligned, full cluster clears...
-                var fullClusters = (int)(remaining / _bytesPerCluster);
-                releasedClusters += await _activeStream.ClearClustersAsync(vcn, fullClusters, cancellationToken).ConfigureAwait(false);
+                var fullClusters = MutationGroup(vcn, remaining, true);
+                await _activeStream.ClearClustersAsync(vcn, fullClusters, cancellationToken).ConfigureAwait(false);
 
                 focusPos += fullClusters * _bytesPerCluster;
             }
-        }
-
-        if (pos + count > PrimaryAttributeRecord.InitializedDataLength)
-        {
-            PrimaryAttributeRecord.InitializedDataLength = pos + count;
-        }
-
-        if (pos + count > PrimaryAttributeRecord.DataLength)
-        {
-            PrimaryAttributeRecord.DataLength = pos + count;
-        }
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize -= releasedClusters * _bytesPerCluster;
+            AdvanceInitialized(focusPos);
         }
 
         _cookedRuns.CollapseRuns();
+    }
+
+    private void AdvanceInitialized(long end)
+    {
+        if (end > PrimaryAttributeRecord.InitializedDataLength)
+        {
+            PrimaryAttributeRecord.InitializedDataLength = end;
+            _file.MarkMftRecordDirty();
+        }
+    }
+
+    private int MutationGroup(long vcn, long remaining, bool clearing)
+    {
+        int count = (int)Math.Min(int.MaxValue, remaining / _bytesPerCluster);
+        if (_activeStream is CompressedClusterStream)
+            return Math.Min(count, _attribute.CompressionUnitSize - (int)(vcn % _attribute.CompressionUnitSize));
+
+        // Preserve the bulk overwrite path. Progress beyond VDL follows physical runs.
+        if ((!clearing || _activeStream is SparseClusterStream) &&
+            vcn * _bytesPerCluster + remaining <= PrimaryAttributeRecord.InitializedDataLength)
+            return count;
+        count = _rawStream.RunLength(vcn, count, out var stored);
+        if (clearing && _activeStream == _rawStream)
+            return Math.Min(16, count); // RawClusterStream uses a 16-cluster zero buffer.
+        if (clearing && !stored)
+            return count; // The hole already establishes zero across this range.
+        return Math.Min(count, Math.Max(1, (int)(Sizes.OneMiB / _bytesPerCluster)));
+    }
+
+    private int LogicalClusterBytes(long vcn) =>
+        (int)Math.Max(0, Math.Min(_bytesPerCluster, PrimaryAttributeRecord.InitializedDataLength - vcn * _bytesPerCluster));
+
+    private void ReadLogicalCluster(long vcn)
+    {
+        var valid = LogicalClusterBytes(vcn);
+        if (valid != 0) _activeStream.ReadClusters(vcn, 1, _ioBuffer, 0);
+        Array.Clear(_ioBuffer, valid, _ioBuffer.Length - valid);
+    }
+
+    private async ValueTask ReadLogicalClusterAsync(long vcn, CancellationToken token)
+    {
+        var valid = LogicalClusterBytes(vcn);
+        if (valid != 0)
+            await _activeStream.ReadClustersAsync(vcn, 1, _ioBuffer, token).ConfigureAwait(false);
+        Array.Clear(_ioBuffer, valid, _ioBuffer.Length - valid);
     }
 
     private static CookedDataRuns CookRuns(NtfsAttribute attribute)
@@ -538,8 +493,6 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         var initDataLen = PrimaryAttributeRecord.InitializedDataLength;
         _file.MarkMftRecordDirty();
 
-        var clustersAllocated = 0;
-
         while (initDataLen < pos)
         {
             var vcn = initDataLen / _bytesPerCluster;
@@ -550,27 +503,21 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
                 if (_activeStream.IsClusterStored(vcn))
                 {
-                    _activeStream.ReadClusters(vcn, 1, _ioBuffer, 0);
+                    ReadLogicalCluster(vcn);
                     Array.Clear(_ioBuffer, clusterOffset, toClear);
-                    clustersAllocated += _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
+                    _activeStream.WriteClusters(vcn, 1, _ioBuffer, 0);
                 }
 
                 initDataLen += toClear;
             }
             else
             {
-                var numClusters = (int)(pos / _bytesPerCluster - vcn);
-                clustersAllocated -= _activeStream.ClearClusters(vcn, numClusters);
+                var numClusters = MutationGroup(vcn, pos - initDataLen, true);
+                _activeStream.ClearClusters(vcn, numClusters);
 
-                initDataLen += numClusters * _bytesPerCluster;
+                initDataLen = checked(initDataLen + (long)numClusters * _bytesPerCluster);
             }
-        }
-
-        PrimaryAttributeRecord.InitializedDataLength = pos;
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
-        {
-            PrimaryAttributeRecord.CompressedDataSize += clustersAllocated * _bytesPerCluster;
+            AdvanceInitialized(initDataLen);
         }
     }
 
@@ -579,10 +526,9 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         var initDataLen = PrimaryAttributeRecord.InitializedDataLength;
         _file.MarkMftRecordDirty();
 
-        var clustersAllocated = 0;
-
         while (initDataLen < pos)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var vcn = initDataLen / _bytesPerCluster;
             if (initDataLen % _bytesPerCluster != 0 || pos - initDataLen < _bytesPerCluster)
             {
@@ -591,55 +537,116 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
                 if (_activeStream.IsClusterStored(vcn))
                 {
-                    await _activeStream.ReadClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                    await ReadLogicalClusterAsync(vcn, cancellationToken).ConfigureAwait(false);
                     Array.Clear(_ioBuffer, clusterOffset, toClear);
-                    clustersAllocated += await _activeStream.WriteClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
+                    await _activeStream.WriteClustersAsync(vcn, 1, _ioBuffer, cancellationToken).ConfigureAwait(false);
                 }
 
                 initDataLen += toClear;
             }
             else
             {
-                var numClusters = (int)(pos / _bytesPerCluster - vcn);
-                clustersAllocated -= await _activeStream.ClearClustersAsync(vcn, numClusters, cancellationToken).ConfigureAwait(false);
+                var numClusters = MutationGroup(vcn, pos - initDataLen, true);
+                await _activeStream.ClearClustersAsync(vcn, numClusters, cancellationToken).ConfigureAwait(false);
 
-                initDataLen += numClusters * _bytesPerCluster;
+                initDataLen = checked(initDataLen + (long)numClusters * _bytesPerCluster);
             }
+            AdvanceInitialized(initDataLen);
         }
+    }
 
-        PrimaryAttributeRecord.InitializedDataLength = pos;
-
-        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
+    private long NextTruncateBoundary(long target)
+    {
+        var last = _cookedRuns.Last;
+        if (last == null) return target;
+        long start = last.StartVcn;
+        if (!last.IsSparse)
         {
-            PrimaryAttributeRecord.CompressedDataSize += clustersAllocated * _bytesPerCluster;
+            long bits = _context.BiosParameterBlock.BytesPerSector * 8L;
+            long lastLcn = checked(last.StartLcn + last.Length - 1);
+            start = Math.Max(start, checked(last.StartVcn + last.Length - 1) - lastLcn % bits);
         }
+        // Keep a complete representation at each boundary, including the final rounded unit.
+        if (_activeStream != _rawStream)
+            start = MathUtilities.RoundDown(start, _attribute.CompressionUnitSize);
+        long boundary = checked(start * _bytesPerCluster);
+        return boundary >= Capacity ? target : Math.Max(target, boundary);
     }
 
     private void Truncate(long value)
     {
-        var endVcn = MathUtilities.Ceil(value, _bytesPerCluster);
-
-        // Release the clusters
-        _activeStream.TruncateToClusters(endVcn);
-
-        // First, remove any extents that are now redundant.
-        var extentCache =
-            new Dictionary<AttributeReference, AttributeRecord>(_attribute.Extents);
-        foreach (var extent in extentCache)
+        while (value < Capacity)
         {
-            if (extent.Value.StartVcn >= endVcn)
+            var next = NextTruncateBoundary(value);
+            var endVcn = MathUtilities.Ceil(next, _bytesPerCluster);
+            var version = _rawStream.MappingVersion;
+            var coverage = _cookedRuns.NextVirtualCluster;
+            var oldLast = _cookedRuns.Last?.AttributeExtent;
+            try
             {
-                var record = (NonResidentAttributeRecord)extent.Value;
-                _file.RemoveAttributeExtent(extent.Key);
-                _attribute.RemoveExtentCacheSafe(extent.Key);
+                _activeStream.TruncateToClusters(endVcn);
+                FinishTruncate(next, oldLast);
+            }
+            catch (Exception error) when (version != _rawStream.MappingVersion || coverage != _cookedRuns.NextVirtualCluster)
+            {
+                _context.State.SetFault("attribute truncation after mapping changes", error);
+                throw;
             }
         }
+    }
 
-        PrimaryAttributeRecord.LastVcn = Math.Max(0, endVcn - 1);
-        PrimaryAttributeRecord.AllocatedLength = endVcn * _bytesPerCluster;
-        PrimaryAttributeRecord.DataLength = value;
-        PrimaryAttributeRecord.InitializedDataLength = Math.Min(PrimaryAttributeRecord.InitializedDataLength, value);
+    private async ValueTask TruncateAsync(long value, CancellationToken cancellationToken)
+    {
+        while (value < Capacity)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var next = NextTruncateBoundary(value);
+            var endVcn = MathUtilities.Ceil(next, _bytesPerCluster);
+            var version = _rawStream.MappingVersion;
+            var coverage = _cookedRuns.NextVirtualCluster;
+            var oldLast = _cookedRuns.Last?.AttributeExtent;
+            try
+            {
+                await _activeStream.TruncateToClustersAsync(endVcn, CancellationToken.None).ConfigureAwait(false);
+                FinishTruncate(next, oldLast);
+            }
+            catch (Exception error) when (version != _rawStream.MappingVersion || coverage != _cookedRuns.NextVirtualCluster)
+            {
+                _context.State.SetFault("attribute truncation after mapping changes", error);
+                throw;
+            }
+        }
+    }
 
-        _file.MarkMftRecordDirty();
+    private void FinishTruncate(long value, NonResidentAttributeRecord oldLast)
+    {
+        // Compression and sparse streams can retain a rounded final unit. The VCN range
+        // belongs to each extent, while the length fields on the first describe the stream.
+        var primary = PrimaryAttributeRecord;
+        var retainedVcns = _cookedRuns.NextVirtualCluster;
+        var lastExtent = _cookedRuns.Last?.AttributeExtent ?? primary;
+        lastExtent.LastVcn = retainedVcns - 1;
+
+        primary.AllocatedLength = checked(retainedVcns * _bytesPerCluster);
+        primary.InitializedDataLength = Math.Min(primary.InitializedDataLength, value);
+        primary.DataLength = value;
+        if (oldLast != lastExtent && _attribute.Extents.Count > 1)
+        {
+            var removed = false;
+            foreach (var extent in new Dictionary<AttributeReference, AttributeRecord>(_attribute.Extents))
+            {
+                if (extent.Value != primary && extent.Value.StartVcn >= retainedVcns)
+                {
+                    _file.RemoveAttributeExtent(extent.Key);
+                    _attribute.RemoveExtentCacheSafe(extent.Key);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+            {
+                _file.UpdateAttributeList();
+            }
+        }
     }
 }

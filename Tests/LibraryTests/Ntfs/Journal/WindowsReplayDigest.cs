@@ -60,6 +60,7 @@ public static class WindowsReplayDigest
 
         var lines = new List<string>
         {
+            "listing-version 2",
             $"excluded-records {string.Join(",", excludedRecords)}",
             $"excluded-clusters {string.Join(",", excludedClusters)}",
         };
@@ -93,9 +94,9 @@ public static class WindowsReplayDigest
         var excludedRecords = Numbers(digest.First(l => l.StartsWith("excluded-records ", StringComparison.Ordinal)));
         var excludedClusters = Numbers(digest.First(l => l.StartsWith("excluded-clusters ", StringComparison.Ordinal)));
         var indx = ours.IndexBuffers(excludedRecords).ToDictionary(b => $"{b.Directory}|{b.Index}", b => b.Hash);
-        var listing = new HashSet<string>(ours.Listing().Select(l => "file " + l));
-        var expectedFiles = 0;
         var mismatches = new List<string>();
+        var legacyListing = !digest.Contains("listing-version 2");
+        var listing = ours.Listing(legacyListing ? mismatches : null).Select(l => "file " + l);
         foreach (var line in digest)
         {
             var parts = line.Split(' ');
@@ -131,23 +132,50 @@ public static class WindowsReplayDigest
                     }
 
                     break;
-                case "file":
-                    expectedFiles++;
-                    if (!listing.Contains(line))
-                    {
-                        mismatches.Add(line);
-                    }
-
-                    break;
             }
         }
 
-        if (listing.Count != expectedFiles)
+        mismatches.AddRange(CheckFileListing(digest.Where(l => l.StartsWith("file ", StringComparison.Ordinal)), listing));
+        return mismatches;
+    }
+
+    internal static IEnumerable<string> CheckFileListing(IEnumerable<string> expected, IEnumerable<string> actual)
+    {
+        static string PathField(string line) => line.Split('|')[0];
+        var byPath = actual.ToLookup(PathField, StringComparer.Ordinal);
+        int expectedCount = 0;
+        foreach (var group in expected.GroupBy(PathField, StringComparer.Ordinal))
         {
-            mismatches.Add($"listing has {listing.Count} entries, Windows {expectedFiles}");
+            var candidates = byPath[group.Key].ToList();
+            bool unambiguous = candidates.Count == 1 && group.Count() == 1;
+            foreach (var line in group)
+            {
+                expectedCount++;
+                if (!candidates.Remove(line) && !(unambiguous && MatchesUnreadable(line, candidates[0])))
+                    yield return line;
+            }
         }
 
-        return mismatches;
+        int actualCount = byPath.Sum(g => g.Count());
+        if (actualCount != expectedCount)
+            yield return $"listing has {actualCount} entries, Windows {expectedCount}";
+    }
+
+    private static bool MatchesUnreadable(string expected, string actual)
+    {
+        var fields = expected.Split('|');
+        var current = actual.Split('|');
+        const int content = 5;
+        if (fields.Length <= content || fields.Length != current.Length || fields[content] != "unreadable")
+            return false;
+
+        // ContentHash records the count actually read. Only substitute for a complete unnamed stream.
+        var hash = current[content].Split('/');
+        if (hash.Length != 2 || hash[0] != fields[1] || hash[1].Length != 16 || !hash[1].All(Uri.IsHexDigit))
+            return false;
+
+        current[content] = "unreadable";
+        return fields.SequenceEqual(current);
     }
 
     private static SortedSet<long> Numbers(string line)
@@ -316,7 +344,7 @@ public static class WindowsReplayDigest
         }
 
         /// <summary>Path, size, attributes, times, content hash and alternate streams of every file and directory.</summary>
-        public List<string> Listing()
+        public List<string> Listing(List<string>? legacyTimestampMismatches = null)
         {
             var lines = new List<string>();
             foreach (var entry in _fs.GetFileSystemEntries(@"\", "*", SearchOption.AllDirectories).ToList().OrderBy(e => e, StringComparer.Ordinal))
@@ -328,7 +356,21 @@ public static class WindowsReplayDigest
 
                 var info = _fs.GetFileSystemInfo(entry);
                 var isDirectory = _fs.DirectoryExists(entry);
-                var line = $"{WindowsPath(entry)}|{(isDirectory ? "dir" : _fs.GetFileLength(entry).ToString())}|{(int)info.Attributes:x}|{info.CreationTimeUtc.Ticks}|{info.LastWriteTimeUtc.Ticks}";
+                var creation = info.CreationTimeUtc;
+                if (legacyTimestampMismatches != null && !isDirectory)
+                {
+                    // The original digests serialized the cached modification time in both columns for files.
+                    // Check the corrected API against the timestamps in the directory index as well.
+                    if (creation != _fs.GetCreationTimeUtc(entry) || info.LastAccessTimeUtc != _fs.GetLastAccessTimeUtc(entry) ||
+                        info.LastWriteTimeUtc != _fs.GetLastWriteTimeUtc(entry))
+                    {
+                        legacyTimestampMismatches.Add($"file {WindowsPath(entry)}: timestamps differ from its directory entry");
+                    }
+
+                    creation = info.LastWriteTimeUtc;
+                }
+
+                var line = $"{WindowsPath(entry)}|{(isDirectory ? "dir" : _fs.GetFileLength(entry).ToString())}|{(int)info.Attributes:x}|{creation.Ticks}|{info.LastWriteTimeUtc.Ticks}";
                 if (!isDirectory)
                 {
                     line += "|" + ContentHash(entry);
@@ -353,7 +395,7 @@ public static class WindowsReplayDigest
             }
             catch (NotImplementedException)
             {
-                // DiscUtils cannot read every kind of file (e.g. compressed and sparse at once).
+                // Keep the historical marker for an unsupported stream representation.
                 return "unreadable";
             }
         }

@@ -50,6 +50,7 @@ internal class File
     public File(INtfsContext context, FileRecord baseRecord)
     {
         _context = context;
+        State = context.State;
         _mft = _context.Mft;
         _records = [baseRecord];
         _indexCache = new ObjectCache<string, Index>();
@@ -123,6 +124,8 @@ internal class File
 
     internal INtfsContext Context => _context;
 
+    internal NtfsMountState State { get; }
+
     public DirectoryEntry? DirectoryEntry
     {
         get
@@ -160,7 +163,11 @@ internal class File
     public ushort HardLinkCount
     {
         get => _records[0].HardLinkCount;
-        set => _records[0].HardLinkCount = value;
+        set
+        {
+            State.ThrowIfFaulted();
+            _records[0].HardLinkCount = value;
+        }
     }
 
     public bool HasWin32OrDosName
@@ -308,6 +315,7 @@ internal class File
 
     public void MarkMftRecordDirty()
     {
+        _context.State.ThrowIfFaulted();
         MftRecordIsDirty = true;
     }
 
@@ -317,13 +325,14 @@ internal class File
 
     public void UpdateRecordInMft()
     {
+        _context.State.ThrowIfFaulted();
         if (MftRecordIsDirty)
         {
-            if (NtfsTransaction.Current != null)
+            if (NtfsTransaction.CurrentFor(_context) is { } transaction)
             {
                 var stream = GetStream(AttributeType.StandardInformation, null).Value;
                 var si = stream.GetContent<StandardInformation>();
-                si.MftChangedTime = NtfsTransaction.Current.Timestamp;
+                si.MftChangedTime = transaction.Timestamp;
                 stream.SetContent(si);
             }
 
@@ -414,9 +423,18 @@ internal class File
 
             MftRecordIsDirty = false;
 
-            foreach (var record in _records)
+            try
             {
-                _mft.WriteRecord(record);
+                foreach (var record in _records)
+                {
+                    _mft.WriteRecord(record);
+                }
+            }
+            catch
+            {
+                // In-memory records remain complete. Preserve the whole set for a publication retry.
+                MftRecordIsDirty = true;
+                throw;
             }
         }
     }
@@ -443,6 +461,13 @@ internal class File
             $"Attributes: {attributes}");
     }
 
+    internal void ReleaseIndexes(NtfsResourceRelease release)
+    {
+        foreach (var index in _indexCache.LiveValues)
+            release.Close(index);
+        _indexCache.Clear();
+    }
+
     public Index CreateIndex(string name, AttributeType attrType, AttributeCollationRule collRule)
     {
         Index.Create(attrType, collRule, this, name);
@@ -451,6 +476,7 @@ internal class File
 
     public Index GetIndex(string name)
     {
+        State.ThrowIfFaulted();
         var idx = _indexCache[name];
 
         if (idx == null)
@@ -464,6 +490,7 @@ internal class File
 
     public void Delete()
     {
+        _context.State.ThrowIfFaulted();
         if (_records[0].HardLinkCount != 0)
         {
             throw new InvalidOperationException($"Attempt to delete in-use file: {ToString()}");
@@ -610,6 +637,7 @@ internal class File
 
     public void RemoveStream(NtfsStream stream)
     {
+        _context.State.ThrowIfFaulted();
         RemoveAttribute(stream.Attribute);
     }
 
@@ -771,26 +799,16 @@ internal class File
         }
     }
 
-    internal void MakeAttributeNonResident(AttributeReference attrRef, int maxData)
+    internal void MakeAttributeNonResident(AttributeReference attrRef, int maxData, CancellationToken token = default)
     {
+        _context.State.ThrowIfFaulted();
         var attr = GetAttribute(attrRef);
         if (attr.IsNonResident)
         {
             throw new InvalidOperationException("Attribute is already non-resident");
         }
 
-        var id = _records[0].CreateNonResidentAttribute(attr.Type, attr.Name, attr.Flags);
-        var newAttrRecord = _records[0].GetAttribute(id);
-
-        IBuffer attrBuffer = attr.GetDataBuffer();
-        var tempData = attrBuffer.ReadExactly(0, (int)Math.Min(maxData, attrBuffer.Capacity));
-
-        RemoveAttributeExtents(attr);
-        attr.SetExtent(_records[0].Reference, newAttrRecord);
-
-        attr.GetDataBuffer().Write(0, tempData, 0, tempData.Length);
-
-        UpdateAttributeList();
+        ChangeResidency(attr, maxData, false, token);
     }
 
     internal void FreshenFileName(FileNameRecord fileName, bool updateMftRecord)
@@ -807,9 +825,9 @@ internal class File
         fileName.LastAccessTime = si.LastAccessTime;
         fileName.Flags = si.FileAttributes;
 
-        if (MftRecordIsDirty && NtfsTransaction.Current != null)
+        if (MftRecordIsDirty && NtfsTransaction.CurrentFor(_context) is { } transaction)
         {
-            fileName.MftChangedTime = NtfsTransaction.Current.Timestamp;
+            fileName.MftChangedTime = transaction.Timestamp;
         }
 
         // Directories don't have directory flag set in StandardInformation, so set from MFT record
@@ -958,51 +976,44 @@ internal class File
             }
         }
 
-        var newAttr = targetAttr.Split(splitIndex);
+        var reference = new AttributeReference(record.Reference, targetAttr.AttributeId);
+        var owner = _attributes.FirstOrDefault(attr => attr.Extents.ContainsKey(reference))
+            ?? throw new IOException($"Cannot locate the owner of attribute extent {reference}");
 
-        // Find a home for the new attribute record
-        FileRecord newAttrHome = null;
-        foreach (var targetRecord in _records)
+        try
         {
-            if (!targetRecord.IsMftRecord && _mft.RecordSize - targetRecord.Size >= newAttr.Size)
+            var newAttr = targetAttr.Split(splitIndex);
+
+            // Find a home for the new attribute record
+            FileRecord newAttrHome = null;
+            foreach (var targetRecord in _records)
             {
-                targetRecord.AddAttribute(newAttr);
-                newAttrHome = targetRecord;
-            }
-        }
-
-        if (newAttrHome == null)
-        {
-            newAttrHome = _mft.AllocateRecord(_records[0].Flags & ~FileRecordFlags.InUse, record.IsMftRecord);
-            newAttrHome.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
-            _records.Add(newAttrHome);
-            newAttrHome.AddAttribute(newAttr);
-        }
-
-        // Add the new attribute record as an extent on the attribute it split from
-        var added = false;
-        foreach (var attr in _attributes)
-        {
-            foreach (var existingRecord in attr.Extents)
-            {
-                if (existingRecord.Key.File == record.Reference &&
-                    existingRecord.Key.AttributeId == targetAttr.AttributeId)
+                if (!targetRecord.IsMftRecord && _mft.RecordSize - targetRecord.Size >= newAttr.Size)
                 {
-                    attr.AddExtent(newAttrHome.Reference, newAttr);
-                    added = true;
+                    targetRecord.AddAttribute(newAttr);
+                    newAttrHome = targetRecord;
                     break;
                 }
             }
 
-            if (added)
+            if (newAttrHome == null)
             {
-                break;
+                newAttrHome = _mft.AllocateRecord(_records[0].Flags & ~FileRecordFlags.InUse, record.IsMftRecord);
+                newAttrHome.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
+                _records.Add(newAttrHome);
+                newAttrHome.AddAttribute(newAttr);
             }
+
+            owner.AddExtent(newAttrHome.Reference, newAttr);
+            UpdateAttributeList();
+
+            return true;
         }
-
-        UpdateAttributeList();
-
-        return true;
+        catch (Exception error)
+        {
+            _context.State.SetFault($"splitting attribute {targetAttr.AttributeId} on MFT record {IndexInMft}", error);
+            throw;
+        }
     }
 
     private bool ExpelAttribute(FileRecord record)
@@ -1067,17 +1078,25 @@ internal class File
     {
         var oldRef = new AttributeReference(record.Reference, attrRec.AttributeId);
 
-        record.RemoveAttribute(attrRec.AttributeId);
-        targetRecord.AddAttribute(attrRec);
-
-        var newRef = new AttributeReference(targetRecord.Reference, attrRec.AttributeId);
-
-        foreach (var attr in _attributes)
+        try
         {
-            attr.ReplaceExtent(oldRef, newRef, attrRec);
-        }
+            record.RemoveAttribute(attrRec.AttributeId);
+            targetRecord.AddAttribute(attrRec);
 
-        UpdateAttributeList();
+            var newRef = new AttributeReference(targetRecord.Reference, attrRec.AttributeId);
+
+            foreach (var attr in _attributes)
+            {
+                attr.ReplaceExtent(oldRef, newRef, attrRec);
+            }
+
+            UpdateAttributeList();
+        }
+        catch (Exception error)
+        {
+            _context.State.SetFault($"moving attribute {oldRef} between MFT records", error);
+            throw;
+        }
     }
 
     private void CreateAttributeList()
@@ -1091,7 +1110,7 @@ internal class File
         UpdateAttributeList();
     }
 
-    private void UpdateAttributeList()
+    internal void UpdateAttributeList()
     {
         if (_records.Count > 1)
         {
@@ -1144,6 +1163,7 @@ internal class File
     private NtfsAttribute CreateAttribute(AttributeType type, string name, AttributeFlags flags)
     {
         var indexed = _context.AttributeDefinitions.IsIndexed(type);
+        State.ThrowIfFaulted();
         var id = _records[0].CreateAttribute(type, name, indexed, flags);
 
         var newAttrRecord = _records[0].GetAttribute(id);
@@ -1195,7 +1215,7 @@ internal class File
             RemoveAttributeExtents(attr);
 
             _attributes.Remove(attr);
-
+            MarkMftRecordDirty();
             UpdateAttributeList();
         }
     }
@@ -1223,19 +1243,137 @@ internal class File
             throw new InvalidOperationException("Attribute is already resident");
         }
 
-        var id = _records[0].CreateAttribute(attr.Type, attr.Name,
-            _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags);
-        var newAttrRecord = _records[0].GetAttribute(id);
+        ChangeResidency(attr, maxData, true);
+    }
 
-        IBuffer attrBuffer = attr.GetDataBuffer();
-        var tempData = attrBuffer.ReadExactly(0, (int)Math.Min(maxData, attrBuffer.Capacity));
+    private void ChangeResidency(NtfsAttribute attr, int maxData, bool resident, CancellationToken token = default)
+    {
+        var reference = attr.Reference;
+        var home = GetFileRecord(reference.File);
+        int slot = home.Attributes.IndexOf(attr.PrimaryRecord);
+        if (slot < 0) throw new IOException("Missing primary attribute in its containing MFT record");
 
-        RemoveAttributeExtents(attr);
-        attr.SetExtent(_records[0].Reference, newAttrRecord);
+        var oldExtents = attr.Extents.ToArray();
+        var retired = attr.GetClusters().ToArray();
+        var source = attr.GetDataBuffer();
+        var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));
+        ClusterReservation receipt = null;
+        bool installing = false;
+        try
+        {
+            AttributeRecord replacement;
+            if (resident)
+            {
+                var record = new ResidentAttributeRecord(attr.Type, attr.Name, attr.Id,
+                    _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags, State);
+                record.DataBuffer.Write(0, data);
+                // Demotion is optional. A later SetLength can still truncate the old mapping.
+                if (home.Size - attr.PrimaryRecord.Size + record.Size > MaxMftRecordSize) return;
+                replacement = record;
+            }
+            else
+            {
+                replacement = PrepareNonResident(attr, data, ref receipt, token);
+            }
 
-        attr.GetDataBuffer().Write(0, tempData, 0, tempData.Length);
+            // Same record, type, name, starting VCN and identifier preserve sort order
+            // and existing locators. Only the logical attribute follows this replacement.
+            token.ThrowIfCancellationRequested();
+            installing = true;
+            if (receipt != null) receipt.State = ClusterReservation.Ownership.Installing;
+            home.Attributes[slot] = replacement;
+            attr.SetExtent(home.Reference, replacement);
+            foreach (var old in oldExtents)
+            {
+                old.Value.Retired = true;
+                if (!old.Key.Equals(reference)) RemoveAttributeExtent(old.Key);
+            }
+            MarkMftRecordDirty();
+            if (receipt != null) receipt.State = ClusterReservation.Ownership.Transferred;
+            UpdateAttributeList();
+            foreach (var run in retired)
+            {
+                for (long offset = 0; offset < run.Count;)
+                {
+                    using var edit = _context.ClusterBitmap.PrepareRelease(run.Offset + offset,
+                        (int)Math.Min(int.MaxValue, run.Count - offset));
+                    _context.ClusterBitmap.CommitRelease(edit);
+                    offset += edit.Count;
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            if (installing)
+            {
+                if (receipt?.State == ClusterReservation.Ownership.Installing)
+                    receipt.State = ClusterReservation.Ownership.Indeterminate;
+                State.SetFault($"changing residency of attribute {reference} on MFT record {IndexInMft}", error);
+            }
+            else if (receipt != null)
+            {
+                _context.ClusterBitmap.CancelReservation(receipt, error);
+            }
+            throw;
+        }
+    }
 
-        UpdateAttributeList();
+    private NonResidentAttributeRecord PrepareNonResident(NtfsAttribute attr, byte[] data, ref ClusterReservation receipt, CancellationToken token)
+    {
+        var record = new NonResidentAttributeRecord(attr.Type, attr.Name, attr.Id, attr.Flags, 0, []);
+        if (data.Length == 0) return record;
+
+        int cluster = _context.BiosParameterBlock.BytesPerCluster;
+        int dataClusters = MathUtilities.Ceil(data.Length, cluster);
+        bool compressed = (attr.Flags & AttributeFlags.Compressed) != 0;
+        bool hasStoredSize = (attr.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0;
+        int coverage = hasStoredSize ? MathUtilities.RoundUp(dataClusters, record.CompressionUnitSize) : dataClusters;
+        int group = compressed ? record.CompressionUnitSize : coverage;
+        var lengths = new int[coverage / group];
+        var payload = new byte[checked((compressed ? coverage : dataClusters) * cluster)];
+        data.CopyTo(payload, 0);
+        int physical = dataClusters;
+        if (compressed)
+        {
+            physical = 0;
+            var encoded = new byte[checked(group * cluster)];
+            for (int i = 0; i < lengths.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var unit = payload.AsSpan(i * encoded.Length, encoded.Length);
+                int stored = CompressedClusterStream.PrepareUnit(_context, unit, encoded);
+                lengths[i] = stored;
+                var source = stored == group ? unit : encoded.AsSpan(0, stored * cluster);
+                source.CopyTo(payload.AsSpan(physical * cluster));
+                physical += stored;
+            }
+        }
+        else lengths[0] = dataClusters;
+
+        if (physical != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0);
+        }
+        long previous = 0;
+        var cursor = new ClusterReservation.Cursor(receipt);
+        foreach (int stored in lengths)
+        {
+            for (long left = stored; left > 0;)
+            {
+                var part = cursor.Take(left);
+                record.DataRuns.Add(new DataRun(part.Offset - previous, part.Count, false));
+                previous = part.Offset;
+                left -= part.Count;
+            }
+            if (stored < group) record.DataRuns.Add(new DataRun(0, group - stored, true));
+        }
+        record.LastVcn = coverage - 1;
+        record.AllocatedLength = (long)coverage * cluster;
+        record.DataLength = record.InitializedDataLength = data.Length;
+        if (hasStoredSize) record.CompressedDataSize = (long)physical * cluster;
+        receipt?.Populate(_context, payload.AsSpan(0, physical * cluster), token);
+        return record;
     }
 
     private FileRecord GetFileRecord(FileRecordReference fileReference)
@@ -1283,15 +1421,19 @@ internal class File
     /// Wrapper for Resident/Non-Resident attribute streams, that remains valid
     /// despite the attribute oscillating between resident and not.
     /// </summary>
-    private class FileStream : SparseStream
+    internal sealed class FileStream : SparseStream, IFlushGuard
     {
         private readonly NtfsAttribute _attr;
         private readonly File _file;
         private readonly SparseStream _wrapped;
+        private readonly FileAccess _access;
+        private bool _disposed;
 
         public FileStream(File file, NtfsAttribute attr, FileAccess access)
         {
+            file.State.ThrowIfFaulted();
             _file = file;
+            _access = access;
             _attr = attr;
 
             // Reparse plugins
@@ -1317,11 +1459,17 @@ internal class File
                 attr.PrimaryRecord.InitializedDataLength = attr.PrimaryRecord.DataLength;
             }
 
-            _wrapped = attr.Open(access);
+            _wrapped = new BufferStream(attr.GetDataBuffer(), access);
+            HasAttributeCursor = true;
         }
+
+        // Only this construction path has BufferStream's field-backed cursor and
+        // NtfsAttributeBuffer's in-memory capacity. Reparse handlers supply their own stream.
+        internal bool HasAttributeCursor { get; }
 
         public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
         {
+            CheckMount();
             if (ReferenceEquals(baseStream, this))
             {
                 return virtualPosition;
@@ -1335,114 +1483,288 @@ internal class File
             return _attr.OffsetToAbsolutePos(virtualPosition);
         }
 
-        public override bool CanRead => _wrapped.CanRead;
+        public override bool CanRead => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
 
-        public override bool CanSeek => _wrapped.CanSeek;
+        public override bool CanSeek => !_file.State.IsFaulted && _wrapped.CanSeek;
 
-        public override bool CanWrite => _wrapped.CanWrite;
+        public override bool CanWrite => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
 
-        public override IEnumerable<StreamExtent> Extents => _wrapped.Extents;
+        public override IEnumerable<StreamExtent> Extents => _file.State.GuardEnumeration(CheckedStream.Extents);
 
-        public override long Length => _wrapped.Length;
+        public override long Length => CheckedStream.Length;
 
         public override long Position
         {
-            get => _wrapped.Position;
+            get => CheckedStream.Position;
 
-            set => _wrapped.Position = value;
+            set => CheckedStream.Position = value;
         }
 
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
 
-            if (disposing)
+            if (disposing && _file.State.IsFaulted)
+            {
+                if (_disposed)
+                    return;
+                _disposed = true;
+                try
+                {
+                    _wrapped.Dispose();
+                }
+                catch (IOException error) when (_file.State.IsFaultRejection(error))
+                {
+                    // The selected handler tried to use the restricted mount during release.
+                }
+            }
+            else if (disposing)
             {
                 _wrapped.Dispose();
+                _disposed = true;
             }
         }
 
         public override void Flush()
         {
-            _wrapped.Flush();
+            CheckedStream.Flush();
         }
+
+        void IFlushGuard.ValidateFlush() => CheckMount();
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            AssertReadable();
             return _wrapped.Read(buffer, offset, count);
         }
 
-        public override int Read(Span<byte> buffer) =>
-            _wrapped.Read(buffer);
+        public override int Read(Span<byte> buffer)
+        {
+            AssertReadable();
+            return _wrapped.Read(buffer);
+        }
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            _wrapped.ReadAsync(buffer, offset, count, cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            CheckMount();
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            AssertReadable();
+            return cancellationToken.IsCancellationRequested
+                ? Task.FromCanceled<int>(cancellationToken)
+                : _wrapped.ReadAsync(buffer, offset, count, cancellationToken);
+        }
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _wrapped.ReadAsync(buffer, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            AssertReadable();
+            return cancellationToken.IsCancellationRequested
+                ? new(Task.FromCanceled<int>(cancellationToken))
+                : _wrapped.ReadAsync(buffer, cancellationToken);
+        }
 
         public override long Seek(long offset, SeekOrigin origin)
         {
-            return _wrapped.Seek(offset, origin);
+            return CheckedStream.Seek(offset, origin);
+        }
+
+        internal void TruncateOnOpen()
+        {
+            CheckMount();
+            if (HasAttributeCursor)
+            {
+                // The open mode authorizes this initialization even for a read handle.
+                ChangeAttributeResidencyByLength(0);
+                _attr.GetDataBuffer().SetCapacity(0);
+            }
+            else
+            {
+                // A handler may expose independent data or write back to this attribute.
+                var hadNonResidentData = _attr.IsNonResident && _attr.Length != 0;
+                _wrapped.SetLength(0);
+                if (hadNonResidentData && _attr.Length == 0)
+                {
+                    ChangeAttributeResidencyByLength(0);
+                }
+            }
         }
 
         public override void SetLength(long value)
         {
+            AssertWritable();
+            if (value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+
             ChangeAttributeResidencyByLength(value);
             _wrapped.SetLength(value);
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
-            if (_wrapped.Position + count > Length)
+            AssertWritable();
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            if (count == 0)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
+                return;
             }
+
+            PrepareWrite(count);
 
             _wrapped.Write(buffer, offset, count);
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            if (_wrapped.Position + count > Length)
+            AssertWritable();
+            StreamUtilities.AssertBufferParameters(buffer, offset, count);
+            if (cancellationToken.IsCancellationRequested)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
+                return Task.FromCanceled(cancellationToken);
             }
+            if (count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            PrepareWrite(count, cancellationToken);
 
             return _wrapped.WriteAsync(buffer, offset, count, cancellationToken);
         }
 
         public override void Write(ReadOnlySpan<byte> buffer)
         {
-            if (_wrapped.Position + buffer.Length > Length)
+            AssertWritable();
+            if (buffer.IsEmpty)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + buffer.Length);
+                return;
             }
+
+            PrepareWrite(buffer.Length);
 
             _wrapped.Write(buffer);
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
-            if (_wrapped.Position + buffer.Length > Length)
+            AssertWritable();
+            if (cancellationToken.IsCancellationRequested)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + buffer.Length);
+                return new(Task.FromCanceled(cancellationToken));
             }
+            if (buffer.IsEmpty)
+            {
+                return default;
+            }
+
+            PrepareWrite(buffer.Length, cancellationToken);
 
             return _wrapped.WriteAsync(buffer, cancellationToken);
         }
 
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+        public override void CopyTo(Stream destination, int bufferSize)
+        {
+            CheckMount();
+            base.CopyTo(destination, bufferSize);
+        }
+#endif
+
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            CheckMount();
+            return base.CopyToAsync(destination, bufferSize, cancellationToken);
+        }
+
         public override Task FlushAsync(CancellationToken cancellationToken) =>
-            _wrapped.FlushAsync(cancellationToken);
+            CheckedStream.FlushAsync(cancellationToken);
+
+        private void PrepareWrite(int count, CancellationToken token = default)
+        {
+            var end = checked(_wrapped.Position + count);
+            if (end > Length)
+            {
+                ChangeAttributeResidencyByLength(end, token);
+            }
+        }
 
         public override void Clear(int count)
         {
-            if (_wrapped.Position + count > Length)
+            AssertWritable();
+            if (count < 0)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+            if (count == 0)
+            {
+                return;
             }
 
+            PrepareWrite(count);
+
             _wrapped.Clear(count);
+        }
+
+        public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
+        {
+            AssertWritable();
+            if (count < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (count == 0)
+            {
+                return;
+            }
+
+            PrepareWrite(count, cancellationToken);
+            await _wrapped.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+        }
+
+        private SparseStream CheckedStream
+        {
+            get
+            {
+                CheckMount();
+                return _wrapped;
+            }
+        }
+
+        private void CheckMount()
+        {
+            if (_file.State.IsFaulted)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FileStream));
+                _file.State.ThrowIfFaulted();
+            }
+        }
+
+        private void AssertReadable()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(FileStream));
+            }
+            if (!CanRead)
+            {
+                _file.State.ThrowIfFaulted();
+                throw new IOException("Attempt to read from write-only stream");
+            }
+        }
+
+        private void AssertWritable()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(FileStream));
+            }
+            if (!CanWrite)
+            {
+                _file.State.ThrowIfFaulted();
+                throw new IOException("Attempt to write to read-only stream");
+            }
         }
 
         public override string ToString()
@@ -1454,9 +1776,10 @@ internal class File
         /// Change attribute residency if it gets too big (or small).
         /// </summary>
         /// <param name="value">The new (anticipated) length of the stream.</param>
+        /// <param name="token">Cancellation before handing off a prepared replacement.</param>
         /// <remarks>Has hysteresis - the decision is based on the input and the current
         /// state, not the current state alone.</remarks>
-        private void ChangeAttributeResidencyByLength(long value)
+        private void ChangeAttributeResidencyByLength(long value, CancellationToken token = default)
         {
             // This is a bit of a hack - but it's really important the bitmap file remains non-resident
             if (_file._records[0].MasterFileTableIndex == MasterFileTable.BitmapIndex)
@@ -1466,7 +1789,7 @@ internal class File
 
             if (!_attr.IsNonResident && value >= _file.MaxMftRecordSize)
             {
-                _file.MakeAttributeNonResident(_attr.Reference, (int)Math.Min(value, _wrapped.Length));
+                _file.MakeAttributeNonResident(_attr.Reference, (int)Math.Min(value, _wrapped.Length), token);
             }
             else if (_attr.IsNonResident && value <= _file.MaxMftRecordSize / 4)
             {

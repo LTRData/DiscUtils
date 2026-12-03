@@ -91,7 +91,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
         }
         else if ((flags & FileFlags.XpressCompression) != 0)
         {
-            return XpressHuffman.Default;
+            return XpressHuffman.WindowsCompatible;
         }
 
         return null;
@@ -309,7 +309,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
             bufferSpan.Clear();
 
-            if (!_blockDecompressor.TryDecompress(rawChunk.AsSpan(0, compressedSize), bufferSpan[..targetUncompressed], out var bytesWritten))
+            if (!_blockDecompressor.TryDecompress(rawChunk.AsSpan(0, compressedSize), bufferSpan[..targetUncompressed], out var bytesWritten) || bytesWritten != targetUncompressed)
             {
                 throw new IOException($"Failed to decompress chunk {chunk} in resource at location {_header.FileOffset}");
             }
@@ -345,7 +345,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
         {
             await _baseStream.ReadExactlyAsync(rawChunk.AsMemory(0, compressedSize), cancellationToken).ConfigureAwait(false);
 
-            if (!_blockDecompressor.TryDecompress(rawChunk.AsSpan(0, compressedSize), buffer.Span[..targetUncompressed], out var bytesWritten))
+            if (!_blockDecompressor.TryDecompress(rawChunk.AsSpan(0, compressedSize), buffer.Span[..targetUncompressed], out var bytesWritten) || bytesWritten != targetUncompressed)
             {
                 throw new IOException($"Failed to decompress chunk {chunk} in resource at location {_header.FileOffset}");
             }

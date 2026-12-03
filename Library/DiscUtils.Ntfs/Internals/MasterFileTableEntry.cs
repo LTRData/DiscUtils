@@ -34,6 +34,15 @@ public sealed class MasterFileTableEntry
     private readonly INtfsContext _context;
     private readonly FileRecord _fileRecord;
 
+    private FileRecord Record
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            return _fileRecord;
+        }
+    }
+
     internal MasterFileTableEntry(INtfsContext context, FileRecord fileRecord)
     {
         _context = context;
@@ -47,17 +56,17 @@ public sealed class MasterFileTableEntry
     /// All entries that form part of the same file have the same value for
     /// this property.
     /// </remarks>
-    public MasterFileTableReference BaseRecordReference => new(_fileRecord.BaseFile);
+    public MasterFileTableReference BaseRecordReference => new(Record.BaseFile);
 
     /// <summary>
     /// Gets the flags indicating the nature of the entry.
     /// </summary>
-    public MasterFileTableEntryFlags Flags => (MasterFileTableEntryFlags)_fileRecord.Flags;
+    public MasterFileTableEntryFlags Flags => (MasterFileTableEntryFlags)Record.Flags;
 
     /// <summary>
     /// Gets the number of hard links referencing this file.
     /// </summary>
-    public int HardLinkCount => _fileRecord.HardLinkCount;
+    public int HardLinkCount => Record.HardLinkCount;
 
     /// <summary>
     /// Gets the index of this entry in the Master File Table.
@@ -70,12 +79,12 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// The NTFS log file provides journalling, preventing meta-data corruption in the event of a system crash.
     /// </remarks>
-    public long LogFileSequenceNumber => (long)_fileRecord.LogFileSequenceNumber;
+    public long LogFileSequenceNumber => (long)Record.LogFileSequenceNumber;
 
     /// <summary>
     /// Gets the next attribute identity that will be allocated.
     /// </summary>
-    public int NextAttributeId => _fileRecord.NextAttributeId;
+    public int NextAttributeId => Record.NextAttributeId;
 
     /// <summary>
     /// Gets the index of this entry in the Master File Table (as stored in the entry itself).
@@ -83,7 +92,7 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// Note - older versions of Windows did not store this value, so it may be Zero.
     /// </remarks>
-    public long SelfIndex => _fileRecord.MasterFileTableIndex;
+    public long SelfIndex => Record.MasterFileTableIndex;
 
     /// <summary>
     /// Gets the revision number of the entry.
@@ -91,24 +100,24 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// Each time an entry is allocated or de-allocated, this number is incremented by one.
     /// </remarks>
-    public int SequenceNumber => _fileRecord.SequenceNumber;
+    public int SequenceNumber => Record.SequenceNumber;
 
     /// <summary>
     /// Gets the attributes contained in this entry.
     /// </summary>
     public ICollection<GenericAttribute> Attributes =>
-        _fileRecord.Attributes
+        Record.Attributes
             .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr))
             .AsReadOnly();
 
-    public bool HasAttributes() => _fileRecord.Attributes.Count > 0;
+    public bool HasAttributes() => Record.Attributes.Count > 0;
 
     public bool HasAttributes(AttributeType type) =>
-        _fileRecord.Attributes.FindIndex(attr => attr.AttributeType == type) >= 0;
+        Record.Attributes.FindIndex(attr => attr.AttributeType == type) >= 0;
 
     public IEnumerable<GenericAttribute> EnumerateAttributes(params AttributeType[] types)
     {
-        foreach (var attr in _fileRecord.Attributes)
+        foreach (var attr in Record.Attributes)
         {
             if (System.Array.Exists(types, t => t == attr.AttributeType))
             {
@@ -118,13 +127,14 @@ public sealed class MasterFileTableEntry
                 {
                     attribute = GenericAttribute.FromAttributeRecord(_context, attr);
                 }
-                catch
+                catch when (!_context.State.IsFaulted)
                 {
                 }
 
                 if (attribute != null)
                 {
                     yield return attribute;
+                    _context.State.ThrowIfFaulted();
                 }
             }
         }
@@ -132,7 +142,7 @@ public sealed class MasterFileTableEntry
 
     public IEnumerable<GenericAttribute> EnumerateAttributes(AttributeType type)
     {
-        foreach (var attr in _fileRecord.Attributes)
+        foreach (var attr in Record.Attributes)
         {
             if (type == attr.AttributeType)
             {
@@ -142,13 +152,14 @@ public sealed class MasterFileTableEntry
                 {
                     attribute = GenericAttribute.FromAttributeRecord(_context, attr);
                 }
-                catch
+                catch when (!_context.State.IsFaulted)
                 {
                 }
 
                 if (attribute != null)
                 {
                     yield return attribute;
+                    _context.State.ThrowIfFaulted();
                 }
             }
         }
@@ -172,10 +183,10 @@ public sealed class MasterFileTableEntry
     }
 
     public IEnumerable<Range<long, long>> GetClusters(IAttributeLocator attr) =>
-        File.GetClusters(attr.Identifier, attr.AttributeType);
+        _context.State.GuardEnumeration(File.GetClusters(attr.Identifier, attr.AttributeType));
 
     public IEnumerable<CookedDataRuns> GetCookedDataRuns(IAttributeLocator attr) =>
-        File.GetCookedDataRuns(attr.Identifier, attr.AttributeType);
+        _context.State.GuardEnumeration(File.GetCookedDataRuns(attr.Identifier, attr.AttributeType));
 
     public long? GetInitializedDataSize(IAttributeLocator attr) =>
         File.GetInitializedDataSize(attr.Identifier, attr.AttributeType);
@@ -183,7 +194,14 @@ public sealed class MasterFileTableEntry
     public IBuffer GetRawBuffer(IAttributeLocator attr) =>
         File.GetRawBuffer(attr.Identifier, attr.AttributeType);
 
-    internal File File { get => field ??= new File(_context, _fileRecord); private set; }
+    internal File File
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            return field ??= new File(_context, _fileRecord);
+        }
+    }
 
     public AttributeFlags GetAttributeFlags(IAttributeLocator attr)
     {

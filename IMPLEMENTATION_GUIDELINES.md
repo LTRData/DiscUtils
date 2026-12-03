@@ -92,6 +92,16 @@ For writable filesystems, implement the relevant create, open, truncate, append,
 
 Treat dirty, journaled, hibernated or otherwise inconsistent volumes conservatively. Do not clear dirty flags, skip required recovery, or silently write back repaired metadata. Refuse unsafe operations; clearly distinguish in-memory recovery from persistent recovery. Persistent recovery must have explicit semantics, exclusive/offline access where required, and tested write ordering. See [NTFS journal durability](docs/ntfs-journal-replay-durability.md) for one format-specific example, not a universal algorithm.
 
+### 3.5 Mutation ownership and failure recovery (required for writable operations)
+
+Define what owns each allocation and when ownership transfers to published metadata. Validate access, ranges and incompatible representations before changing allocation or metadata. In particular, a writable open of an optimized or transformed file must not silently expose a raw representation that cannot safely be modified as logical file data. Reject unsupported mutations or provide an explicitly documented stored-representation access path.
+
+For each multi-step mutation, identify the authoritative representation, completed progress, dirty metadata and recoverable versus indeterminate failure boundaries. Compensate only reservations known to be private and not transferred; do not free storage whose ownership is uncertain. Keep logical length, initialized length, physical allocation and cached accounting consistent. Prepare replacement representations privately where appropriate; do not discard the old representation before the new one is established. Validate allocation bitmaps and mappings independently in tests.
+
+When a structural failure leaves consistency indeterminate, prefer explicit containment over speculative repair or continuing ordinary operations against uncertain state. Where a mount-local fault mechanism is used, guard cached and retained views as well as backing I/O, preserve the first failure and any cleanup failures, and still attempt independent resource release without publishing further changes. Do not close borrowed resources. Document the actual recovery boundary rather than promising universal rollback, atomicity or power-loss safety.
+
+The NTFS design notes in [docs](docs/) provide examples of operation context, structural fault containment, allocation ownership and representation transitions. Apply the invariants to the actual format rather than copying NTFS-specific mechanisms.
+
 ## 4. Virtual disk / image container implementations
 
 ### 4.1 Class responsibilities (required)
@@ -152,11 +162,25 @@ Honor Stream semantics: offset/count, Position, Length, seek origin, short reads
 
 ### 5.3 Async, concurrency and flushing (required where applicable)
 
-Implement real asynchronous content reads/writes where backing storage supports them, especially for virtual disk and file content hot paths. Support Memory-based async overloads, CancellationToken propagation, and identical sync/async semantics. Do not use Task.Run or synchronous I/O disguised as async merely to satisfy a signature; document unavoidable synchronous fallback paths.
+Implement real asynchronous content reads/writes where backing storage supports them, especially for virtual disk and file content hot paths. Support Memory-based async overloads, CancellationToken propagation, and equivalent observable sync/async semantics. Validate operation entry and honor pre-cancellation before storage preparation; valid empty operations should not cause allocation or representation changes. Test actual suspension and token forwarding, not merely an already-completed Task. Advance public cursors according to successful completion and document any completed internal progress that can survive failure or cancellation. Do not abandon dependent cleanup or metadata publication after a protected step has completed merely because cancellation arrived late. Do not use Task.Run or synchronous I/O disguised as async merely to satisfy a signature; document unavoidable synchronous fallback paths.
 
 Never advertise IsThreadSafe unless shared stream position, metadata, caches and enumeration/stream lifetime are protected across all relevant operations. Independent handles must not corrupt each other's state. Review SparseStream.Synchronized and VirtualDisk.AsSynchronized; wrapping one shared cursor does not make a larger multi-step filesystem operation atomic. Design for safe positioned I/O or coordinated access without excessive locking. Document the concurrency contract.
 
 Writable streams and wrappers must propagate Flush(), FlushAsync and [SparseStream.Flush(bool flushToDisk)](Library/DiscUtils.Streams/SparseStream.cs) through all relevant layers, using existing helpers such as FlushWrappedStream. Distinguish ordinary buffer flush from a stronger durability request; the backing storage must actually support the latter to make a durable-write guarantee. Test propagation and any metadata/data ordering that the format relies upon.
+
+### 5.4 Compression, hashing and other data transformations
+
+Use one common implementation per algorithm wherever practical, including compression/decompression, checksums, hashing and cryptographic transformations. Keep format-specific framing, chunk layout, metadata and stream adaptation separate from the algorithm. A genuine format variant or incompatible historical contract may justify a distinct implementation; explain why shared policy or entry points are insufficient.
+
+Follow modern .NET API conventions:
+
+- Prefer stateless, thread-safe static convenience methods with documented defaults for operations that do not require retained state. Provide explicit per-call settings or configurable instances when useful. Static methods must not depend on mutable shared instance settings; use operation-local state or safely initialized immutable tables. Concurrent calls with independent buffers must not interfere.
+- Keep configurable or incremental instance state isolated. Document instance concurrency, ownership and disposal requirements; thread safety of static methods does not imply thread safety of streams, incremental instances or caller-owned buffers. Shared default instances must not allow one consumer's configuration to affect another. Use immutable shared instances or independent configurable instances as appropriate.
+- Preserve existing public and protected entry points, constructors, virtual slots and meaningful configuration behavior. A static-to-instance change or an optional-parameter replacement for a parameterless constructor breaks existing binaries. Keep compatibility entry points forwarding to a common core; do not silently ignore formerly effective settings.
+- Distinguish specification-conforming behavior, actual native interoperability and historical library behavior. Where Windows and a specification disagree, prefer Windows-compatible behavior for ordinary Windows-created data, with explicitly selectable strict behavior where meaningful. Establish the compatibility of existing defaults before changing them. Do not assume a new native-compatible mode exactly matches the historical implementation. Encoding policy and decoding tolerance are independent concerns.
+- Define success, consumed/written counts, output bounds, partial final blocks, padding, malformed/truncated input and unsupported variants. A format reader must validate the decoder result and required output length rather than accepting partially decoded output as success. Do not invent semantics for unknown representations or substitute zeros for undecodable data.
+
+Qualify shared algorithm changes through existing consumers as well as new formats. Compare against authoritative specifications and independent native/reference vectors, including behavior at exact output boundaries. Test concurrent static operations, explicit mode isolation, independence from mutable instance settings, legacy entry points and representative precompiled consumers when changing existing APIs.
 
 ## 6. Untrusted input and failure policy (required)
 
@@ -191,6 +215,14 @@ Include applicable coverage for:
 - Malformed, adversarial and truncated metadata; avoid hangs, out-of-bounds I/O, uncontrolled allocations and fabricated successful results.
 
 Keep checked-in test fixtures compact and legally distributable. Where external tools are optional, distinguish genuinely unavailable tools or capabilities from test failures. Keep core tests runnable without platform-specific dependencies where feasible. Report exact commands, frameworks/OSes tested and any skipped coverage; passing one framework does not establish compatibility with all others.
+
+### 8.1 Regression evidence and compatibility qualification
+
+- When an investigation reproduces a meaningful defect or establishes an important recovery invariant, retain a focused deterministic permanent regression wherever practical. Verify remaining state after failures, not just the exception: allocation ownership, metadata, initialized data, cursor, resource lifetime and retry as applicable. Include an independent reopen or snapshot before retry when retry could hide a persisted defect. Use controlled fault injection and exact capacity/boundary tests rather than relying on random layout or incidental timing.
+- Prefer independent oracles (native implementations, format specifications, reference manifests, raw metadata checks) over expected values generated by the implementation under test. Negative controls against the faulty version help demonstrate that a regression test actually detects the defect. Keep unsupported representations explicit; a missing example is not proof of invalidity.
+- For cross-cutting changes, record a known baseline and compare individual test identities and outcomes, not only total pass counts. Preserve meaningful coverage from both sides when integrating a contribution. Classify pre-existing failures separately from new regressions.
+- For changes to published assemblies, compare public/protected metadata on applicable target frameworks and exercise representative consumers compiled against the old assemblies without recompilation. Include virtual dispatch and intentional observable behavior changes; a successful source rebuild alone does not establish binary compatibility.
+- For performance-sensitive changes, compare representative Release workloads under equivalent conditions. Record allocations and backing I/O/flush counts as well as timing, and distinguish added required work from unintended overhead. Serial async latency is not a universal throughput measurement.
 
 ## 9. Pull request checklist
 

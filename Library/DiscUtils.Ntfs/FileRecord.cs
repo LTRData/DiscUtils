@@ -29,17 +29,19 @@ namespace DiscUtils.Ntfs;
 
 internal class FileRecord : FixupRecordBase
 {
+    private readonly NtfsMountState _state;
     private ushort _firstAttributeOffset;
 
     private bool _haveIndex;
     private uint _index; // Self-reference (on XP+)
 
-    public FileRecord(int sectorSize)
-        : base("FILE", sectorSize) { }
+    public FileRecord(int sectorSize, NtfsMountState state = null)
+        : base("FILE", sectorSize) => _state = state;
 
-    public FileRecord(int sectorSize, int recordLength, uint index)
+    public FileRecord(int sectorSize, int recordLength, uint index, NtfsMountState state = null)
         : base("FILE", sectorSize, recordLength)
     {
+        _state = state;
         ReInitialize(sectorSize, recordLength, index);
     }
 
@@ -189,7 +191,8 @@ internal class FileRecord : FixupRecordBase
                 name,
                 id,
                 indexed,
-                flags));
+                flags,
+                _state));
         Attributes.Sort();
         return id;
     }
@@ -341,7 +344,7 @@ internal class FileRecord : FixupRecordBase
         int focus = _firstAttributeOffset;
         while (true)
         {
-            var attr = AttributeRecord.FromBytes(buffer[focus..], out var length);
+            var attr = AttributeRecord.FromBytes(buffer[focus..], out var length, _state);
             if (attr == null)
             {
                 break;

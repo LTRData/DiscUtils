@@ -30,7 +30,7 @@ namespace DiscUtils.Streams;
 /// <summary>
 /// Class representing a portion of an existing buffer.
 /// </summary>
-public class SubBuffer : Buffer
+public class SubBuffer : Buffer, IFlushGuard
 {
     private readonly long _first;
     private readonly long _length;
@@ -83,6 +83,8 @@ public class SubBuffer : Buffer
     {
         _parent.Flush();
     }
+
+    void IFlushGuard.ValidateFlush() => (_parent as IFlushGuard)?.ValidateFlush();
 
     /// <summary>
     /// Reads from the buffer into a byte array.

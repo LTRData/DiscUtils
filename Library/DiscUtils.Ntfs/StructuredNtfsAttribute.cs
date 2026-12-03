@@ -50,6 +50,7 @@ internal class StructuredNtfsAttribute<T> : NtfsAttribute
 
         set
         {
+            _file?.State.ThrowIfFaulted();
             _structure = value;
             HasContent = true;
         }
@@ -77,7 +78,7 @@ internal class StructuredNtfsAttribute<T> : NtfsAttribute
         try
         {
             _structure.WriteTo(buffer);
-            using var s = Open(FileAccess.Write);
+            using var s = new BufferStream(GetDataBuffer(), FileAccess.Write);
             s.Write(buffer);
             s.SetLength(buffer.Length);
         }
@@ -114,9 +115,10 @@ internal class StructuredNtfsAttribute<T> : NtfsAttribute
 
     private void Initialize()
     {
+        _file?.State.ThrowIfFaulted();
         if (!_initialized)
         {
-            using var s = Open(FileAccess.Read);
+            using var s = new BufferStream(GetDataBuffer(), FileAccess.Read);
             _structure.ReadFrom(s, (int)Length);
             HasContent = s.Length != 0;
             _initialized = true;

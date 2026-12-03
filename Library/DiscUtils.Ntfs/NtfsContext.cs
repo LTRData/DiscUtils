@@ -26,7 +26,13 @@ namespace DiscUtils.Ntfs;
 
 internal sealed class NtfsContext : INtfsContext
 {
+    public NtfsMountState State { get; } = new();
+
+    public object MountId { get; } = new object();
+
     public Stream RawStream { get; set; }
+
+    public DeduplicationRole.DedupReader Deduplication { get; set; }
 
     public AttributeDefinitions AttributeDefinitions { get; set; }
 
