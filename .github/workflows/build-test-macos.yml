@@ -108,5 +108,6 @@ jobs:
             TestResults/**/*.dmp
             TestResults/**/*.dump
             TestResults/**/vstest*.log
+            !TestResults/**/In/**
           if-no-files-found: ignore
           retention-days: 2
