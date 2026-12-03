@@ -44,6 +44,10 @@ A completed mapping change applies a checked signed 64-bit byte delta to the pri
 
 The tests compare live queries, actual backing bytes, independently decoded extent offsets and read-only remounts. The same opaque write error covers zero, prefix and full acceptance. The production implementation uses completed stream calls as evidence and performs no recovery readback through caches. A new mount has its own state. The image may need external diagnosis. The implementation assumes coherent initial allocation metadata and the existing mounted filesystem concurrency contract. [Failure tests](../Tests/LibraryTests/Ntfs/AllocationOwnershipTest.cs) · [Multiple extents](../Tests/LibraryTests/Ntfs/SparseAllocationTest.cs) · [Fault containment](ntfs-structural-fault-containment.md)
 
+## MFT record reservations
+
+The MFT bitmap reserves a FILE index before extending the unnamed MFT data stream. A recoverable extension failure releases that index while the mount still has reliable ownership evidence and before the first new FILE is serialized. Ordinary publication can then persist the old length and a clear reservation bit. Freeing the missing cluster permits retry at the same index. On a 32 MiB volume with 4 KiB clusters and 1 KiB records, growing from 576 to 640 records consumes exactly 16 clusters. A failed bitmap compensation retains the allocation and cleanup errors in the first structural fault. Later FILE writes and namespace publication have their own failure boundaries. [Allocator](../Library/DiscUtils.Ntfs/MasterFileTable.cs) · [Capacity, remount and compensation tests](../Tests/LibraryTests/Ntfs/MftAttributeTest.cs)
+
 ## Logical representation
 
 Private population, initialized-prefix advancement, coherent truncation and replacement of resident and compressed data build on these ownership transitions. [Initialization and representation](ntfs-initialization-and-representation.md)

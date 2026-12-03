@@ -1,6 +1,6 @@
 # NTFS structural fault containment
 
-A mounted NTFS instance retires when an allocation operation loses reliable evidence of physical ownership or of the logical representation exposed through a mapping. The first fault belongs to the mount. The allocation paths that activate it and their recovery boundaries are described in [NTFS allocation ownership](ntfs-allocation-ownership.md).
+A mounted NTFS instance retires when an allocation operation loses reliable evidence of physical ownership, an MFT record reservation or the logical representation exposed through a mapping. The first fault belongs to the mount. The allocation paths that activate it and their recovery boundaries are described in [NTFS allocation ownership](ntfs-allocation-ownership.md).
 
 ## Lifetime and failure reporting
 
