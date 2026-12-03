@@ -1,3 +1,5 @@
+using DiscUtils.Internal;
+
 namespace DiscUtils.DeduplicationRole;
 
 /// <summary>The chunk store of a volume read through any <see cref="DiscFileSystem"/> (NTFS, ReFS, ...).</summary>
@@ -14,7 +16,7 @@ public sealed class DiscFileSystemDedupSource(DiscFileSystem fileSystem) : IDedu
             return null;
         }
 
-        return _fileSystem.GetFiles(directory).Select(path => path.Substring(path.LastIndexOf('\\') + 1)).ToList();
+        return _fileSystem.GetFiles(directory).Select(Utilities.GetFileFromPath).ToList();
     }
 
     /// <inheritdoc/>

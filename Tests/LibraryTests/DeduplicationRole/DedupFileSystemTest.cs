@@ -21,6 +21,24 @@ public class DedupFileSystemTest
 {
     private const string ChunkStore = @"System Volume Information\Dedup";
 
+    [Theory]
+    [InlineData(@"\store\Stream\00010000.00000001.CCC")]
+    [InlineData("/store/Stream/00010000.00000001.CCC")]
+    [InlineData(@"store/Stream\00010000.00000001.CCC")]
+    [InlineData("00010000.00000001.CCC")]
+    public void SourceReturnsGuestFileNames(string listing)
+    {
+        using var fs = new ListingFileSystem(listing);
+        var source = new DiscFileSystemDedupSource(fs);
+        Assert.Equal("00010000.00000001.CCC", Assert.Single(source.ListFiles(@"store\Stream")!));
+    }
+
+    private sealed class ListingFileSystem(string listing) : NativeFileSystem(".", true)
+    {
+        public override bool DirectoryExists(string path) => path == @"store\Stream";
+        public override IEnumerable<string> GetFiles(string path) => [listing];
+    }
+
     [FixtureFact("w2025-dedup")]
     public void TheGenericReaderReadsOptimizedFilesOnReFs()
     {
@@ -79,7 +97,7 @@ public class DedupFileSystemTest
             var files = OptimizedFiles(refs);
             foreach (var path in files)
             {
-                ntfs.CreateDirectory(Path.GetDirectoryName(path)!);
+                ntfs.CreateDirectory(DiscUtils.Internal.Utilities.GetDirectoryFromPath(path));
                 using (var stub = refs.OpenFile(path, FileMode.Open, FileAccess.Read))
                 {
                     using (ntfs.OpenFile(path, FileMode.Create, FileAccess.ReadWrite))

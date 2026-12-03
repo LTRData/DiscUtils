@@ -187,16 +187,24 @@ internal sealed class DedupChunkStore(Guid id, IDedupSource source, bool verify)
     /// </summary>
     private static string? FindContainerFile(IReadOnlyList<string> fileNames, DedupContainerName wanted)
     {
-        if (fileNames.Contains(wanted.FileName, StringComparer.OrdinalIgnoreCase))
-            return wanted.FileName;
-
-        DedupContainerName? newest = null;
+        string? newest = null;
+        uint newestGeneration = 0;
         foreach (string fileName in fileNames)
-            if (DedupContainerName.TryParse(wanted.Kind, fileName, out DedupContainerName found) && found.Id == wanted.Id
-                && (newest is null || found.Generation > newest.Value.Generation))
-                newest = found;
+        {
+            if (!DedupContainerName.TryParse(wanted.Kind, fileName, out var found) || found.Id != wanted.Id)
+                continue;
 
-        return newest?.FileName;
+            if (found.Generation == wanted.Generation)
+                return fileName;
+
+            if (newest is null || found.Generation > newestGeneration)
+            {
+                newest = fileName;
+                newestGeneration = found.Generation;
+            }
+        }
+
+        return newest;
     }
 
     /// <summary>The file names in a folder of the store; empty when the folder does not exist.</summary>
