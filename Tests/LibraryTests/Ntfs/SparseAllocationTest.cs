@@ -11,6 +11,42 @@ namespace LibraryTests.Ntfs;
 public class SparseAllocationTest
 {
     [Theory]
+    [InlineData(false, 2147483647L, false)]
+    [InlineData(true, 2147483647L, true)]
+    [InlineData(false, 2147483648L, false)]
+    [InlineData(true, 2147483648L, false)]
+    [InlineData(false, 2147483665L, true)]
+    [InlineData(true, 2147483665L, false)]
+    [InlineData(false, 4294967296L, false)]
+    [InlineData(true, 4294967296L, false)]
+    [InlineData(false, 4294967313L, true)]
+    [InlineData(true, 4294967313L, true)]
+    public async Task InitializeLargeLogicalGap(bool asyncIo, long gap, bool prefix)
+    {
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        using var stream = fs.OpenFile("hole", FileMode.Create);
+        fs.SetAttributes("hole", fs.GetAttributes("hole") | FileAttributes.SparseFile);
+        long end = gap + (prefix ? 1 : 0);
+        stream.SetLength(end + 1);
+        var data = fs.GetFile(fs.GetDirectoryEntry("hole")!.Value.Reference).GetAttribute(AttributeType.Data, null);
+        if (prefix) data.RawBuffer.Write(0, new byte[] { 81 }, 0, 1);
+        var marker = new byte[] { 99 };
+        if (asyncIo) await data.RawBuffer.WriteAsync(end, marker, default);
+        else data.RawBuffer.Write(end, marker, 0, 1);
+        stream.Flush();
+
+        using var reopened = NtfsTestVolume.RemountReadOnly(image);
+        var attr = reopened.GetFile(reopened.GetDirectoryEntry("hole")!.Value.Reference).GetAttribute(AttributeType.Data, null);
+        Assert.Equal(end + 1, attr.Length);
+        Assert.Equal(attr.Length, attr.PrimaryRecord.InitializedDataLength);
+        Assert.Equal((prefix ? 2 : 1) * reopened.ClusterSize, attr.CompressedDataSize);
+        Assert.Equal(-1, attr.OffsetToAbsolutePos(end / 2));
+        Assert.Equal(new byte[] { 0, 99 }, attr.GetDataBuffer().ReadExactly(end - 1, 2));
+        Assert.Equal(prefix ? 81 : 0, attr.GetDataBuffer().ReadExactly(0, 1)[0]);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

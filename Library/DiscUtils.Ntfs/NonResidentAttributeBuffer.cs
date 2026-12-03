@@ -514,7 +514,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
                 var numClusters = MutationGroup(vcn, pos - initDataLen, true);
                 _activeStream.ClearClusters(vcn, numClusters);
 
-                initDataLen += numClusters * _bytesPerCluster;
+                initDataLen = checked(initDataLen + (long)numClusters * _bytesPerCluster);
             }
             AdvanceInitialized(initDataLen);
         }
@@ -548,7 +548,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
                 var numClusters = MutationGroup(vcn, pos - initDataLen, true);
                 await _activeStream.ClearClustersAsync(vcn, numClusters, cancellationToken).ConfigureAwait(false);
 
-                initDataLen += numClusters * _bytesPerCluster;
+                initDataLen = checked(initDataLen + (long)numClusters * _bytesPerCluster);
             }
             AdvanceInitialized(initDataLen);
         }
