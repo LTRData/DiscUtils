@@ -321,7 +321,11 @@ public class AllocationOwnershipTest
         Assert.True(v.File.MftRecordIsDirty);
         v.Handle.Flush();
         using (var snapshot = v.Snapshot())
-            CheckSparse(snapshot, used + 2 * Cluster, 2, 0, new byte[Length]);
+        {
+            var first = new byte[Length];
+            Block.CopyTo(first, 0);
+            CheckSparse(snapshot, used + 2 * Cluster, 2, Cluster, first);
+        }
         await v.Write(asyncIo, 0, two);
         v.Handle.Flush();
         using var retry = v.Snapshot();
@@ -331,7 +335,7 @@ public class AllocationOwnershipTest
     }
 
     [Fact]
-    public async Task PartialOrdinaryTruncationRetiresBeforePublishingSparseSuffix()
+    public async Task PartialOrdinaryTruncationPublishesCompleteRetainedPrefix()
     {
         using var v = new Volume();
         using var file = v.Fs.OpenFile("ordinary", FileMode.Create);
@@ -352,8 +356,14 @@ public class AllocationOwnershipTest
         var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => ((NonResidentAttributeBuffer)data.RawBuffer).SetCapacityAsync(Cluster, source.Token).AsTask());
         Assert.Equal(source.Token, cancelled.CancellationToken);
-        v.AssertRetired(cancelled);
+        long retained = data.PrimaryRecord.DataLength;
+        Assert.InRange(retained, Cluster + 1L, 512L * Cluster - 1);
+        Assert.Equal(retained, data.PrimaryRecord.AllocatedLength);
+        file.Flush();
         using var copy = v.Snapshot();
+        Assert.Equal(retained, copy.GetFileLength("ordinary"));
+        Assert.Equal(retained / Cluster, copy.GetAllocatedClustersCount("ordinary"));
+        Assert.Equal(v.Fs.UsedSpace, copy.UsedSpace);
         Assert.True(copy.UsedSpace < used);
         Assert.Equal(1, submitted);
     }
@@ -563,6 +573,55 @@ public class AllocationOwnershipTest
         using var copy = v.Snapshot();
         Assert.True(Data(copy).GetClusters().Count() > 1);
         CheckSparse(copy, used + Length, 16, Length, payload);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NamedStreamGapPublishesOnlyCompletedZeroGroups(bool asyncIo, bool cancel)
+    {
+        using var v = new Volume();
+        const string path = "sample:metadata";
+        using var handle = v.Fs.OpenFile(path, FileMode.Create);
+        handle.SetLength(50 * Cluster);
+        var attr = v.File.GetAttribute(AttributeType.Data, "metadata");
+        var raw = attr.RawBuffer;
+        var marker = Enumerable.Repeat((byte)0xab, Cluster).ToArray();
+        foreach (var run in attr.GetClusters())
+            for (long i = 0; i < run.Count; ++i)
+                marker.CopyTo(v.Image.GetBuffer(), checked((int)((run.Offset + i) * Cluster)));
+        var original = new byte[] { 49, 50, 51 };
+        raw.Write(0, original);
+        handle.Flush();
+        using var source = new CancellationTokenSource();
+        int groups = 0;
+        v.Disk.BeforeWrite = (_, bytes) =>
+        {
+            if (bytes.Length != 16 * Cluster) return;
+            ++groups;
+            if (groups == 1 && cancel) source.Cancel();
+            if (groups == 2 && !cancel) v.Disk.FailAfter(bytes, 137);
+        };
+        async Task Extend()
+        {
+            if (asyncIo) await raw.WriteAsync(49 * Cluster + 11, original, source.Token);
+            else raw.Write(49 * Cluster + 11, original);
+        }
+        if (cancel)
+            Assert.Equal(source.Token, (await Assert.ThrowsAnyAsync<OperationCanceledException>(Extend)).CancellationToken);
+        else Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(Extend));
+        v.Disk.BeforeWrite = null;
+        Assert.Equal(17 * Cluster, attr.PrimaryRecord.InitializedDataLength);
+        var expected = new byte[50 * Cluster];
+        original.CopyTo(expected, 0);
+        handle.Flush();
+        using (var copy = v.Snapshot()) Assert.Equal(expected, copy.ReadAllBytes(path));
+        raw.Write(49 * Cluster + 11, original);
+        original.CopyTo(expected, 49 * Cluster + 11);
+        handle.Flush();
+        using var retry = v.Snapshot();
+        Assert.Equal(expected, retry.ReadAllBytes(path));
     }
 
     private static SparseStream FragmentFreeSpace(Volume v)
