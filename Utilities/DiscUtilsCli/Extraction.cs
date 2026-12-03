@@ -5,7 +5,7 @@ using Spectre.Console;
 namespace DiscUtilsCli;
 
 /// <summary>
-///     Copies a file or a directory tree out of a file system, keeping creation and modification times. On a terminal it first measures the tree
+///     Copies a file or a directory tree out of a file system, preserving file timestamps where supported. On a terminal it first measures the tree
 ///     (a metadata walk) and shows a progress bar by bytes; otherwise it copies silently and writes failures to the error writer as they occur.
 /// </summary>
 internal sealed class Extraction
@@ -28,18 +28,15 @@ internal sealed class Extraction
     public static Extraction Run(DiscFileSystem fs, string path, string destination, bool force, TextWriter error, IAnsiConsole? terminal,
         CancellationToken cancellationToken)
     {
-        var root = Path.GetFullPath(destination);
-        Directory.CreateDirectory(root);
-        var target = path.Length == 0 ? root : Path.Combine(root, Details.Name(path));
         var extraction = new Extraction();
 
         if (terminal is null)
         {
-            extraction.Copy(fs, path, target, root, force, null, failure =>
+            ExtractionDirectory.Run(destination, root => extraction.Copy(fs, path, root, force, null, failure =>
             {
                 extraction._failures.Add(failure);
                 error.WriteLine(failure);
-            }, cancellationToken);
+            }, cancellationToken));
 
             return extraction;
         }
@@ -55,7 +52,7 @@ internal sealed class Extraction
                 .Start(context =>
                 {
                     var task = context.AddTask($"Extracting {files} file(s)", maxValue: Math.Max(bytes, 1));
-                    extraction.Copy(fs, path, target, root, force, (copied, name) =>
+                    ExtractionDirectory.Run(destination, root => extraction.Copy(fs, path, root, force, (copied, name) =>
                     {
                         task.Increment(copied);
 
@@ -63,7 +60,7 @@ internal sealed class Extraction
                         {
                             task.Description = $"Extracting {extraction.Files + 1}/{files} [grey]{Markup.Escape(Shorten(name, 50))}[/]";
                         }
-                    }, extraction._failures.Add, cancellationToken);
+                    }, extraction._failures.Add, cancellationToken));
 
                     task.Description = $"Extracted {extraction.Files} file(s)";
                     task.Value = task.MaxValue;
@@ -96,8 +93,7 @@ internal sealed class Extraction
     public static Extraction RunStream(DiscFileSystem fs, string path, string stream, long length, DateTime modified, string destination, bool force,
         IAnsiConsole terminal, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(destination);
-        var target = Path.Combine(Path.GetFullPath(destination), StreamFileName(path, stream));
+        var name = StreamFileName(path, stream);
         var extraction = new Extraction();
 
         terminal.Progress()
@@ -110,23 +106,8 @@ internal sealed class Extraction
 
                     try
                     {
-                        using (var source = FileContent.OpenRead(fs, path, stream))
-                        using (var output = new FileStream(target, force ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                        {
-                            int read;
-
-                            while ((read = source.Read(extraction._buffer, 0, extraction._buffer.Length)) > 0)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                output.Write(extraction._buffer, 0, read);
-                                extraction.Bytes += read;
-                                task.Increment(read);
-                            }
-                        }
-
-                        File.SetCreationTimeUtc(target, fs.GetCreationTimeUtc(path));
-                        File.SetLastWriteTimeUtc(target, modified);
-                        extraction.Files++;
+                        ExtractionDirectory.Run(destination, root => extraction.WriteFile(fs, path, stream, root, name, force, modified,
+                            n => task.Increment(n), cancellationToken));
                     }
                     catch (Exception ex) when (ImageCommand<ImageSettings>.IsReadFailure(ex))
                     {
@@ -143,7 +124,7 @@ internal sealed class Extraction
 
         if (extraction.Files == 1)
         {
-            terminal.MarkupLine($"[grey]Written to {Markup.Escape(target)}[/]");
+            terminal.MarkupLine($"[grey]Written to {Markup.Escape(Path.Combine(destination, name))}[/]");
         }
 
         return extraction;
@@ -194,61 +175,53 @@ internal sealed class Extraction
         return (files, bytes);
     }
 
-    private void Copy(DiscFileSystem fs, string path, string target, string root, bool force, Action<long, string?>? progress, Action<string> fail,
-        CancellationToken cancellationToken)
+    private void Copy(DiscFileSystem fs, string path, ExtractionDirectory parent, bool force, Action<long, string?>? progress,
+        Action<string> fail, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var full = Path.GetFullPath(target);
-        var trimmedRoot = root.TrimEnd(Path.DirectorySeparatorChar);
-
-        if (!full.Equals(trimmedRoot, StringComparison.OrdinalIgnoreCase)
-            && !full.StartsWith(trimmedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-        {
-            fail($"skipped (outside destination): {path}");
-            return;
-        }
-
         try
         {
             if (fs.DirectoryExists(path))
             {
-                Directory.CreateDirectory(full);
+                using var childDirectory = path.Length == 0 ? null : parent.OpenChild(Details.Name(path));
                 Directories++;
-
                 foreach (var child in fs.GetFileSystemEntries(path))
-                {
-                    Copy(fs, child, Path.Combine(full, Details.Name(child)), root, force, progress, fail, cancellationToken);
-                }
-
-                Directory.SetCreationTimeUtc(full, fs.GetCreationTimeUtc(path));
-                Directory.SetLastWriteTimeUtc(full, fs.GetLastWriteTimeUtc(path));
+                    Copy(fs, child, childDirectory ?? parent, force, progress, fail, cancellationToken);
                 return;
             }
 
             progress?.Invoke(0, path);
-
-            using (var source = FileContent.OpenRead(fs, path))
-            using (var destination = new FileStream(full, force ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                int read;
-
-                while ((read = source.Read(_buffer, 0, _buffer.Length)) > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    destination.Write(_buffer, 0, read);
-                    Bytes += read;
-                    progress?.Invoke(read, null);
-                }
-            }
-
-            File.SetCreationTimeUtc(full, fs.GetCreationTimeUtc(path));
-            File.SetLastWriteTimeUtc(full, fs.GetLastWriteTimeUtc(path));
-            Files++;
+            WriteFile(fs, path, null, parent, Details.Name(path), force, fs.GetLastWriteTimeUtc(path),
+                n => progress?.Invoke(n, null), cancellationToken);
         }
         catch (Exception ex) when (ImageCommand<ImageSettings>.IsReadFailure(ex))
         {
             fail($"failed: {path}: {ex.Message}");
         }
+    }
+
+    private void WriteFile(DiscFileSystem fs, string path, string? stream, ExtractionDirectory parent, string name, bool force,
+        DateTime modified, Action<long> progress, CancellationToken cancellationToken)
+    {
+        long copied = 0;
+        parent.WriteFile(name, force, fs.GetCreationTimeUtc(path), modified, output =>
+        {
+            using var source = FileContent.OpenRead(fs, path, stream);
+            var expected = source.Length;
+            int read;
+            while ((read = source.Read(_buffer, 0, _buffer.Length)) != 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                output.Write(_buffer, 0, read);
+                copied += read;
+                progress(read);
+            }
+            if (copied != expected)
+                throw new EndOfStreamException($"Expected {expected} bytes from '{path}', received {copied}.");
+        }, cancellationToken);
+
+        Bytes += copied;
+        Files++;
     }
 
     internal static string Shorten(string text, int length) => length <= 3 || text.Length <= length ? text : "..." + text.Substring(text.Length - (length - 3));

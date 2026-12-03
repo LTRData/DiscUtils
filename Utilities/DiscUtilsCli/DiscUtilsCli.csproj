@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Spectre.Console needs .NET Framework 4.6.2 or later, so net46 and netstandard2.1 from Utilities/Directory.Build.props are left out. -->
     <TargetFrameworks>net48;net10.0;net11.0</TargetFrameworks>
     <Nullable>enable</Nullable>
@@ -10,6 +11,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="LibraryTests" />
     <PackageReference Include="Spectre.Console" Version="0.57.2"/>
     <PackageReference Include="Spectre.Console.Cli" Version="0.57.2"/>
   </ItemGroup>

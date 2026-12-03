@@ -340,7 +340,7 @@ internal static class Details
     /// <summary>The last component of a path; "\" for the root.</summary>
     public static string Name(string path)
     {
-        var trimmed = path.TrimEnd('\\');
+        var trimmed = NormalizePath(path);
 
         if (trimmed.Length == 0)
         {
