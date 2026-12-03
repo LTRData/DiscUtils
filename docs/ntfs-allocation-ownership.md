@@ -10,7 +10,7 @@ The existing contiguous, fragmented and MFT scans select LCNs. Before the first 
 | --- | --- |
 | Pending | A slot records the next range's intent. All earlier confirmed prefixes remain the request's responsibility. |
 | Confirmed | The slot contains the prefix whose bitmap mutation completed. More ranges can follow. |
-| Installing | Both run lists have reserved capacity. All replacement run descriptors and extent-local offsets are ready. The first list assignment starts the handoff. Allocator compensation is disabled. |
+| Installing | The next mapping segment has reserved its slots and prepared its descriptors, or a complete residency replacement is ready for its MFT slot. The first live list assignment starts the handoff. Allocator compensation is disabled. |
 | Transferred | Cooked and raw mappings, following relative offsets, physical-size delta and record dirty state have been updated. The attribute owns the clusters. |
 | Released | Cleanup successfully freed every confirmed prefix. A completed release advances the corresponding slot before another cleanup edit begins. |
 | Indeterminate | Submission or installation failed with insufficient evidence of the outcome, or required cleanup failed. The mount blocks access and publication. |
@@ -39,13 +39,14 @@ A completed mapping change applies a checked signed 64-bit byte delta to the pri
 | Partial overwrite of already owned ordinary data | Keep the mapping and sizes. The backing stream may have accepted a byte prefix. |
 | Opaque bitmap write or required flush error | Retire the mount, including when a test device privately knows it rejected every byte. Cached bits and a recount cannot identify the owner. |
 | Initial failure followed by failed compensation | Preserve both exceptions in order. Retire before attempting another release or publishing metadata. |
-| Failed write into a newly materialized initialized sparse hole, uncertain encoded overwrite, interrupted conversion or partial ordinary truncation | Retire when the old logical representation can no longer be established. Retain the first structural cause. |
+| Failure during private population | Compensate confirmed ownership. The original hole, resident record, or encoded prefix still serves reads. |
+| Ambiguous in-place encoding, installation or retirement | Retire the mount and retain the first structural cause. |
 
 The tests compare live queries, actual backing bytes, independently decoded extent offsets and read-only remounts. The same opaque write error covers zero, prefix and full acceptance. The production implementation uses completed stream calls as evidence and performs no recovery readback through caches. A new mount has its own state. The image may need external diagnosis. The implementation assumes coherent initial allocation metadata and the existing mounted filesystem concurrency contract. [Failure tests](../Tests/LibraryTests/Ntfs/AllocationOwnershipTest.cs) · [Multiple extents](../Tests/LibraryTests/Ntfs/SparseAllocationTest.cs) · [Fault containment](ntfs-structural-fault-containment.md)
 
-## Representation work still required
+## Logical representation
 
-Phase III needs private storage for a newly materialized initialized hole, a proven contiguous initialized prefix, and a complete replacement representation before retiring the old one. Compressed units also need a way to preserve the old encoding until replacement data and mapping changes can be reconciled. The current guards contain failures within identified transitions. Full conversion, gap-initialization, capacity and multi-record failure recovery remain open. Crash consistency, device durability and same-mount concurrency retain their existing contracts.
+Private population, initialized-prefix advancement, coherent truncation and replacement of resident and compressed data build on these ownership transitions. [Initialization and representation](ntfs-initialization-and-representation.md)
 
 ## Measured healthy paths
 
