@@ -136,8 +136,9 @@ internal sealed class CompressedContainer
     ///     Reads bytes at a byte offset within the container's address space (cluster index times cluster size). Clusters
     ///     without data read as zeros; clusters with data are found in the packed stream through the cluster bitmap.
     /// </summary>
-    public void Read(long offset, Span<byte> destination, ChunkCache cache)
+    public int Read(long offset, Span<byte> destination, ChunkCache cache, HashSet<ChecksumKind>? verifiedKinds = null)
     {
+        int verified = 0;
         while (!destination.IsEmpty)
         {
             var cluster = offset / _clusterSize;
@@ -162,10 +163,11 @@ internal sealed class CompressedContainer
             }
 
             var count = (int)Math.Min(destination.Length, (run * _clusterSize) - inCluster);
-            ReadPacked((Rank(cluster) * _clusterSize) + inCluster, destination[..count], cache);
+            verified += ReadPacked((Rank(cluster) * _clusterSize) + inCluster, destination[..count], cache, verifiedKinds);
             destination = destination[count..];
             offset += count;
         }
+        return verified;
     }
 
     private bool IsSet(long cluster)
@@ -182,14 +184,15 @@ internal sealed class CompressedContainer
     }
 
     /// <summary>Reads uncompressed bytes of the packed stream; bytes past its end read as zero.</summary>
-    private void ReadPacked(long offset, Span<byte> destination, ChunkCache cache)
+    private int ReadPacked(long offset, Span<byte> destination, ChunkCache cache, HashSet<ChecksumKind>? verifiedKinds)
     {
+        int verified = 0;
         while (!destination.IsEmpty)
         {
             if ((ulong)offset >= UncompressedLength)
             {
                 destination.Clear();
-                return;
+                break;
             }
 
             if (_format == CompressionFormat.None)
@@ -208,9 +211,15 @@ internal sealed class CompressedContainer
             var inChunk = (int)(offset - (chunk * _chunkSize));
             var count = Math.Min(destination.Length, cache.Length - inChunk);
             cache.Buffer.AsSpan(inChunk, count).CopyTo(destination);
+            if (cache.VerifiedKind != ChecksumKind.None)
+            {
+                verified += count;
+                verifiedKinds?.Add(cache.VerifiedKind);
+            }
             destination = destination[count..];
             offset += count;
         }
+        return verified;
     }
 
     /// <summary>
@@ -331,16 +340,13 @@ internal sealed class CompressedContainer
 
         cache.Buffer ??= ArrayPool<byte>.Shared.Rent((int)_chunkSize);
         cache.Index = -1;
+        bool verified;
 
         if (compressedLength == uncompressedLength)
         {
             ReadStream(start, cache.Buffer.AsSpan(0, uncompressedLength)); // stored raw
 
-            if (VerifyStored(header, local, start, cache.Buffer.AsSpan(0, uncompressedLength)))
-            {
-                cache.VerifiedBytes += uncompressedLength;
-                cache.VerifiedKind = header.ChecksumKind;
-            }
+            verified = VerifyStored(header, local, start, cache.Buffer.AsSpan(0, uncompressedLength));
         }
         else
         {
@@ -350,11 +356,7 @@ internal sealed class CompressedContainer
             {
                 ReadStream(start, scratch.AsSpan(0, (int)compressedLength));
 
-                if (VerifyStored(header, local, start, scratch.AsSpan(0, (int)compressedLength)))
-                {
-                    cache.VerifiedBytes += uncompressedLength;
-                    cache.VerifiedKind = header.ChecksumKind;
-                }
+                verified = VerifyStored(header, local, start, scratch.AsSpan(0, (int)compressedLength));
 
                 var written = _decompressor.Decompress(_format, scratch.AsSpan(0, (int)compressedLength), cache.Buffer.AsSpan(0, uncompressedLength));
 
@@ -369,6 +371,7 @@ internal sealed class CompressedContainer
             }
         }
 
+        cache.VerifiedKind = verified ? header.ChecksumKind : ChecksumKind.None;
         cache.Length = uncompressedLength;
         cache.Index = chunk;
     }

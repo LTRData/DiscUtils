@@ -11,9 +11,8 @@ namespace DiscUtils.ReFs.SystemTables;
 
 /// <summary>
 ///     Translates container-space cluster numbers (as stored in page pointers) to real volume clusters.
-///     containerLcn = (containerId &lt;&lt; (s + 1)) | offset, where a container is 2^s clusters; id 0 is identity. Windows has no such case: it looks every
-///     id up in the container table, but no container table has an id-0 row (the test image's lowest id is 2), so on a volume Windows mounts no virtual
-///     address has id 0 and the rule only decides what a damaged volume reads.
+///     containerLcn = (containerId &lt;&lt; (s + 1)) | offset. Every virtual reference requires a container record.
+///     Explicit physical page pointers use the bootstrap map.
 ///     Compressed containers cannot be translated: their data is read through <see cref="CompressedContainer" />.
 /// </summary>
 internal sealed class ContainerMap
@@ -65,7 +64,7 @@ internal sealed class ContainerMap
     public ulong Translate(ulong containerLcn)
     {
         ulong id = containerLcn >> (ContainerBits + 1);
-        if (id == 0 || _identity)
+        if (_identity)
         {
             return containerLcn;
         }
@@ -119,7 +118,7 @@ internal sealed class ContainerMap
     {
         container = null;
         var id = containerLcn >> (ContainerBits + 1);
-        if (id == 0 || !_records.TryGetValue(id, out var record) || !record.IsCompressed)
+        if (_identity || !_records.TryGetValue(id, out var record) || !record.IsCompressed)
         {
             return false;
         }

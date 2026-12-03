@@ -348,15 +348,21 @@ internal sealed class ReFsVolume : IStreamOpener
             throw new IOException($"'{entry.Name}' is a directory.");
         }
 
+        return VerifyStreams(entry.Streams.Select(info => _files.Open(entry, info.Name.Length == 0 ? null : info.Name)), progress, cancellationToken);
+    }
+
+    // Open streams lazily and dispose each as soon as its sequential verification completes.
+    internal static ReFsDataVerification VerifyStreams(IEnumerable<Stream> streams, IProgress<long>? progress = null, CancellationToken cancellationToken = default)
+    {
         var buffer = new byte[1 << 20];
         ulong bytes = 0;
         ulong verified = 0;
         ulong unwritten = 0;
         var kinds = new HashSet<ChecksumKind>();
 
-        foreach (var info in entry.Streams)
+        foreach (var data in streams)
         {
-            using var stream = _files.Open(entry, info.Name.Length == 0 ? null : info.Name);
+            using var stream = data;
             ulong read = 0;
             int n;
 
@@ -370,10 +376,8 @@ internal sealed class ReFsVolume : IStreamOpener
             bytes += read;
             if (stream is RunFileStream run)
             {
-                // A last checksum block counts in full even when the stream ends inside it, so the checked bytes are capped at the written ones.
-                var never = Math.Min(read, (ulong)run.UnwrittenBytes);
-                unwritten += never;
-                verified += Math.Min(read - never, (ulong)run.VerifiedBytes);
+                unwritten += (ulong)run.UnwrittenBytes;
+                verified += (ulong)run.VerifiedBytes;
                 kinds.UnionWith(run.VerifiedKinds);
             }
         }

@@ -34,7 +34,7 @@ internal sealed class RunFileStream : FileStreamBase
 
     private ChunkCache? _chunks;
 
-    private long _verifiedBytes;
+    private readonly HashSet<ChecksumKind> _verifiedKinds = [];
 
     public RunFileStream(
         IBlockSource volume,
@@ -89,16 +89,10 @@ internal sealed class RunFileStream : FileStreamBase
     /// <summary>The decoded-chunk cache for reads inside compressed containers (a stream is not thread safe, so it owns one).</summary>
     private ChunkCache Chunks => _chunks ??= new ChunkCache();
 
-    /// <summary>
-    ///     Bytes read so far that were checked against a checksum: integrity-stream blocks and compressed chunks with digests. A block read
-    ///     again after it left the read-ahead buffer counts again, and a last block counts in full, so this can exceed the length.
-    /// </summary>
-    internal long VerifiedBytes => _verifiedBytes + (_chunks?.VerifiedBytes ?? 0);
+    /// <summary>Checked logical bytes delivered. VerifyData reads each stream once in order.</summary>
+    internal long VerifiedBytes { get; private set; }
 
-    /// <summary>The checksum kinds of the bytes counted in <see cref="VerifiedBytes" />: the integrity blocks' and the compressed chunks'.</summary>
-    internal IEnumerable<ChecksumKind> VerifiedKinds => new[] { IntegrityKind, _chunks?.VerifiedKind ?? ChecksumKind.None }.Where(k => k != ChecksumKind.None).Distinct();
-
-    private ChecksumKind IntegrityKind { get; set; }
+    internal IEnumerable<ChecksumKind> VerifiedKinds => _verifiedKinds;
 
     /// <summary>
     ///     Bytes read so far that were never written: holes between runs and runs without the Valid flag (allocated, not written). They read as
@@ -217,7 +211,7 @@ internal sealed class RunFileStream : FileStreamBase
         var available = ((long)clusters * _clusterSize) - offsetInCluster;
         var count = (int)Math.Min(destination.Length, available);
 
-        ReadContainerExtent(lcn, offsetInCluster, destination[..count]);
+        VerifiedBytes += ReadContainerExtent(lcn, offsetInCluster, destination[..count], _verifiedKinds);
         return count;
     }
 
@@ -247,6 +241,17 @@ internal sealed class RunFileStream : FileStreamBase
         }
 
         var block = offsetInRun / blockSize;
+        var inBlock = (int)(offsetInRun % blockSize);
+        var count = (int)Math.Min(destination.Length, blockSize - inBlock);
+        ReadOnlySpan<byte> digest = checksums.AsSpan((int)(block * digestLength), digestLength);
+        if (PageChecksum.IsDataPlaceholder(policy.Kind, digest))
+        {
+            // Only a container checksum can cover these bytes. Account exactly the slice being returned.
+            Logs.DataChecksumPlaceholder(_logger, run.Lcn + (ulong)(block * blockSize / _clusterSize), _name, policy.Kind.ToString());
+            VerifiedBytes += ReadRunBytes(run, offsetInRun, destination[..count], _verifiedKinds);
+            return count;
+        }
+
         var totalBlocks = runBytes / blockSize;
         var chunkBlocks = (int)Math.Max(1, Math.Min(ReadAheadBytes / blockSize, totalBlocks - block));
         var buffered = _cachedRun == runIndex && block >= _cachedChunk && block < _cachedChunk + _cachedChunkBlocks;
@@ -272,16 +277,6 @@ internal sealed class RunFileStream : FileStreamBase
 
         if (!_blockVerified![slot])
         {
-            ReadOnlySpan<byte> digest = checksums.AsSpan((int)(block * digestLength), digestLength);
-
-            // A match-all placeholder digest (written by Windows over a run it has not hashed yet). Windows accepts it on file data without
-            // comparing. The block is returned the same way, but it is not counted as verified: it is unchecked data.
-            if (PageChecksum.IsDataPlaceholder(policy.Kind, digest))
-            {
-                Logs.DataChecksumPlaceholder(_logger, run.Lcn + (ulong)(block * blockSize / _clusterSize), _name, policy.Kind.ToString());
-                return CopyFromBlock(blockBytes, offsetInRun - (block * blockSize), blockSize, destination);
-            }
-
             if (!PageChecksum.VerifyData(policy.Kind, blockBytes, digest))
             {
                 Logs.DataChecksumFailed(_logger, run.Lcn + (ulong)(block * blockSize / _clusterSize), _name, policy.Kind.ToString());
@@ -289,23 +284,18 @@ internal sealed class RunFileStream : FileStreamBase
             }
 
             _blockVerified[slot] = true;
-            _verifiedBytes += blockSize;
-            IntegrityKind = policy.Kind;
         }
 
-        return CopyFromBlock(blockBytes, offsetInRun - (block * blockSize), blockSize, destination);
-    }
-
-    private static int CopyFromBlock(ReadOnlySpan<byte> blockBytes, long inBlock, long blockSize, Span<byte> destination)
-    {
-        var count = (int)Math.Min(destination.Length, blockSize - inBlock);
-        blockBytes.Slice((int)inBlock, count).CopyTo(destination);
+        blockBytes.Slice(inBlock, count).CopyTo(destination);
+        VerifiedBytes += count;
+        _verifiedKinds.Add(policy.Kind);
         return count;
     }
 
     /// <summary>Reads <paramref name="destination" />.Length bytes of a run starting at a byte offset within it.</summary>
-    private void ReadRunBytes(Run run, long offsetInRun, Span<byte> destination)
+    private int ReadRunBytes(Run run, long offsetInRun, Span<byte> destination, HashSet<ChecksumKind>? verifiedKinds = null)
     {
+        int verified = 0;
         var done = 0;
 
         while (done < destination.Length)
@@ -316,21 +306,21 @@ internal sealed class RunFileStream : FileStreamBase
             var available = ((long)_containers.ContiguousClusters(lcn) * _clusterSize) - inCluster;
             var count = (int)Math.Min(destination.Length - done, available);
 
-            ReadContainerExtent(lcn, inCluster, destination.Slice(done, count));
+            verified += ReadContainerExtent(lcn, inCluster, destination.Slice(done, count), verifiedKinds);
             done += count;
         }
+        return verified;
     }
 
-    private void ReadContainerExtent(ulong lcn, int inCluster, Span<byte> destination)
+    private int ReadContainerExtent(ulong lcn, int inCluster, Span<byte> destination, HashSet<ChecksumKind>? verifiedKinds)
     {
         if (_containers.TryGetCompressed(lcn, out var compressed))
         {
-            compressed.Read(((long)_containers.OffsetInContainer(lcn) * _clusterSize) + inCluster, destination, Chunks);
+            return compressed.Read(((long)_containers.OffsetInContainer(lcn) * _clusterSize) + inCluster, destination, Chunks, verifiedKinds);
         }
-        else
-        {
-            _volume.ReadExactly(BlockSourceExtensions.ClusterOffset(_containers.Translate(lcn), _clusterSize) + inCluster, destination);
-        }
+
+        _volume.ReadExactly(BlockSourceExtensions.ClusterOffset(_containers.Translate(lcn), _clusterSize) + inCluster, destination);
+        return 0;
     }
 
     /// <summary>Index of the last run starting at or before <paramref name="cluster" />, or -1.</summary>

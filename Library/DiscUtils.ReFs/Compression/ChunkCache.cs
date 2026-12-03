@@ -20,10 +20,7 @@ internal sealed class ChunkCache : IDisposable
     /// <summary>Valid bytes in <see cref="Buffer" />.</summary>
     internal int Length { get; set; }
 
-    /// <summary>Uncompressed bytes of the chunks decoded through this cache that were checked against a per-chunk digest.</summary>
-    internal long VerifiedBytes { get; set; }
-
-    /// <summary>The digest kind of the last chunk counted in <see cref="VerifiedBytes" /> (None before any).</summary>
+    /// <summary>Checksum that covered the current, successfully decoded chunk.</summary>
     internal ChecksumKind VerifiedKind { get; set; }
 
     public void Dispose()
