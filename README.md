@@ -119,7 +119,7 @@ These APIs operate on stored data and do not require mounting the hive in the li
 
 | Format | Read | Create | Modify | Notes |
 | --- | :---: | :---: | :---: | --- |
-| [Registry hives](Library/DiscUtils.Registry/README.md) | Yes | Yes | Yes | Keys/values and pending changes from supported Registry transaction logs |
+| [Registry hives](Library/DiscUtils.Registry/README.md) | Yes | Yes | Yes | Key/value edits require consistent bin locations. Supports pending changes from Registry transaction logs |
 | [Boot Configuration Data](Library/DiscUtils.BootConfig/README.md) | Yes | Yes | Yes | BCD objects/elements using the Registry hive implementation |
 
 ## Integrations

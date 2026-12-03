@@ -16,7 +16,7 @@ dotnet add package LTRData.DiscUtils.Registry
 | --- | --- |
 | Read offline Registry hives | Yes |
 | Create hives | Yes |
-| Modify keys and values | Yes |
+| Modify keys and values | Yes, when bin offsets identify their physical locations and extents fit the hive index |
 | Apply pending log changes | Yes, for supported registry logs |
 
 ## Usage notes

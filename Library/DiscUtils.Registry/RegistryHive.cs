@@ -53,6 +53,10 @@ public class RegistryHive : IDisposable
     /// </summary>
     private readonly bool _binsOrdered;
 
+    // LoadBin seeks to the declared offset and then parses the header it finds there. Only when
+    // each offset matches its physical position can a writer identify each bin unambiguously.
+    private readonly bool _binOffsetsMatchFile = true;
+
     /// <summary>Loaded bins by <see cref="BinHeader.FileOffset"/>; see <see cref="LoadBin"/>.</summary>
     private readonly Dictionary<int, Bin> _binCache = [];
 
@@ -314,6 +318,7 @@ public class RegistryHive : IDisposable
                 throw new RegistryCorruptException($"Registry hive is corrupt: the hive bin at offset 0x{pos:X} has size {header.BinSize}");
             }
 
+            _binOffsetsMatchFile &= header.FileOffset == pos;
             _bins.Add(header);
 
             pos += header.BinSize;
@@ -362,20 +367,28 @@ public class RegistryHive : IDisposable
     {
         if (FileStream is not null)
         {
-            if (disposing)
+            try
             {
-                if (_ownsStream == Ownership.Dispose)
+                if (disposing)
                 {
-                    FileStream.Dispose();
-                }
-                else if (FileStream.CanWrite)
-                {
-                    FileStream.Flush();
+                    if (_ownsStream == Ownership.Dispose)
+                    {
+                        FileStream.Dispose();
+                    }
+                    else if (FileStream.CanWrite)
+                    {
+                        FileStream.Flush();
+                    }
                 }
             }
-
-            FileStream = null;
-            _binCache.Clear();
+            finally
+            {
+                FileStream = null;
+                _binCache.Clear();
+                _freeSpaceTree = null;
+                _freeSpaceLeaves = 0;
+                _freeSpaceBins = 0;
+            }
         }
     }
 
@@ -515,6 +528,8 @@ public class RegistryHive : IDisposable
             InvalidateBin(binIndex);
             throw;
         }
+
+        SetLargestFreeCell(binIndex, bin.LargestFreeCell);
     }
 
     internal int UpdateCell(Cell cell, bool canRelocate)
@@ -609,11 +624,20 @@ public class RegistryHive : IDisposable
     {
         EnsureWritable();
 
-        var minSize = MathUtilities.RoundUp(capacity + 4, 8); // Allow for size header and ensure multiple of 8
+        var minSize = MathUtilities.RoundUp(checked(capacity + 4), 8); // Include the cell header.
 
-        // Incredibly inefficient algorithm...
-        for (var binIndex = 0; binIndex < _bins.Count; binIndex++)
+        // First fit in file order, as before, but the free-space tree jumps straight to the first bin that can
+        // hold the cell (or that isn't loaded yet, so its free space is unknown) instead of trying every full
+        // bin in front of it. The bin chosen, and the cell within it, are the same as the linear scan's.
+        EnsureFreeSpaceTree();
+        while (true)
         {
+            var binIndex = FirstBinWithFreeCell(minSize);
+            if (binIndex < 0)
+            {
+                break;
+            }
+
             var cellIndex = AllocateCellInBin(binIndex, minSize);
 
             if (cellIndex >= 0)
@@ -623,21 +647,117 @@ public class RegistryHive : IDisposable
         }
 
         AllocateBin(minSize);
+        EnsureFreeSpaceTree();
         return AllocateCellInBin(_bins.Count - 1, minSize);
+    }
+
+    /// <summary>
+    /// Max segment tree over <see cref="_bins"/> (leaves at [_freeSpaceLeaves + i]): for each bin, the size of its
+    /// largest free cell, <see cref="int.MaxValue"/> while the bin hasn't been loaded (unknown, so it must be
+    /// looked at), and -1 for padding leaves past the last bin. Lets <see cref="AllocateRawCell"/> find the first
+    /// bin that can satisfy a request in O(log n) instead of trying every bin from the start.
+    /// </summary>
+    private int[] _freeSpaceTree;
+
+    private int _freeSpaceLeaves;
+
+    /// <summary>How many of <see cref="_bins"/> the tree has leaves for (bins appended later are padding until added).</summary>
+    private int _freeSpaceBins;
+
+    private void EnsureFreeSpaceTree()
+    {
+        if (_freeSpaceTree is not null && _freeSpaceLeaves >= _bins.Count)
+        {
+            // Bins appended by AllocateBin since the last call are still padding: mark them "unknown".
+            while (_freeSpaceBins < _bins.Count)
+            {
+                SetLargestFreeCell(_freeSpaceBins++, int.MaxValue);
+            }
+
+            return;
+        }
+
+        var leaves = 1;
+        while (leaves < _bins.Count)
+        {
+            leaves <<= 1;
+        }
+
+        var tree = new int[2 * leaves];
+        for (var i = 0; i < leaves; i++)
+        {
+            tree[leaves + i] = i >= _bins.Count
+                ? -1
+                : _freeSpaceTree is not null && i < _freeSpaceLeaves && _freeSpaceTree[_freeSpaceLeaves + i] >= 0
+                    ? _freeSpaceTree[_freeSpaceLeaves + i]
+                    : int.MaxValue;
+        }
+
+        for (var i = leaves - 1; i >= 1; i--)
+        {
+            tree[i] = Math.Max(tree[2 * i], tree[2 * i + 1]);
+        }
+
+        _freeSpaceTree = tree;
+        _freeSpaceLeaves = leaves;
+        _freeSpaceBins = _bins.Count;
+    }
+
+    private void SetLargestFreeCell(int binIndex, int largestFreeCell)
+    {
+        if (_freeSpaceTree is null)
+        {
+            // Not built yet: built on the first allocation, from the bins loaded by then.
+            return;
+        }
+
+        if (binIndex >= _freeSpaceBins)
+        {
+            // A bin the tree doesn't cover yet (appended since): grow/mark first, then store the real value.
+            EnsureFreeSpaceTree();
+        }
+
+        var i = _freeSpaceLeaves + binIndex;
+        _freeSpaceTree[i] = largestFreeCell;
+        for (i >>= 1; i >= 1; i >>= 1)
+        {
+            _freeSpaceTree[i] = Math.Max(_freeSpaceTree[2 * i], _freeSpaceTree[2 * i + 1]);
+        }
+    }
+
+    /// <summary>The lowest bin index whose largest free cell is at least <paramref name="size"/> (or unknown), or -1.</summary>
+    private int FirstBinWithFreeCell(int size)
+    {
+        if (_freeSpaceTree[1] < size)
+        {
+            return -1;
+        }
+
+        var i = 1;
+        while (i < _freeSpaceLeaves)
+        {
+            i = _freeSpaceTree[2 * i] >= size ? 2 * i : 2 * i + 1;
+        }
+
+        return i - _freeSpaceLeaves;
     }
 
     private int AllocateCellInBin(int binIndex, int size)
     {
         var bin = LoadBin(_bins[binIndex]);
+        int cellIndex;
         try
         {
-            return bin.AllocateCell(size);
+            cellIndex = bin.AllocateCell(size);
         }
         catch
         {
             InvalidateBin(binIndex);
             throw;
         }
+
+        SetLargestFreeCell(binIndex, bin.LargestFreeCell);
+        return cellIndex;
     }
 
     /// <summary>
@@ -656,6 +776,13 @@ public class RegistryHive : IDisposable
         {
             throw new NotSupportedException("The registry hive was opened on a stream that does not support writing.");
         }
+
+        if (!_binsOrdered || !_binOffsetsMatchFile)
+        {
+            // A linear allocator would still write through a potentially aliased Bin. Retain the
+            // original lookup for forensic reads, and refuse cell mutations before changing the cache.
+            throw new RegistryCorruptException("Cannot modify a hive with inconsistent bin locations.");
+        }
     }
 
     /// <summary>
@@ -663,11 +790,13 @@ public class RegistryHive : IDisposable
     /// match what was actually written to the stream (Bin updates its buffer before writing). The next access reads
     /// the bin from the stream again, which is what every access did before bins were cached. This does not make
     /// the failed operation atomic - the stream may hold a partially written change, as before - but the cache never
-    /// presents data the stream does not contain.
+    /// presents data the stream does not contain. The bin's free-space tree leaf becomes "unknown" too, so the next
+    /// allocation that reaches it reads the bin again rather than trusting a stale free-space figure.
     /// </summary>
     private void InvalidateBin(int binIndex)
     {
         _binCache.Remove(_bins[binIndex].FileOffset);
+        SetLargestFreeCell(binIndex, int.MaxValue);
     }
 
     /// <summary>
@@ -752,6 +881,45 @@ public class RegistryHive : IDisposable
                 yield return $"bin at 0x{entry.Key:X}: {problem}";
             }
         }
+
+        if (_freeSpaceTree is null)
+        {
+            yield break;
+        }
+
+        // Free-space tree: a leaf is "unknown" (int.MaxValue) or, for a cached bin, exactly its largest free cell; an
+        // uncached bin's leaf must be unknown (anything else would be a figure the stream may no longer support);
+        // padding leaves are -1; every inner node is the maximum of its children.
+        for (var i = 0; i < _freeSpaceLeaves; i++)
+        {
+            var leaf = _freeSpaceTree[_freeSpaceLeaves + i];
+            if (i >= _freeSpaceBins)
+            {
+                if (leaf != -1)
+                {
+                    yield return $"free-space tree: padding leaf {i} is {leaf}";
+                }
+            }
+            else if (leaf != int.MaxValue)
+            {
+                if (!_binCache.TryGetValue(_bins[i].FileOffset, out var bin))
+                {
+                    yield return $"free-space tree: bin {i} is not cached but its leaf is {leaf}";
+                }
+                else if (leaf != bin.LargestFreeCell)
+                {
+                    yield return $"free-space tree: bin {i} leaf is {leaf}, its largest free cell is {bin.LargestFreeCell}";
+                }
+            }
+        }
+
+        for (var i = _freeSpaceLeaves - 1; i >= 1; i--)
+        {
+            if (_freeSpaceTree[i] != Math.Max(_freeSpaceTree[2 * i], _freeSpaceTree[2 * i + 1]))
+            {
+                yield return $"free-space tree: node {i} is not the maximum of its children";
+            }
+        }
     }
 
     /// <summary>
@@ -780,7 +948,7 @@ public class RegistryHive : IDisposable
             return cached;
         }
 
-        FileStream.Position = BinStart + binHeader.FileOffset;
+        FileStream.Position = BinStart + (long)binHeader.FileOffset;
         var bin = new Bin(this, FileStream);
         _binCache.Add(binHeader.FileOffset, bin);
         return bin;
@@ -792,15 +960,17 @@ public class RegistryHive : IDisposable
 
         var newBinHeader = new BinHeader
         {
-            FileOffset = lastBin.FileOffset + lastBin.BinSize
+            FileOffset = checked(lastBin.FileOffset + lastBin.BinSize)
         };
-        newBinHeader.BinSize = MathUtilities.RoundUp(minSize + newBinHeader.Size, 4 * Sizes.OneKiB);
+        newBinHeader.BinSize = MathUtilities.RoundUp(checked(minSize + newBinHeader.Size), 4 * Sizes.OneKiB);
+        // Keep the new extent representable and adjacent before writing even its header.
+        var newLength = checked(newBinHeader.FileOffset + newBinHeader.BinSize);
 
         var buffer = ArrayPool<byte>.Shared.Rent(newBinHeader.Size);
         try
         {
             newBinHeader.WriteTo(buffer);
-            FileStream.Position = BinStart + newBinHeader.FileOffset;
+            FileStream.Position = BinStart + (long)newBinHeader.FileOffset;
             FileStream.Write(buffer, 0, newBinHeader.Size);
         }
         finally
@@ -813,7 +983,7 @@ public class RegistryHive : IDisposable
         FileStream.Write(cellHeader);
 
         // Update hive with new length
-        _header.Length = newBinHeader.FileOffset + newBinHeader.BinSize;
+        _header.Length = newLength;
         _header.Timestamp = DateTime.UtcNow;
         _header.Sequence1++;
         _header.Sequence2++;
@@ -825,7 +995,7 @@ public class RegistryHive : IDisposable
         FileStream.Write(hiveHeader);
 
         // Make sure the file is initialized to desired position
-        FileStream.Position = BinStart + _header.Length - 1;
+        FileStream.Position = BinStart + (long)newLength - 1;
         FileStream.WriteByte(0);
 
         _bins.Add(newBinHeader);

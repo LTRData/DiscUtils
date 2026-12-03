@@ -495,11 +495,17 @@ internal sealed class FaultInjectingStream : Stream
         _inner = inner;
     }
 
-    public int FailingWrite { get; init; }
+    public int FailingWrite { get; set; }
 
     public bool WritePartially { get; init; }
 
     public bool WriteFailed { get; private set; }
+
+    public IOException? CleanupFailure { get; init; }
+    public bool DisposeAttempted { get; private set; }
+
+    /// <summary>Makes the <paramref name="writesFromNow"/>-th write from now fail.</summary>
+    public void FailWriteAfter(int writesFromNow) => FailingWrite = _writes + writesFromNow;
 
     public override bool CanRead => _inner.CanRead;
     public override bool CanSeek => _inner.CanSeek;
@@ -512,7 +518,18 @@ internal sealed class FaultInjectingStream : Stream
         set => _inner.Position = value;
     }
 
-    public override void Flush() => _inner.Flush();
+    public override void Flush()
+    {
+        if (CleanupFailure is not null) throw CleanupFailure;
+        _inner.Flush();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        DisposeAttempted = true;
+        if (disposing && CleanupFailure is not null) throw CleanupFailure;
+        base.Dispose(disposing);
+    }
 
     public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
 

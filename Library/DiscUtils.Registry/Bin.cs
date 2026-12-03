@@ -82,6 +82,24 @@ internal sealed class Bin
     }
 
     /// <summary>
+    /// The size of the largest free cell in this bin (0 if none): <see cref="AllocateCell"/> succeeds
+    /// exactly when the requested size is at most this.
+    /// </summary>
+    public int LargestFreeCell
+    {
+        get
+        {
+            var largest = 0;
+            foreach (var freeCell in _freeCells)
+            {
+                largest = Math.Max(largest, freeCell.Count);
+            }
+
+            return largest;
+        }
+    }
+
+    /// <summary>
     /// Test hook for <see cref="RegistryHive.FindCacheInconsistencies"/>: describes how this bin's buffer differs from
     /// the stream, or its free-cell list from the free cells in its buffer, or returns <see langword="null"/>.
     /// </summary>
