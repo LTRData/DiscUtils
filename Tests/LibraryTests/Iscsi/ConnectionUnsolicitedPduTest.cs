@@ -24,6 +24,7 @@ using System;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -52,20 +53,20 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30); // generous: only guards against hangs on busy CI runners
 
     private readonly TimeSpan _originalKeepAliveInterval;
-    private readonly TimeSpan _originalIdlePduReceiveTimeout;
+    private readonly TimeSpan _originalIdleOperationTimeout;
 
     public ConnectionUnsolicitedPduTest()
     {
         _originalKeepAliveInterval = Connection.KeepAliveInterval;
-        _originalIdlePduReceiveTimeout = Connection.IdlePduReceiveTimeout;
+        _originalIdleOperationTimeout = Connection.IdleOperationTimeout;
         Connection.KeepAliveInterval = Timeout.InfiniteTimeSpan;
-        Connection.IdlePduReceiveTimeout = TimeSpan.FromSeconds(5);
+        Connection.IdleOperationTimeout = TimeSpan.FromSeconds(5);
     }
 
     public void Dispose()
     {
         Connection.KeepAliveInterval = _originalKeepAliveInterval;
-        Connection.IdlePduReceiveTimeout = _originalIdlePduReceiveTimeout;
+        Connection.IdleOperationTimeout = _originalIdleOperationTimeout;
     }
 
     [Fact]
@@ -91,7 +92,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             Assert.Equal(Reserved, ReadUInt32(keepAlive, 16));
             Assert.Equal(Reserved, ReadUInt32(keepAlive, 20));
 
-            AssertUsable(session);
+            await AssertUsable(session, target);
         }
         finally
         {
@@ -116,7 +117,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             Assert.Equal(Reserved, ReadUInt32(keepAlive, 20));
             Assert.False(target.HasPendingData(TimeSpan.FromMilliseconds(200)));
 
-            AssertUsable(session);
+            await AssertUsable(session, target);
         }
         finally
         {
@@ -144,7 +145,8 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             await rest;
 
             Assert.Equal(0xCAFEu, ReadUInt32(target.ReadPdu(), 20));
-            AssertUsable(session);
+            target.ReadPdu(); // initiator keepalive
+            await AssertUsable(session, target);
         }
         finally
         {
@@ -156,7 +158,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
     [Fact]
     public async Task IncompleteIdlePduFaultsConnectionInsteadOfBlocking()
     {
-        Connection.IdlePduReceiveTimeout = TimeSpan.FromMilliseconds(300);
+        Connection.IdleOperationTimeout = TimeSpan.FromMilliseconds(300);
 
         using var target = FakeTarget.Start();
         var session = target.Login();
@@ -275,30 +277,229 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
         }
     }
 
+    [Fact]
+    public async Task IdleDeadlineStillAppliesAfterHeaderAndPartialBody()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            using var deadline = new CancellationTokenSource();
+            var connection = session.ActiveConnection;
+            var pdu = FakeTarget.Reject(0x09);
+            target.Send(pdu.AsSpan(0, 52).ToArray()); // complete header and first four bytes of data
+            await WaitForIncomingData(connection);
+            var tick = Task.Run(() => connection.KeepAliveTickAsync(deadline.Token));
+            Assert.True(SpinWait.SpinUntil(() => !connection.HasIncomingData, TestTimeout));
+            Assert.False(tick.IsCompleted);
+            deadline.Cancel(); // expire the same deadline after the receive made progress
+            await Bounded(tick);
+            Assert.IsType<TimeoutException>(AssertFaulted(session).InnerException);
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Fact]
+    public async Task IdleTickLeavesNextPingForCommandAtPduBoundary()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            var pair = new byte[96];
+            FakeTarget.NopIn(Reserved, 1, 0).CopyTo(pair, 0);
+            FakeTarget.NopIn(Reserved, 2, 0).CopyTo(pair, 48);
+            target.Send(pair);
+            await TickAsync(session);
+            Assert.Equal(1u, ReadUInt32(target.ReadPdu(), 20));
+            Assert.Equal(Reserved, ReadUInt32(target.ReadPdu(), 20));
+
+            var command = SendCommand(session);
+            target.RespondToCommand(ScsiStatus.Good);
+            Assert.Equal(2u, ReadUInt32(target.ReadPdu(), 20));
+            Assert.Equal(0, await Bounded(command));
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Fact]
+    public async Task CancelledWaiterAndCompletedScsiErrorLeaveConnectionUsable()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            var first = SendCommand(session);
+            var request = target.ReadPdu();
+            using var cancel = new CancellationTokenSource();
+            var waiting = SendCommand(session, cancel.Token);
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Bounded(waiting));
+            target.Respond(request, 0x21, ScsiStatus.Busy);
+            var error = await Assert.ThrowsAsync<ScsiCommandException>(() => Bounded(first));
+            Assert.Equal(ScsiStatus.Busy, error.Status);
+            await AssertUsable(session, target);
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InFlightAsyncFailureRetiresConnection(bool cancelCommand)
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            using var cancel = new CancellationTokenSource();
+            var command = SendCommand(session, cancel.Token);
+            target.ReadPdu(); // transmission has completed
+            if (cancelCommand)
+            {
+                cancel.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Bounded(command));
+            }
+            else
+            {
+                target.Send(FakeTarget.AsyncMessage(1, 10));
+                var error = await Assert.ThrowsAsync<IscsiException>(() => Bounded(command));
+                Assert.Contains("Logout Request", error.Message);
+            }
+
+            AssertFaulted(session);
+            var connection = session.ActiveConnection;
+            AssertCompletesQuickly(session.Dispose);
+            await connection.KeepAliveTickAsync(); // already queued when the timer stopped
+            AssertCompletesQuickly(connection.Dispose);
+            Assert.Throws<EndOfStreamException>(() => target.ReadPdu()); // no logout
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Fact]
+    public async Task DisconnectDuringIdleReadPreservesFailure()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            target.Send(new byte[8]);
+            target.FinishSending();
+            await TickAsync(session);
+            var error = AssertFaulted(session);
+            Assert.IsType<EndOfStreamException>(error.InnerException);
+            Assert.Same(error.InnerException, AssertFaulted(session).InnerException);
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Fact]
+    public async Task DiscoveryRetainsTheStreamUntilItsTextResponseArrives()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            var discovery = Task.Run(() => session.EnumerateTargets().ToArray());
+            var request = target.ReadPdu();
+            Assert.Equal(0x04, request[0] & 0x3f);
+            await Bounded(session.ActiveConnection.KeepAliveTickAsync());
+            target.Respond(request, 0x24, ScsiStatus.Good);
+            await Bounded(discovery);
+            Assert.Empty(await discovery);
+            await AssertUsable(session, target); // no extra keepalive before this command
+        }
+        finally
+        {
+            target.Disconnect();
+            AssertCompletesQuickly(session.Dispose);
+        }
+    }
+
+    [Fact]
+    public async Task RepeatedCloseAndQueuedTickAfterLogoutAreHarmless()
+    {
+        using var target = FakeTarget.Start();
+        var session = target.Login();
+        try
+        {
+            var connection = session.ActiveConnection;
+            var close = Task.Run(session.Dispose);
+            var logout = target.ReadPdu();
+            Assert.Equal(0x06, logout[0] & 0x3f);
+            target.Respond(logout, 0x26, ScsiStatus.Good);
+            await Bounded(close);
+            await connection.KeepAliveTickAsync();
+            AssertCompletesQuickly(connection.Dispose);
+            Assert.Throws<EndOfStreamException>(() => target.ReadPdu());
+        }
+        finally
+        {
+            target.Disconnect();
+        }
+    }
+
+    private static Task<int> SendCommand(Session session, CancellationToken token = default)
+        => session.ActiveConnection.SendAsync(new ScsiRawCommand(0, new byte[6]), default, default, token).AsTask();
+
+    private static async Task Bounded(Task task)
+    {
+        Assert.Same(task, await Task.WhenAny(task, Task.Delay(TestTimeout)));
+        await task;
+    }
+
+    private static async Task<int> Bounded(Task<int> task)
+    {
+        await Bounded((Task)task);
+        return await task;
+    }
+
     private static async Task TickAsync(Session session)
+    {
+        await WaitForIncomingData(session.ActiveConnection);
+        var tick = Task.Run(() => session.ActiveConnection.KeepAliveTickAsync());
+        await Bounded(tick);
+    }
+
+    private static async Task WaitForIncomingData(Connection connection)
     {
         // Every test sends something before ticking. Wait until it has arrived: a tick that runs first just sees an
         // idle connection (loopback delivery isn't instantaneous on every platform - this raced on Linux CI).
         var stopwatch = Stopwatch.StartNew();
-        while (!session.ActiveConnection.HasIncomingData)
+        while (!connection.HasIncomingData)
         {
             Assert.True(stopwatch.Elapsed < TestTimeout, "The data the target sent never arrived");
             await Task.Delay(10);
         }
 
-        // Task.Run: the tick reads synchronously before its first await, and a regression that blocks there must fail
-        // this guard rather than block the test thread.
-        var tick = Task.Run(() => session.ActiveConnection.KeepAliveTickAsync());
-        Assert.True(await Task.WhenAny(tick, Task.Delay(TestTimeout)) == tick, "Keepalive tick did not complete");
-        await tick; // never throws: failures fault the connection
     }
 
-    private static void AssertUsable(Session session)
+    private static async Task AssertUsable(Session session, FakeTarget target)
     {
-        // A faulted connection throws without sending anything; a healthy one sends the command, which this target
-        // never answers, so give up waiting quickly.
-        var command = Task.Run(() => session.GetLuns());
-        Assert.True(Task.WaitAny([command], TimeSpan.FromMilliseconds(300)) == -1, $"Command completed immediately (the connection was faulted): {command.Exception?.InnerException?.Message}");
+        var command = SendCommand(session);
+        target.RespondToCommand(ScsiStatus.Good);
+        Assert.Equal(0, await Bounded(command));
     }
 
     private static IscsiException AssertFaulted(Session session)
@@ -351,6 +552,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
                 _client = _listener.AcceptTcpClient();
                 _stream = _client.GetStream();
                 _stream.ReadTimeout = (int)TestTimeout.TotalMilliseconds;
+                _stream.WriteTimeout = (int)TestTimeout.TotalMilliseconds;
 
                 // Security stage -> operational stage
                 var request = ReadPdu();
@@ -361,10 +563,30 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
                 Send(LoginResponse(request, flags: 0x87, text: null));
             });
 
-            var session = new Initiator().ConnectTo(new TargetInfo("iqn.2026-11.test:target", [new TargetAddress("127.0.0.1", port, null)]));
-            Assert.True(accept.Wait(TestTimeout), "Login did not complete");
-            return session;
+            var connect = Task.Run(() => new Initiator().ConnectTo(new TargetInfo("iqn.2026-11.test:target", [new TargetAddress("127.0.0.1", port, null)])));
+            Assert.True(Task.WaitAll([accept, connect], TestTimeout), "Login did not complete");
+            return connect.Result;
         }
+
+        public void RespondToCommand(ScsiStatus status)
+        {
+            var request = ReadPdu();
+            Assert.Equal(1, request[0] & 0x3f);
+            Respond(request, 0x21, status);
+        }
+
+        public void Respond(byte[] request, byte opcode, ScsiStatus status)
+        {
+            var header = new byte[48];
+            header[0] = opcode;
+            header[1] = 0x80;
+            header[3] = (byte)status;
+            Array.Copy(request, 16, header, 16, 4); // ITT
+            Array.Copy(request, 28, header, 24, 4); // expected StatSN
+            Send(header);
+        }
+
+        public void FinishSending() => _client.Client.Shutdown(SocketShutdown.Send);
 
         public void Send(byte[] data)
         {

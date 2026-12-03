@@ -62,8 +62,8 @@ internal sealed class Connection : IDisposable
     /// Why this connection can no longer be used, or <see langword="null"/> while it is healthy. Set (once) by
     /// <see cref="Fault"/> when the PDU stream may be out of step with the target - a PDU we cannot process, a
     /// partially received PDU, or an error or cancellation in the middle of a command - after which every
-    /// further operation fails with an <see cref="IscsiException"/> that wraps this reason. Only read or written
-    /// while holding <see cref="_streamSemaphore"/>.
+    /// further operation fails with an <see cref="IscsiException"/> that wraps this reason. An active
+    /// operation can also be faulted by its cancellation callback, which closes the transport to interrupt I/O.
     /// </summary>
     private Exception _fault;
 
@@ -71,18 +71,15 @@ internal sealed class Connection : IDisposable
     private bool _closed;
 
     /// <summary>
-    /// How often the keepalive timer runs (<see cref="KeepAliveTickAsync"/>). Internal so tests can disable
+    /// How often the keepalive timer runs (<see cref="KeepAliveTickAsync()"/>). Internal so tests can disable
     /// the timer (<see cref="Timeout.InfiniteTimeSpan"/>) and drive ticks deterministically.
     /// </summary>
     internal static TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// How long the keepalive tick waits for the rest of a PDU whose first bytes have already arrived while the
-    /// connection was idle. A PDU still incomplete after this means the connection is broken (and its PDU
-    /// framing lost), so the connection is faulted rather than letting the tick block indefinitely while it
-    /// holds <see cref="_streamSemaphore"/>. Internal so tests can shorten it.
+    /// Total time available for one idle exchange, including the receive and both NOP-Out writes.
     /// </summary>
-    internal static TimeSpan IdlePduReceiveTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    internal static TimeSpan IdleOperationTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Test hook: whether bytes from the target are waiting to be read, so a test can wait until what the target sent
@@ -155,23 +152,25 @@ internal sealed class Connection : IDisposable
 
     public void Close(LogoutReason reason)
     {
+        _streamSemaphore.Wait();
         try
         {
-            _streamSemaphore.Wait();
+            if (_closed)
+            {
+                return;
+            }
+
+            _closed = true;
+            _keepAliveTimer?.Dispose();
+            _keepAliveTimer = null;
+
+            if (_fault is not null)
+            {
+                return; // Fault already closed the transport.
+            }
+
             try
             {
-                // Stop the keepalive timer while holding the semaphore so no tick is in flight. Callbacks the
-                // timer had already queued can still run afterwards; _closed makes them do nothing.
-                _closed = true;
-                _keepAliveTimer?.Dispose();
-                _keepAliveTimer = null;
-
-                if (_fault is not null)
-                {
-                    // The connection was already torn down (see Fault); there is nobody to log out from.
-                    return;
-                }
-
                 var req = new LogoutRequest(this);
                 var packet = req.GetBytes(reason);
                 _stream.Write(packet, 0, packet.Length);
@@ -185,27 +184,27 @@ internal sealed class Connection : IDisposable
                     throw new InvalidProtocolException($"Target indicated failure during logout: {resp.Response}");
                 }
             }
+            catch (EndOfStreamException)
+            {
+                // Target may have already closed the connection.
+            }
+            catch (IOException ex) when (ex.InnerException is SocketException)
+            {
+                // A target that closed first need not acknowledge logout.
+            }
             finally
             {
-                _streamSemaphore.Release();
+                _stream.Dispose();
             }
-        }
-        catch (EndOfStreamException)
-        {
-            // Target may have already closed the connection - this is non-fatal during logout
-        }
-        catch (IOException ex) when (ex.InnerException is SocketException)
-        {
-            // Target forcibly closed connection - this can happen during logout if target closes first
         }
         finally
         {
-            _stream.Dispose();
+            _streamSemaphore.Release();
         }
     }
 
     /// <summary>
-    /// Timer callback. <see cref="KeepAliveTickAsync"/> handles every failure itself (by faulting the
+    /// Timer callback. <see cref="KeepAliveTickAsync()"/> handles every failure itself (by faulting the
     /// connection); the catch-all is a last line of defence, because an exception escaping an
     /// <see langword="async void"/> method on the thread pool would terminate the hosting process.
     /// </summary>
@@ -222,16 +221,16 @@ internal sealed class Connection : IDisposable
     }
 
     /// <summary>
-    /// One keepalive tick: process any PDUs the target sent while the connection was idle (see
-    /// <see cref="ProcessIdlePdus"/>), then send a NOP-Out. Does nothing if a command or <see cref="Close"/>
-    /// holds the stream (that traffic keeps the connection alive anyway), if the connection is closed, or if it
-    /// has already faulted. Never throws: any failure faults the connection, and the next operation reports it.
-    /// Internal so tests can drive ticks deterministically.
+    /// Gives a single idle exchange an overall deadline. Bytes arriving in fragments never restart it.
     /// </summary>
     internal async Task KeepAliveTickAsync()
     {
-        // Timer callbacks can overlap (System.Threading.Timer queues them on the thread pool); only one tick,
-        // and never a tick during a command, may touch the stream.
+        using var timeout = new CancellationTokenSource(IdleOperationTimeout);
+        await KeepAliveTickAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    internal async Task KeepAliveTickAsync(CancellationToken deadline)
+    {
         if (!_streamSemaphore.Wait(0))
         {
             return;
@@ -239,82 +238,43 @@ internal sealed class Connection : IDisposable
 
         try
         {
-            if (_closed || _fault is not null)
+            if (_closed || _fault is not null || deadline.IsCancellationRequested)
             {
                 return;
             }
 
+            // NetworkStream cancellation on legacy runtimes cannot interrupt every pending operation.
+            // Closing the transport also interrupts the synchronous reply in HandleNopIn. Disarming
+            // this callback before releasing the semaphore keeps it from closing a later command.
+            const string timeoutMessage = "The iSCSI idle exchange exceeded its deadline";
+            using var abort = deadline.Register(() => Fault(new TimeoutException(timeoutMessage)));
             try
             {
-                ProcessIdlePdus();
+                // Leave any subsequent PDU untouched for a command, logout or the next tick.
+                if (_stream.DataAvailable)
+                {
+                    var pdu = await ProtocolDataUnit.ReadFromAsync(_stream, HeaderDigest != Digest.None,
+                        DataDigest != Digest.None, deadline).ConfigureAwait(false);
+                    if (!HandleUnsolicitedPdu(pdu))
+                    {
+                        throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while no command was outstanding");
+                    }
+                }
 
-#if DEBUG
-                Trace.WriteLine("Sending keep-alive...");
-#endif
-
-                await SendNopOutAsync().ConfigureAwait(false);
+                await SendNopOutAsync(deadline).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested)
             {
-                // Whatever failed - a closed socket (NetworkStream.DataAvailable can throw SocketException, which is
-                // not an IOException), a PDU that stayed incomplete, a PDU we cannot process - the PDU stream may
-                // now be out of step with the target, so the connection must not be used any further.
-                Fault(ex);
+                Fault(new TimeoutException(timeoutMessage, ex));
             }
+        }
+        catch (Exception ex)
+        {
+            Fault(ex);
         }
         finally
         {
             _streamSemaphore.Release();
-        }
-    }
-
-    /// <summary>
-    /// Processes the PDUs the target sent while no command was in flight (RFC 7143 permits NOP-In,
-    /// Asynchronous Message and Reject PDUs at any time in the Full Feature Phase).
-    /// <para>
-    /// Target pings would otherwise only be answered by <see cref="ReadPdu"/>, which runs only while a command
-    /// waits for its response. A target such as Linux LIO pings an idle session (by default after 15 s
-    /// without traffic) with a NOP-In carrying a valid Target Transfer Tag and drops the connection when no
-    /// NOP-Out echoing that tag arrives in time (by default 30 s): "Did not receive response to NOPIN ...
-    /// failing connection". Our own NOP-Out (TTT=0xffffffff) is not an answer to it (RFC 7143 11.18).
-    /// </para>
-    /// <para>
-    /// <see cref="NetworkStream.DataAvailable"/> only says that some bytes can be read without blocking, not that a
-    /// whole PDU has arrived, so the rest of a PDU is read with a timeout of <see cref="IdlePduReceiveTimeout"/>.
-    /// If it does not arrive in time the read throws and the caller faults the connection: its PDU framing is lost,
-    /// so nothing may read from it again (another read would take the remainder of this PDU for a new header).
-    /// </para>
-    /// <para>
-    /// Must be called with <see cref="_streamSemaphore"/> held, so no command is in flight.
-    /// </para>
-    /// </summary>
-    private void ProcessIdlePdus()
-    {
-        while (_stream.DataAvailable)
-        {
-            ProtocolDataUnit pdu;
-            _stream.ReadTimeout = (int)IdlePduReceiveTimeout.TotalMilliseconds;
-            try
-            {
-                pdu = ProtocolDataUnit.ReadFrom(_stream, HeaderDigest != Digest.None, DataDigest != Digest.None);
-            }
-            finally
-            {
-                // Commands wait for their responses without a timeout, as before. If this fails the socket is
-                // already broken; don't let that hide the exception from the read.
-                try
-                {
-                    _stream.ReadTimeout = Timeout.Infinite;
-                }
-                catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-                {
-                }
-            }
-
-            if (!HandleUnsolicitedPdu(pdu))
-            {
-                throw Fault(new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while no command was outstanding"));
-            }
         }
     }
 
@@ -373,14 +333,12 @@ internal sealed class Connection : IDisposable
     /// <summary>
     /// Marks the connection as unusable and closes the TCP connection (RFC 7143 7.7 requires that for format
     /// errors; for the other reasons the PDU stream can no longer be trusted either). Idempotent: the first reason
-    /// is kept. Returns the reason so callers can <c>throw Fault(...)</c>. Must be called with
-    /// <see cref="_streamSemaphore"/> held.
+    /// is kept. Called by the semaphore owner or its in-flight cancellation callback.
     /// </summary>
     private Exception Fault(Exception reason)
     {
-        if (_fault is null)
+        if (Interlocked.CompareExchange(ref _fault, reason, null) is null)
         {
-            _fault = reason;
             _keepAliveTimer?.Dispose();
             _keepAliveTimer = null;
             _stream.Dispose();
@@ -406,7 +364,7 @@ internal sealed class Connection : IDisposable
     /// Sends an initiator-initiated NOP-Out with ITT=0xFFFFFFFF and TTT=0xFFFFFFFF.
     /// This is a "ping" that keeps the iSCSI session alive without requiring a response.
     /// </summary>
-    private async ValueTask SendNopOutAsync()
+    private async ValueTask SendNopOutAsync(CancellationToken deadline)
     {
         if (nopOut is null)
         {
@@ -427,9 +385,9 @@ internal sealed class Connection : IDisposable
         // Bytes 28-31: ExpStatSN
         EndianUtilities.WriteBytesBigEndian(ExpectedStatusSequenceNumber, nopOut, 28);
 
-        await _stream.WriteAsync(nopOut).ConfigureAwait(false);
+        await _stream.WriteAsync(nopOut, deadline).ConfigureAwait(false);
 
-        await _stream.FlushAsync().ConfigureAwait(false);
+        await _stream.FlushAsync(deadline).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -617,6 +575,7 @@ internal sealed class Connection : IDisposable
     {
         await _streamSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
+        CancellationTokenRegistration abort = default;
         try
         {
             ThrowIfFaulted();
@@ -643,6 +602,12 @@ internal sealed class Connection : IDisposable
                     var expectedTransferLength = outBufferCount != 0 ? (uint)outBufferCount : (uint)inBufferMax;
 
                     var packet = req.GetBytes(cmd, outBuffer.Span[..toSend], true, inBufferMax != 0, outBufferCount != 0, expectedTransferLength);
+                    // Desktop NetworkStream can ignore cancellation once I/O has started. Arm the
+                    // transport abort only after acquiring the semaphore and preparing the first request.
+                    if (i == 0 && cancellationToken.CanBeCanceled)
+                    {
+                        abort = cancellationToken.Register(() => Fault(new OperationCanceledException(cancellationToken)));
+                    }
                     await _stream.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
                     await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     var numSent = toSend;
@@ -743,6 +708,10 @@ internal sealed class Connection : IDisposable
                 }
             }
         }
+        catch (Exception ex) when ((ex is IOException or ObjectDisposedException) && _fault is OperationCanceledException && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The iSCSI command was cancelled", ex, cancellationToken);
+        }
         catch (Exception ex) when (ex is not ScsiCommandException)
         {
             // As in Send. This includes cancellation: once the command has been sent, its response is still on
@@ -752,6 +721,7 @@ internal sealed class Connection : IDisposable
         }
         finally
         {
+            abort.Dispose();
             _streamSemaphore.Release();
         }
     }
@@ -776,28 +746,7 @@ internal sealed class Connection : IDisposable
 
     public IEnumerable<TargetInfo> EnumerateTargets()
     {
-        var parameters = new TextBuffer();
-        parameters.Add(SendTargetsParameter, "All");
-
-        var paramBuffer = ArrayPool<byte>.Shared.Rent(parameters.Size);
-        try
-        {
-            parameters.WriteTo(paramBuffer, 0);
-
-            var req = new TextRequest(this);
-            var packet = req.GetBytes(0, paramBuffer, 0, parameters.Size, true);
-            _stream.Write(packet, 0, packet.Length);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(paramBuffer);
-        }
-
-        _stream.Flush();
-
-        var pdu = ReadPdu();
-        var resp = ParseResponse<TextResponse>(pdu);
-
+        var resp = SendTargets();
         var buffer = new TextBuffer();
         if (resp.TextData != null)
         {
@@ -833,6 +782,47 @@ internal sealed class Connection : IDisposable
         if (currentTarget != null)
         {
             yield return new TargetInfo(currentTarget, currentAddresses.ToArray());
+        }
+    }
+
+    // Serialize discovery I/O with commands and the idle receiver. Release the semaphore before
+    // yielding any TargetInfo, since the caller controls the lifetime of the enumeration.
+    private TextResponse SendTargets()
+    {
+        _streamSemaphore.Wait();
+        try
+        {
+            ThrowIfFaulted();
+            var parameters = new TextBuffer();
+            parameters.Add(SendTargetsParameter, "All");
+
+            var paramBuffer = ArrayPool<byte>.Shared.Rent(parameters.Size);
+            try
+            {
+                parameters.WriteTo(paramBuffer, 0);
+
+                var req = new TextRequest(this);
+                var packet = req.GetBytes(0, paramBuffer, 0, parameters.Size, true);
+                _stream.Write(packet, 0, packet.Length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(paramBuffer);
+            }
+
+            _stream.Flush();
+
+            var pdu = ReadPdu();
+            return ParseResponse<TextResponse>(pdu);
+        }
+        catch (Exception ex)
+        {
+            Fault(ex);
+            throw;
+        }
+        finally
+        {
+            _streamSemaphore.Release();
         }
     }
 
