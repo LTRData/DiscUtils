@@ -41,24 +41,13 @@ internal sealed class ReFsDedupReader : IStreamOpener, IDisposable
     public Stream OpenRead(ReFsEntry entry, string? stream = null)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        Stream stored = _volume.OpenRead(entry, stream);
         if (!string.IsNullOrEmpty(stream) || !IsDeduplicated(entry))
         {
-            return stored;
+            return _volume.OpenRead(entry, stream);
         }
 
-        byte[] data;
-        try
-        {
-            data = _volume.GetReparseData(entry) ?? throw new ReFsFormatException($"'{entry.Name}' is listed with a Data Deduplication reparse point that cannot be read.");
-        }
-        catch
-        {
-            stored.Dispose();
-            throw;
-        }
-
-        return _reader.Open(data, stored);
+        var data = _volume.GetReparseData(entry) ?? throw new ReFsFormatException($"'{entry.Name}' is listed with a Data Deduplication reparse point that cannot be read.");
+        return _reader.Open(data, _volume.OpenRead(entry));
     }
 
     private sealed class Source(ReFsVolume volume) : IDedupSource

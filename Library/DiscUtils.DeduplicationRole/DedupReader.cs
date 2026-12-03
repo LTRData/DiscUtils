@@ -30,12 +30,14 @@ public sealed class DedupReader(IDedupSource source, bool verify = true) : IDisp
 
         _disposed = true;
 
-        foreach (var store in _stores.Values)
+        try
         {
-            store.Dispose();
+            DedupResources.DisposeAll(_stores.Values);
         }
-
-        _stores.Clear();
+        finally
+        {
+            _stores.Clear();
+        }
     }
 
     /// <summary>
@@ -56,6 +58,7 @@ public sealed class DedupReader(IDedupSource source, bool verify = true) : IDisp
             throw new ArgumentNullException(nameof(stored));
         }
 
+        DedupChunkStore? opening = null;
         try
         {
             if (_disposed)
@@ -67,15 +70,19 @@ public sealed class DedupReader(IDedupSource source, bool verify = true) : IDisp
 
             if (!_stores.TryGetValue(data.StoreId, out var store))
             {
-                _stores[data.StoreId] = store = new DedupChunkStore(data.StoreId, _source, verify);
+                opening = store = new DedupChunkStore(data.StoreId, _source, verify);
             }
 
             List<DedupChunk> chunks = [.. data.Ranges.SelectMany(store.ReadStreamMap)];
-            return new DedupFileStream(stored, store, chunks, stored.Length, data.RecallBitmap?.Recalled(stored.Length));
+            long length = stored.Length;
+            var stream = new DedupFileStream(stored, store, chunks, length, data.RecallBitmap?.Recalled(length));
+            if (opening is not null)
+                _stores.Add(data.StoreId, opening);
+            return stream;
         }
-        catch
+        catch (Exception error)
         {
-            stored.Dispose();
+            DedupResources.DisposeAll([stored, opening], error);
             throw;
         }
     }

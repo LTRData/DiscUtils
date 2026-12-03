@@ -35,6 +35,19 @@ public sealed class ReFsFileSystem : VfsFileSystemFacade, IWindowsFileSystem, De
     // The facade forwards Size, UsedSpace and AvailableSpace but not this flag.
     public override bool SupportsUsedAvailableSpace => Real.SupportsUsedAvailableSpace;
 
+    protected override void Dispose(bool disposing)
+    {
+        try
+        {
+            if (disposing)
+                Real.Dispose();
+        }
+        finally
+        {
+            base.Dispose(disposing);
+        }
+    }
+
     /// <summary>The ReFS format version of the volume, for example 3.14.</summary>
     public Version FormatVersion => Real.Volume.Info.FormatVersion;
 

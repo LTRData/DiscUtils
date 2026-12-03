@@ -45,17 +45,15 @@ internal class ReFsFile : IVfsFileWithStreams
     public long FileLength => checked((long)Entry.Length);
 
     /// <summary>Content of the default data stream.</summary>
-    public IBuffer FileContent
-    {
-        get
-        {
-            if (Entry.IsDirectory)
-            {
-                throw new IOException("Attempt to open directory as a file.");
-            }
+    public IBuffer FileContent => new StreamBuffer(OpenDefaultStream(), Ownership.Dispose);
 
-            return field ??= new StreamBuffer(Context.Opener.OpenRead(Entry), Ownership.Dispose);
-        }
+    internal SparseStream OpenDefaultStream()
+    {
+        if (Entry.IsDirectory)
+            throw new IOException("Attempt to open directory as a file.");
+
+        var data = Context.Opener.OpenRead(Entry);
+        return data as SparseStream ?? SparseStream.FromStream(data, Ownership.Dispose);
     }
 
     /// <summary>Names of the named (alternate) data streams, excluding the default stream and snapshots.</summary>

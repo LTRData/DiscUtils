@@ -20,6 +20,7 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
     private int _cachedIndex = -1;
     private bool _disposed;
     private long _position;
+    private readonly long _length;
 
     /// <summary><paramref name="recalled" />: the recalled ranges from the recall bitmap, or null to take the stub's extents.</summary>
     public DedupFileStream(Stream stub, DedupChunkStore store, IReadOnlyList<DedupChunk> chunks, long length, IEnumerable<StreamExtent>? recalled = null)
@@ -29,19 +30,26 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         _chunks = [.. chunks];
         var own = recalled ?? (stub is SparseStream sparse ? sparse.Extents : []);
         _own = [.. own.Where(e => e.Length > 0).OrderBy(e => e.Start)];
-        Length = length;
+        _length = length;
     }
 
-    public override bool CanRead => !_disposed;
+    public override bool CanRead => !_disposed && !_store.IsDisposed && _stub.CanRead;
 
-    public override bool CanSeek => !_disposed;
+    public override bool CanSeek => CanRead && _stub.CanSeek;
 
-    public override long Length { get; }
+    public override long Length
+    {
+        get { CheckOpen(); return _length; }
+    }
 
     public override long Position
     {
-        get => _position;
-        set => _position = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+        get { CheckOpen(); return _position; }
+        set
+        {
+            CheckOpen();
+            _position = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+        }
     }
 
     public override IEnumerable<StreamExtent> Extents => Length == 0 ? [] : [new StreamExtent(0, Length)];
@@ -50,21 +58,12 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
 
     public override int Read(Span<byte> buffer)
     {
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(DedupFileStream));
-        }
-
+        CheckOpen();
         var total = 0;
 
-        while (total < buffer.Length && _position < Length)
+        while (total < buffer.Length && _position < _length)
         {
-            var read = ReadAt(_position, buffer.Slice(total, (int)Math.Min(buffer.Length - total, Length - _position)));
-
-            if (read <= 0)
-            {
-                break;
-            }
+            var read = ReadAt(_position, buffer.Slice(total, (int)Math.Min(buffer.Length - total, _length - _position)));
 
             total += read;
             _position += read;
@@ -96,12 +95,7 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         {
             // Written since the optimization, or past the ranges (the ranges start at 0 and are contiguous): the file's own bytes.
             _stub.Position = position;
-            var read = _stub.ReadMaximum(destination.Slice(0, wanted));
-
-            if (read < wanted)
-            {
-                destination.Slice(read, wanted - read).Clear();
-            }
+            _stub.ReadExactly(destination.Slice(0, wanted));
 
             return wanted;
         }
@@ -174,15 +168,27 @@ internal sealed class DedupFileStream : SparseStream.ReadOnlySparseStream
         return -1;
     }
 
+    private void CheckOpen()
+    {
+        if (_disposed || _store.IsDisposed)
+            throw new ObjectDisposedException(nameof(DedupFileStream));
+        if (!_stub.CanRead)
+        {
+            // Preserve a filesystem-specific fault, even on cached reads.
+            _ = _stub.Length;
+            throw new IOException("The stored file stream is no longer readable.");
+        }
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing && !_disposed)
         {
+            _disposed = true;
+            _cached = null;
             _stub.Dispose();
         }
 
-        _disposed = true;
-        _cached = null;
         base.Dispose(disposing);
     }
 }

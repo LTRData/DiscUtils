@@ -45,13 +45,13 @@ if (reader.IsDeduplicated(@"Shares\big.iso"))
 using var data = reader.OpenRead(@"Shares\big.iso");
 ```
 
-Keep one `DedupFileSystemReader` per volume: it keeps the chunk store's container files open until it is disposed. It is not thread-safe.
+## Ownership and read failures
 
-For a chunk store that is not reached through a `DiscFileSystem`, implement `IDedupSource` (list a folder, open a file) and call
-`DedupReader.Open(reparseData, stub)` with the file's reparse data (after the 8-byte reparse header) and its stub stream.
+Keep one reader per volume and serialize access to it and its streams. The reader borrows the filesystem or `IDedupSource`. The caller owns each returned stream. Close the consumer streams first, then the reader, filesystem and backing volume in that order. On a mount that already handles deduplication, `DedupFileSystemReader.OpenRead` passes the filesystem stream to the caller. Disposing that wrapper leaves the stream with the caller.
 
-Errors: damaged reparse data, containers or chunks throw `DedupFormatException` (an `IOException`); unsupported layouts throw
-`NotSupportedException`; a missing container throws `FileNotFoundException`.
+For a custom chunk store, implement `IDedupSource` and call `DedupReader.Open(reparseData, stub)` with the bytes after the 8-byte reparse header. This call takes ownership of the stub, including if initialization fails. Each reconstructed stream owns its stub and last decoded chunk. The reader owns the shared container handles and redirection tables. Disposing it invalidates reads through its reconstructed streams. Independently opened streams can be closed in any order.
+
+An absent container in the directory listing, invalid stream map, bad checksum or malformed compressed chunk raises `DedupFormatException`. An unsupported compression method or layout raises `NotSupportedException`. Underlying I/O errors propagate, including premature end of a stub or container. Failed reads do not install a decoded chunk in the consumer's cache. The reader can retry a missing container or reopen a handle after a record read fails. Disabling checksum verification explicitly skips the associated integrity checks.
 
 ## Tested
 

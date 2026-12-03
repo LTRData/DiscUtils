@@ -137,16 +137,7 @@ public class DedupTest
     [Fact]
     public void TheShortReparseFormatNamesOneRangeForTheWholeFile()
     {
-        var reparse = new byte[0x58];
-        EndianUtilities.WriteBytesLittleEndian((ushort)0x0201, reparse, 0);
-        EndianUtilities.WriteBytesLittleEndian((ushort)0x50, reparse, 2);
-        EndianUtilities.WriteBytesLittleEndian(0x3000UL, reparse, 8);
-        StoreId.ToByteArray().CopyTo(reparse, 0x18);
-        EndianUtilities.WriteBytesLittleEndian(7u, reparse, 0x38);
-        EndianUtilities.WriteBytesLittleEndian(0x10000u, reparse, 0x3C);
-        EndianUtilities.WriteBytesLittleEndian(0x5000u, reparse, 0x40);
-        EndianUtilities.WriteBytesLittleEndian(1u, reparse, 0x44);
-
+        var reparse = ShortReparse(0x3000);
         var data = new DedupReparseData(reparse);
 
         Assert.Equal(DedupReparseFormat.Short, data.Format);
@@ -457,14 +448,198 @@ public class DedupTest
         return new DedupStreamReference(entry);
     }
 
-    private static DedupChunkStore Store(Dictionary<string, byte[]> files)
+    private sealed class TrackedStream(byte[] bytes, bool failClose = false) : MemoryStream(bytes, writable: false)
     {
-        var root = $@"System Volume Information\Dedup\ChunkStore\{{{StoreId.ToString().ToUpperInvariant()}}}.ddp\";
-        return new DedupChunkStore(StoreId, new MemoryDedupSource(root, files), verify: true);
+        internal int Closes { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Closes++;
+            base.Dispose(disposing);
+            if (disposing && failClose) throw new IOException("injected close failure");
+        }
     }
 
-    private sealed class MemoryDedupSource(string root, Dictionary<string, byte[]> files) : IDedupSource
+    [Fact]
+    public void IndependentConsumersOwnStubsAndReaderOwnsContainers()
     {
+        byte[] first = [65, 66], second = [67];
+        var files = Files(first, second, second, 0x5000);
+        var handles = new List<TrackedStream>();
+        using var reader = new DedupReader(new MemoryDedupSource(files, (_, bytes) =>
+        {
+            var stream = new TrackedStream(bytes);
+            handles.Add(stream);
+            return stream;
+        }));
+        var stub1 = new TrackedStream(new byte[3]);
+        var stub2 = new TrackedStream(new byte[3]);
+        var a = reader.Open(ShortReparse(3), stub1);
+        using var b = reader.Open(ShortReparse(3), stub2);
+        Assert.Equal(65, a.ReadByte());
+        a.Dispose();
+        a.Dispose();
+        Assert.Equal(1, stub1.Closes);
+        Assert.Equal(65, b.ReadByte());
+        Assert.Equal(2, handles.Count);
+        Assert.All(handles, h => Assert.Equal(0, h.Closes));
+        reader.Dispose();
+        reader.Dispose();
+        Assert.All(handles, h => Assert.Equal(1, h.Closes));
+        Assert.False(b.CanRead);
+        Assert.Throws<ObjectDisposedException>(() => b.ReadByte()); // warm chunk
+        Assert.Throws<ObjectDisposedException>(() => b.Seek(0, SeekOrigin.End));
+        Assert.Throws<ObjectDisposedException>(() => b.Length);
+        Assert.Equal(0, stub2.Closes);
+        b.Dispose();
+        Assert.Equal(1, stub2.Closes);
+    }
+
+    [Fact]
+    public void FailedOpenReleasesEachOwnerAndRetainsTheOriginalError()
+    {
+        byte[] first = [1], second = [2];
+        var files = Files(first, second, second, 0x5000);
+        // Valid record, but its map ends at 2 rather than the requested 3.
+        var handles = new List<TrackedStream>();
+        using var reader = new DedupReader(new MemoryDedupSource(files, (_, bytes) =>
+        {
+            var handle = new TrackedStream(bytes);
+            handles.Add(handle);
+            return handle;
+        }));
+        var stub = new TrackedStream(new byte[3], failClose: true);
+        var failures = Assert.Throws<AggregateException>(() => reader.Open(ShortReparse(3), stub));
+        Assert.IsType<DedupFormatException>(failures.InnerExceptions[0]);
+        Assert.IsType<IOException>(failures.InnerExceptions[1]);
+        Assert.Equal(1, stub.Closes);
+        Assert.Equal(1, Assert.Single(handles).Closes);
+        using var valid = reader.Open(ShortReparse(2), new MemoryStream(new byte[2]));
+        Assert.Equal(1, valid.ReadByte());
+    }
+
+    [Fact]
+    public void ClosingOneContainerCannotStrandTheOthers()
+    {
+        byte[] first = [1], second = [2];
+        var files = Files(first, second, second, 0x5000);
+        var handles = new List<TrackedStream>();
+        using var reader = new DedupReader(new MemoryDedupSource(files, (name, bytes) =>
+        {
+            var handle = new TrackedStream(bytes, failClose: name.StartsWith("Stream", StringComparison.Ordinal));
+            handles.Add(handle);
+            return handle;
+        }));
+        using var file = reader.Open(ShortReparse(2), new MemoryStream(new byte[2]));
+        Assert.Equal(1, file.ReadByte());
+        Assert.Throws<IOException>(() => reader.Dispose());
+        reader.Dispose();
+        Assert.Equal(2, handles.Count);
+        Assert.All(handles, h => Assert.Equal(1, h.Closes));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MissingOrTruncatedContainerCanBeRetried(bool missing)
+    {
+        byte[] first = [65], second = [66];
+        const string data = @"Data\00000001.00000001.ccc";
+        var files = Files(first, second, second, 0x5000);
+        var good = files[data];
+        if (missing) files.Remove(data); else files[data] = new byte[0x5020];
+        using var reader = new DedupReader(new MemoryDedupSource(files));
+        using var file = reader.Open(ShortReparse(2), new MemoryStream(new byte[2]));
+        Assert.Throws<DedupFormatException>(() => file.ReadByte());
+        Assert.Equal(0, file.Position);
+        files[data] = good;
+        Assert.Equal(65, file.ReadByte());
+        Assert.Equal(66, file.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(99u)]
+    public void InvalidCompressedChunkCannotPoisonAnotherRead(uint format)
+    {
+        byte[] first = [65], second = [66];
+        var files = Files(first, second, second, 0x5000);
+        var data = files[@"Data\00000001.00000001.ccc"];
+        var next = WriteRecord(data, 0x5000, 1, 1, DataHeader(first, 0), first);
+        WriteRecord(data, next, 2, 1, DataHeader(second, format), [0]);
+        using var reader = new DedupReader(new MemoryDedupSource(files));
+        using var a = reader.Open(ShortReparse(2), new MemoryStream(new byte[2]));
+        using var b = reader.Open(ShortReparse(2), new MemoryStream(new byte[2]));
+        Assert.Equal(65, a.ReadByte());
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (format == 2) Assert.Throws<DedupFormatException>(() => a.ReadByte());
+            else Assert.Throws<NotSupportedException>(() => a.ReadByte());
+            Assert.Equal(1, a.Position);
+        }
+        Assert.Equal(65, b.ReadByte());
+        a.Position = 0;
+        Assert.Equal(65, a.ReadByte());
+    }
+
+    [Fact]
+    public void CachedReadPropagatesAnNtfsMountFault()
+    {
+        using var image = new MemoryStream();
+        using var fs = Ntfs.NtfsTestVolume.Format(image);
+        fs.WriteAllBytes("stub", []);
+        fs.SetAttributes("stub", FileAttributes.SparseFile);
+        using (var stub = fs.OpenFile("stub", FileMode.Open, FileAccess.Write))
+            stub.SetLength(8192);
+
+        byte[] first = [65, 66], second = [67];
+        using var reader = new DedupReader(new MemoryDedupSource(Files(first, second, second, 0x5000)));
+        using var file = reader.Open(ShortReparse(3), fs.OpenFile("stub", FileMode.Open, FileAccess.Read));
+        Assert.Equal(65, file.ReadByte());
+        var cause = new IOException("injected mount fault");
+        fs.GetFile(fs.GetDirectoryEntry("stub")!.Value.Reference).Context.State.SetFault("stub", cause);
+        Assert.False(file.CanRead);
+        Assert.Same(cause, Assert.Throws<IOException>(() => file.ReadByte()).InnerException!.InnerException);
+        Assert.Same(cause, Assert.Throws<IOException>(() => file.Seek(0, SeekOrigin.End)).InnerException!.InnerException);
+    }
+
+    [Fact]
+    public void UnexpectedEndOfStubIsAnError()
+    {
+        byte[] first = [1], second = [2];
+        var stub = new MemoryStream(new byte[4]);
+        using var reader = new DedupReader(new MemoryDedupSource(Files(first, second, second, 0x5000)));
+        using var file = reader.Open(ShortReparse(2), stub);
+        stub.SetLength(3);
+        file.Position = 2;
+        Assert.Throws<EndOfStreamException>(() => file.Read(new byte[2], 0, 2));
+        Assert.Equal(2, file.Position);
+    }
+
+    private static byte[] ShortReparse(int length)
+    {
+        var reparse = new byte[0x58];
+        EndianUtilities.WriteBytesLittleEndian((ushort)0x0201, reparse, 0);
+        EndianUtilities.WriteBytesLittleEndian((ushort)0x50, reparse, 2);
+        EndianUtilities.WriteBytesLittleEndian((ulong)length, reparse, 8);
+        StoreId.ToByteArray().CopyTo(reparse, 0x18);
+        EndianUtilities.WriteBytesLittleEndian(7u, reparse, 0x38);
+        EndianUtilities.WriteBytesLittleEndian(0x10000u, reparse, 0x3C);
+        EndianUtilities.WriteBytesLittleEndian(0x5000u, reparse, 0x40);
+        EndianUtilities.WriteBytesLittleEndian(1u, reparse, 0x44);
+
+        return reparse;
+    }
+
+    private static DedupChunkStore Store(Dictionary<string, byte[]> files)
+    {
+        return new DedupChunkStore(StoreId, new MemoryDedupSource(files), verify: true);
+    }
+
+    private sealed class MemoryDedupSource(Dictionary<string, byte[]> files, Func<string, byte[], Stream>? open = null) : IDedupSource
+    {
+        private readonly string root = $@"System Volume Information\Dedup\ChunkStore\{{{StoreId.ToString().ToUpperInvariant()}}}.ddp\";
+
         public IReadOnlyList<string> ListFiles(string directory)
         {
             return files.Keys.Where(k => k.StartsWith(directory.Substring(root.Length) + @"\", StringComparison.Ordinal))
@@ -473,7 +648,8 @@ public class DedupTest
 
         public Stream OpenFile(string path)
         {
-            return new MemoryStream(files[path.Substring(root.Length)]);
+            string name = path.Substring(root.Length);
+            return open?.Invoke(name, files[name]) ?? new MemoryStream(files[name]);
         }
     }
 

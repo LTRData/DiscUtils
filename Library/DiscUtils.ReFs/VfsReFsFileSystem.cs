@@ -1,4 +1,6 @@
 using DiscUtils.Core.WindowsSecurity.AccessControl;
+using DiscUtils.Internal;
+using DiscUtils.Streams;
 using DiscUtils.ReFs.Diagnostics;
 using DiscUtils.ReFs.Entries;
 using DiscUtils.Vfs;
@@ -32,18 +34,38 @@ internal sealed class VfsReFsFileSystem : VfsReadOnlyFileSystem<ReFsDirEntry, Re
     }
 
     private readonly ReFsDedupReader? _dedup;
+    private bool _disposed;
 
     /// <summary>Whether optimized files are read from the chunk store (<see cref="ReFsFileSystemOptions.ReadDeduplicatedFiles"/>).</summary>
     internal bool ReadsDeduplicatedFiles => _dedup is not null;
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        try
         {
-            _dedup?.Dispose();
+            if (disposing && !_disposed)
+            {
+                _disposed = true;
+                _dedup?.Dispose();
+            }
+        }
+        finally
+        {
+            base.Dispose(disposing);
+        }
+    }
+
+    public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(ReFsFileSystem));
+        if (mode == FileMode.Open && access == FileAccess.Read && Utilities.GetFileFromPath(path.AsSpan()).IndexOf(':') < 0)
+        {
+            // Give the caller ownership of its stream, including its stub and last decoded chunk.
+            return Resolve(path).OpenDefaultStream();
         }
 
-        base.Dispose(disposing);
+        return base.OpenFile(path, mode, access);
     }
 
     // Name lookups use the volume's stored upcase table (case-insensitive).

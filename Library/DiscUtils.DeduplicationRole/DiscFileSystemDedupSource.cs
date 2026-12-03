@@ -20,5 +20,13 @@ public sealed class DiscFileSystemDedupSource(DiscFileSystem fileSystem) : IDedu
     }
 
     /// <inheritdoc/>
-    public Stream OpenFile(string path) => _fileSystem.OpenFile(path, FileMode.Open, FileAccess.Read);
+    public Stream OpenFile(string path)
+    {
+        if (_fileSystem is IDedupAwareFileSystem { ReadsDeduplicatedFiles: true } &&
+            _fileSystem is IWindowsFileSystem windows && windows.GetReparsePoint(path) is { } point &&
+            unchecked((uint)point.Tag) == DedupReader.ReparseTag)
+            throw new DedupFormatException($"Data Deduplication container '{path}' is itself marked as optimized.");
+
+        return _fileSystem.OpenFile(path, FileMode.Open, FileAccess.Read);
+    }
 }

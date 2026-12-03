@@ -40,6 +40,33 @@ public class DedupFileSystemTest
     }
 
     [FixtureFact("w2025-dedup")]
+    public void ReFsMountOwnsReaderAndBorrowsVolume()
+    {
+        using var fs = OpenVolume("w2025-dedup", out var disk);
+        using (disk)
+        {
+            var volume = fs.RawStream!;
+            var path = OptimizedFiles(fs).First();
+            using var reader = new DedupFileSystemReader(fs);
+            using var first = reader.OpenRead(path);
+            int expected = first.ReadByte();
+            using var second = reader.OpenRead(path);
+            first.Dispose();
+            reader.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => reader.OpenRead(path));
+            Assert.Throws<ObjectDisposedException>(() => reader.IsDeduplicated(path));
+            // Transparent filesystem streams returned directly belong to the caller.
+            Assert.Equal(expected, second.ReadByte());
+            Assert.Throws<NotSupportedException>(() => fs.OpenFile(path, FileMode.Open, FileAccess.ReadWrite));
+            Assert.Throws<NotSupportedException>(() => fs.OpenFile(path, FileMode.Truncate, FileAccess.Read));
+            fs.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => second.ReadByte());
+            Assert.Throws<ObjectDisposedException>(() => fs.OpenFile(path, FileMode.Open, FileAccess.Read));
+            Assert.True(volume.CanRead);
+        }
+    }
+
+    [FixtureFact("w2025-dedup")]
     public void TheGenericReaderReadsOptimizedFilesOnReFs()
     {
         using var stored = OpenVolume("w2025-dedup", out var disk1, new ReFsFileSystemOptions { ReadDeduplicatedFiles = false });

@@ -22,20 +22,27 @@ internal sealed class DedupChunkStore(Guid id, IDedupSource source, bool verify)
 {
     private const int FirstRecordOffset = 0x5000;
 
-    private readonly Dictionary<DedupContainerName, Stream> _containers = [];
+    private readonly Dictionary<DedupContainerName, string> _paths = [];
     private readonly Dictionary<string, Stream> _openFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Stream, DedupRedirectionTable?> _redirectionTables = [];
-    private readonly Dictionary<string, IReadOnlyList<string>> _listings = new(StringComparer.OrdinalIgnoreCase);
+    internal bool IsDisposed { get; private set; }
     private readonly string _root = $@"System Volume Information\Dedup\ChunkStore\{{{id.ToString().ToUpperInvariant()}}}.ddp";
 
     public void Dispose()
     {
-        foreach (Stream stream in _openFiles.Values)
-            stream.Dispose();
-
-        _openFiles.Clear();
-        _containers.Clear();
-        _redirectionTables.Clear();
+        if (IsDisposed)
+            return;
+        IsDisposed = true;
+        try
+        {
+            DedupResources.DisposeAll(_openFiles.Values);
+        }
+        finally
+        {
+            _openFiles.Clear();
+            _paths.Clear();
+            _redirectionTables.Clear();
+        }
     }
 
     /// <summary>The chunks of one file range, in file order.</summary>
@@ -98,7 +105,34 @@ internal sealed class DedupChunkStore(Guid id, IDedupSource source, bool verify)
 
     private DedupRecord ReadRecord(DedupContainerName name, uint recordId, uint offset, DedupRecordType type)
     {
-        Stream container = Container(name);
+        if (IsDisposed)
+            throw new ObjectDisposedException(nameof(DedupChunkStore));
+
+        if (!_paths.TryGetValue(name, out string? path) || !_openFiles.TryGetValue(path, out Stream? container))
+        {
+            path = FindContainerPath(name);
+            if (!_openFiles.TryGetValue(path, out container))
+                _openFiles.Add(path, container = source.OpenFile(path));
+            _paths[name] = path;
+        }
+
+        try
+        {
+            return ReadRecord(container, name, recordId, offset, type);
+        }
+        catch (Exception error)
+        {
+            // A truncated or failed handle must be reopenable. Other containers and verified consumer chunks remain usable.
+            _openFiles.Remove(path);
+            _paths.Remove(name);
+            _redirectionTables.Remove(container);
+            DedupResources.DisposeAll([container], error);
+            throw;
+        }
+    }
+
+    private DedupRecord ReadRecord(Stream container, DedupContainerName name, uint recordId, uint offset, DedupRecordType type)
+    {
         if (TryReadRecord(container, offset, recordId, type) is { } record)
             return record;
 
@@ -156,27 +190,15 @@ internal sealed class DedupChunkStore(Guid id, IDedupSource source, bool verify)
         return null;
     }
 
-    private Stream Container(DedupContainerName name)
-    {
-        if (!_containers.TryGetValue(name, out Stream? stream))
-            _containers[name] = stream = OpenContainer(name);
-
-        return stream;
-    }
-
-    /// <summary>Opens the container file, looking in <c>Hotspot\</c> too for data chunks.</summary>
-    private Stream OpenContainer(DedupContainerName name)
+    private string FindContainerPath(DedupContainerName name)
     {
         string[] folders = name.Kind == DedupContainerKind.Stream ? ["Stream"] : ["Data", "Hotspot"];
         foreach (string folder in folders)
-            if (FindContainerFile(Listing(folder), name) is { } fileName)
-            {
-                string path = $@"{_root}\{folder}\{fileName}";
-                if (!_openFiles.TryGetValue(path, out Stream? stream))
-                    _openFiles[path] = stream = source.OpenFile(path);
-
-                return stream;
-            }
+        {
+            string directory = $@"{_root}\{folder}";
+            if (source.ListFiles(directory) is { } files && FindContainerFile(files, name) is { } fileName)
+                return $@"{directory}\{fileName}";
+        }
 
         throw new DedupFormatException($"Data Deduplication {name.Kind} container {name.FileName} is missing.");
     }
@@ -205,15 +227,6 @@ internal sealed class DedupChunkStore(Guid id, IDedupSource source, bool verify)
         }
 
         return newest;
-    }
-
-    /// <summary>The file names in a folder of the store; empty when the folder does not exist.</summary>
-    private IReadOnlyList<string> Listing(string folder)
-    {
-        if (!_listings.TryGetValue(folder, out IReadOnlyList<string>? names))
-            _listings[folder] = names = source.ListFiles($@"{_root}\{folder}") ?? [];
-
-        return names;
     }
 
     private static byte[] ReadAt(Stream stream, long offset, int count)
