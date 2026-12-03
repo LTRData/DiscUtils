@@ -1706,7 +1706,18 @@ internal class File
         public override async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
         {
             AssertWritable();
-            await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+            if (count < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (count == 0)
+            {
+                return;
+            }
+
+            PrepareWrite(count, cancellationToken);
+            await _wrapped.ClearAsync(count, cancellationToken).ConfigureAwait(false);
         }
 
         private SparseStream CheckedStream

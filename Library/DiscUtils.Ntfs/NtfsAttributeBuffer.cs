@@ -107,20 +107,10 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = extentBuffer.Read(pos + numRead, buffer, offset + numRead, toRead - numRead);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            _attribute.RawBuffer.ReadExactly(pos, buffer, offset, toRead);
         }
-
         return totalToRead;
     }
 
@@ -157,20 +147,10 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = await extentBuffer.ReadAsync(pos + numRead, buffer[numRead..toRead], cancellationToken).ConfigureAwait(false);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            await _attribute.RawBuffer.ReadExactlyAsync(pos, buffer[..toRead], cancellationToken).ConfigureAwait(false);
         }
-
         return totalToRead;
     }
 
@@ -205,20 +185,10 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
             toRead = (int)(record.InitializedDataLength - pos);
         }
 
-        var numRead = 0;
-        while (numRead < toRead)
+        if (toRead != 0)
         {
-            var extentBuffer = _attribute.RawBuffer;
-
-            var justRead = extentBuffer.Read(pos + numRead, buffer[numRead..toRead]);
-            if (justRead == 0)
-            {
-                break;
-            }
-
-            numRead += justRead;
+            _attribute.RawBuffer.ReadExactly(pos, buffer[..toRead]);
         }
-
         return totalToRead;
     }
 
@@ -340,7 +310,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
         }
     }
 
-    public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
+    public override async ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
         if (!CanWrite)
         {
@@ -351,13 +321,18 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer
         {
             throw new ArgumentOutOfRangeException(nameof(count));
         }
-        if (cancellationToken.IsCancellationRequested)
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0)
         {
-            return new(Task.FromCanceled(cancellationToken));
+            return;
         }
 
-        Clear(pos, count);
-        return default;
+        var record = _attribute.PrimaryRecord;
+        await _attribute.RawBuffer.ClearAsync(pos, count, cancellationToken).ConfigureAwait(false);
+        if (!record.IsNonResident)
+        {
+            _file.MarkMftRecordDirty();
+        }
     }
 
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)

@@ -53,9 +53,10 @@ public class AllocationOwnershipTest
     [InlineData(true, 0)]
     [InlineData(true, 1)]
     [InlineData(true, 2)]
-    public async Task OpaqueReservationWriteRetiresMount(bool asyncIo, int acceptance)
+    [InlineData(true, 1, true)]
+    public async Task OpaqueReservationWriteRetiresMount(bool asyncIo, int acceptance, bool publicIo = false)
     {
-        using var v = new Volume();
+        using var v = new Volume(publicIo: publicIo);
         long used = v.Fs.UsedSpace;
         v.Disk.BeforeWrite = (pos, bytes) =>
         {
@@ -160,11 +161,12 @@ public class AllocationOwnershipTest
     [Theory]
     [InlineData(false, 1)]
     [InlineData(true, 3)]
-    public async Task AcceptedMappedReleaseRetiresMount(bool asyncIo, int failOnRelease)
+    [InlineData(true, 1, true)]
+    public async Task AcceptedMappedReleaseRetiresMount(bool asyncIo, int failOnRelease, bool publicIo = false)
     {
-        using var v = new Volume();
+        using var v = new Volume(publicIo: publicIo);
         foreach (int i in new[] { 0, 2, 4 }) await v.Write(asyncIo, i * Cluster, Block);
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         var mapped = v.Attr.GetClusters().SelectMany(r => Enumerable.Range((int)r.Offset, (int)r.Count)).ToArray();
         Assert.Equal(3, mapped.Length);
         var used = v.Fs.UsedSpace;
@@ -176,7 +178,12 @@ public class AllocationOwnershipTest
         };
         async Task Release()
         {
-            if (asyncIo) await v.Attr.RawBuffer.ClearAsync(0, 5 * Cluster, default);
+            if (publicIo)
+            {
+                v.Handle.Position = 0;
+                await v.Handle.ClearAsync(5 * Cluster, default);
+            }
+            else if (asyncIo) await v.Attr.RawBuffer.ClearAsync(0, 5 * Cluster, default);
             else v.Attr.RawBuffer.Clear(0, 5 * Cluster);
         }
         Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(Release));
@@ -223,11 +230,12 @@ public class AllocationOwnershipTest
     [InlineData(false, 113, 137)]
     [InlineData(true, 0, 4096)]
     [InlineData(true, 113, 137)]
-    public async Task PrivateHoleFailurePreservesZerosAndCanRetry(bool asyncIo, int offset, int accepted)
+    [InlineData(true, 17, 137, true)]
+    public async Task PrivateHoleFailurePreservesZerosAndCanRetry(bool asyncIo, int offset, int accepted, bool publicIo = false)
     {
-        using var v = new Volume();
+        using var v = new Volume(publicIo: publicIo);
         await v.Write(asyncIo, Length - Cluster, Block);
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         long used = v.Fs.UsedSpace;
         var bitmap = v.BitmapBytes();
         var expected = new byte[Length];
@@ -249,7 +257,7 @@ public class AllocationOwnershipTest
         Assert.True(address >= 0);
         Assert.Equal(bitmap, v.BitmapBytes());
         CheckSparse(v.Fs, used, 1, Length, expected);
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         using (var snapshot = v.Snapshot())
         {
             Assert.False(snapshot.IsClusterInUse(address / Cluster));
@@ -257,7 +265,7 @@ public class AllocationOwnershipTest
             CheckSparse(snapshot, used, 1, Length, expected);
         }
         await v.Write(asyncIo, offset, payload);
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         payload.CopyTo(expected, offset);
         using var retry = v.Snapshot();
         CheckSparse(retry, used + Cluster, 2, Length, expected);
@@ -266,11 +274,12 @@ public class AllocationOwnershipTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task EncodedOverwriteWithUncertainPayloadRetiresMount(bool asyncIo)
+    [InlineData(true, true)]
+    public async Task EncodedOverwriteWithUncertainPayloadRetiresMount(bool asyncIo, bool publicIo = false)
     {
-        using var v = new Volume(compressed: true);
+        using var v = new Volume(compressed: true, publicIo: publicIo);
         await v.Write(asyncIo, 0, Enumerable.Repeat((byte)0x41, Length).ToArray());
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         var address = v.Attr.OffsetToAbsolutePos(0);
         var used = v.Fs.UsedSpace;
         v.Disk.BeforeWrite = (pos, bytes) =>
@@ -642,9 +651,11 @@ public class AllocationOwnershipTest
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task NamedStreamGapPublishesOnlyCompletedZeroGroups(bool asyncIo, bool cancel)
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    public async Task NamedStreamGapPublishesOnlyCompletedZeroGroups(bool asyncIo, bool cancel, bool publicIo = false)
     {
-        using var v = new Volume();
+        using var v = new Volume(publicIo: publicIo);
         const string path = "sample:metadata";
         using var handle = v.Fs.OpenFile(path, FileMode.Create);
         handle.SetLength(50 * Cluster);
@@ -656,7 +667,7 @@ public class AllocationOwnershipTest
                 marker.CopyTo(v.Image.GetBuffer(), checked((int)((run.Offset + i) * Cluster)));
         var original = new byte[] { 49, 50, 51 };
         raw.Write(0, original);
-        handle.Flush();
+        await handle.FlushAsync();
         using var source = new CancellationTokenSource();
         int groups = 0;
         v.Disk.BeforeWrite = (_, bytes) =>
@@ -668,21 +679,27 @@ public class AllocationOwnershipTest
         };
         async Task Extend()
         {
-            if (asyncIo) await raw.WriteAsync(49 * Cluster + 11, original, source.Token);
+            if (publicIo)
+            {
+                handle.Position = 49 * Cluster + 11;
+                await handle.WriteAsync(original.AsMemory(), source.Token);
+            }
+            else if (asyncIo) await raw.WriteAsync(49 * Cluster + 11, original, source.Token);
             else raw.Write(49 * Cluster + 11, original);
         }
         if (cancel)
             Assert.Equal(source.Token, (await Assert.ThrowsAnyAsync<OperationCanceledException>(Extend)).CancellationToken);
         else Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(Extend));
+        if (publicIo) Assert.Equal(49 * Cluster + 11, handle.Position);
         v.Disk.BeforeWrite = null;
         Assert.Equal(17 * Cluster, attr.PrimaryRecord.InitializedDataLength);
         var expected = new byte[50 * Cluster];
         original.CopyTo(expected, 0);
-        handle.Flush();
+        await handle.FlushAsync();
         using (var copy = v.Snapshot()) Assert.Equal(expected, copy.ReadAllBytes(path));
         raw.Write(49 * Cluster + 11, original);
         original.CopyTo(expected, 49 * Cluster + 11);
-        handle.Flush();
+        await handle.FlushAsync();
         using var retry = v.Snapshot();
         Assert.Equal(expected, retry.ReadAllBytes(path));
     }
@@ -716,11 +733,12 @@ public class AllocationOwnershipTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PrivatePayloadAndCompensationErrorsAreBothRetained(bool asyncIo)
+    [InlineData(true, true)]
+    public async Task PrivatePayloadAndCompensationErrorsAreBothRetained(bool asyncIo, bool publicIo = false)
     {
-        using var v = new Volume();
+        using var v = new Volume(publicIo: publicIo);
         v.Attr.RawBuffer.Clear(0, Length);
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         var payloadError = new IOException("private payload");
         bool submitted = false;
         v.Disk.BeforeWrite = (pos, bytes) =>
@@ -741,10 +759,12 @@ public class AllocationOwnershipTest
         v.AssertRetired(rejected);
     }
 
-    [Fact]
-    public async Task CompressionCancellationCompletesOneDestructiveUnitBeforeStopping()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompressionCancellationCompletesOneDestructiveUnitBeforeStopping(bool publicIo = false)
     {
-        using var v = new Volume(compressed: true);
+        using var v = new Volume(compressed: true, publicIo: publicIo);
         v.Handle.SetLength(2 * Length);
         var raw = UnitPayload(16, 77);
         var before = raw.Concat(raw).ToArray();
@@ -756,12 +776,15 @@ public class AllocationOwnershipTest
         {
             if (!v.IsBitmap(pos, bytes.Length) && ++payloads == 1) cancel.Cancel();
         };
+        v.Handle.Position = 0;
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => v.Attr.RawBuffer.WriteAsync(0, encoded.Concat(encoded).ToArray(), cancel.Token).AsTask());
+            () => publicIo ? v.Handle.WriteAsync(encoded.Concat(encoded).ToArray().AsMemory(), cancel.Token).AsTask()
+                  : v.Attr.RawBuffer.WriteAsync(0, encoded.Concat(encoded).ToArray(), cancel.Token).AsTask());
         Assert.Equal(cancel.Token, error.CancellationToken);
+        if (publicIo) Assert.Equal(0, v.Handle.Position);
         Assert.Equal(1, payloads);
         v.Disk.BeforeWrite = null;
-        v.Handle.Flush();
+        await v.Handle.FlushAsync();
         using var copy = v.Snapshot();
         Assert.Equal(encoded.Concat(raw), copy.ReadAllBytes("sample"));
         Assert.Equal(19, copy.GetAllocatedClustersCount("sample"));
@@ -794,12 +817,13 @@ public class AllocationOwnershipTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CompressionTransitionsReuseStorageAtFullCapacity(bool asyncIo)
+    [InlineData(true, true)]
+    public async Task CompressionTransitionsReuseStorageAtFullCapacity(bool asyncIo, bool publicIo = false)
     {
         foreach (int original in new[] { 0, 2, 6, 16 })
         foreach (int target in new[] { 0, 2, 6, 16 })
         {
-            using var v = new Volume(compressed: true);
+            using var v = new Volume(compressed: true, publicIo: publicIo);
             var before = UnitPayload(original, 41);
             var after = UnitPayload(target, 97);
             await v.Write(asyncIo, 0, before);
@@ -815,14 +839,14 @@ public class AllocationOwnershipTest
                 await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, after));
                 Assert.Equal(oldCount, CheckUnit(v.Fs, before));
                 Assert.Equal(0, v.Fs.AvailableSpace);
-                v.Handle.Flush();
+                await v.Handle.FlushAsync();
                 using (var unchanged = v.Snapshot()) Assert.Equal(oldCount, CheckUnit(unchanged, before));
                 filler.SetLength(filler.Length - (targetCount - oldCount) * Cluster);
             }
             await v.Write(asyncIo, 0, after);
             Assert.Equal(targetCount, CheckUnit(v.Fs, after));
             Assert.Equal(Math.Max(0, oldCount - targetCount) * Cluster, v.Fs.AvailableSpace);
-            v.Handle.Flush();
+            await v.Handle.FlushAsync();
             using var copy = v.Snapshot();
             Assert.Equal(targetCount, CheckUnit(copy, after));
         }
@@ -1021,8 +1045,11 @@ public class AllocationOwnershipTest
         private readonly int _bitmapStart;
         private readonly int _bitmapSize;
 
-        internal Volume(bool compressed = false, bool large = false)
+        private readonly bool _publicIo;
+
+        internal Volume(bool compressed = false, bool large = false, bool publicIo = false)
         {
+            _publicIo = publicIo;
             Disk = new Device(Image);
             int size = (large ? 64 : 16) << 20;
             Image.SetLength(size);
@@ -1044,7 +1071,21 @@ public class AllocationOwnershipTest
         internal NtfsFileSystem Snapshot() => NtfsTestVolume.RemountReadOnly(Image);
         internal async Task Write(bool asyncIo, long pos, byte[] data)
         {
-            if (asyncIo) await Attr.RawBuffer.WriteAsync(pos, data.AsMemory(), default);
+            if (_publicIo)
+            {
+                Handle.Position = pos;
+                try
+                {
+                    await Handle.WriteAsync(data.AsMemory());
+                }
+                catch when (!File.State.IsFaulted)
+                {
+                    Assert.Equal(pos, Handle.Position);
+                    throw;
+                }
+                Assert.Equal(pos + data.Length, Handle.Position);
+            }
+            else if (asyncIo) await Attr.RawBuffer.WriteAsync(pos, data.AsMemory(), default);
             else Attr.RawBuffer.Write(pos, data, 0, data.Length);
         }
         internal Exception? RejectionCause() => Assert.Throws<IOException>(() => Fs.UsedSpace).InnerException!.InnerException;

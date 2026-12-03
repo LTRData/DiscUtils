@@ -610,6 +610,8 @@ internal sealed class RawClusterStream : ClusterStream
         var totalRead = 0;
         while (totalRead < count)
         {
+            _context.State.ThrowIfFaulted();
+            cancellationToken.ThrowIfCancellationRequested();
             var focusVcn = startVcn + totalRead;
 
             runIdx = _cookedRuns.FindDataRun(focusVcn, runIdx);

@@ -399,7 +399,21 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
         AssertWritable();
-        await base.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0)
+        {
+            return;
+        }
+
+        using (NtfsTransaction.Begin(_file.Context))
+        {
+            _isDirty = true;
+            await BaseStream.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private void AssertReadable()

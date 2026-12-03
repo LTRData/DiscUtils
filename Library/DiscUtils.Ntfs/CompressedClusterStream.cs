@@ -145,6 +145,8 @@ internal sealed class CompressedClusterStream : ClusterStream
         var totalRead = 0;
         while (totalRead < count)
         {
+            _context.State.ThrowIfFaulted();
+            cancellationToken.ThrowIfCancellationRequested();
             var focusVcn = startVcn + totalRead;
             await LoadCacheAsync(focusVcn, cancellationToken).ConfigureAwait(false);
 
