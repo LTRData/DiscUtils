@@ -187,7 +187,7 @@ public class ReFsFeatureFixtureTest
         using (disk)
         {
             var report = fs.Validate();
-#if NET7_0_OR_GREATER
+#if !NET46
             Assert.True(report.IsValid, string.Join("; ", report.Issues.Select(i => i.Location + ": " + i.Message)));
 #else
             Assert.False(report.IsValid, "Zstd compression is not supported on this platform; validation should fail.");
