@@ -191,8 +191,12 @@ public class WofChunkTest
         fs.WriteAllBytes("sample", []);
         fs.SetAttributes("sample", fs.GetAttributes("sample") | FileAttributes.SparseFile);
         var literal = Enumerable.Repeat((byte)77, Chunk).ToArray();
-        using (var file = fs.OpenFile("sample", FileMode.Open)) file.SetLength(Chunk + 1000);
-        fs.WriteAllBytes("sample:WofCompressedData", Pack(literal, fail ? new byte[3] : EncodedA(1000)));
+        // Let CopyTo write a decoded prefix before it reaches the damaged final chunk.
+        int validChunks = fail ? 64 : 1;
+        using (var file = fs.OpenFile("sample", FileMode.Open)) file.SetLength(validChunks * Chunk + 1000);
+        var packed = Pack(new[] { literal }.Concat(Enumerable.Repeat(EncodedA(Chunk), validChunks - 1))
+            .Concat(new[] { fail ? new byte[3] : EncodedA(1000) }).ToArray());
+        fs.WriteAllBytes("sample:WofCompressedData", packed);
         byte[] provider = new byte[16];
         provider[0] = provider[8] = 1;
         provider[4] = 2;
@@ -202,7 +206,7 @@ public class WofChunkTest
         long initialized = primary.PrimaryRecord.InitializedDataLength;
         using (var view = fs.OpenFile("sample", FileMode.Open, FileAccess.Read))
         {
-            view.Position = Chunk - 1;
+            view.Position = validChunks * Chunk - 1;
             var bytes = new byte[3];
             if (fail)
                 await Assert.ThrowsAsync<InvalidDataException>(() => view.ReadAsync(bytes.AsMemory()).AsTask());
@@ -221,6 +225,20 @@ public class WofChunkTest
         {
             Assert.Throws<InvalidDataException>(() => fs.OpenFile("sample", FileMode.Open, FileAccess.ReadWrite));
             Assert.NotNull(owner.GetAttribute(AttributeType.Data, "WofCompressedData"));
+            Assert.InRange(primary.PrimaryRecord.InitializedDataLength, 1, (long)validChunks * Chunk);
+            owner.UpdateRecordInMft();
+            fs.Dispose();
+            Assert.True(image.CanRead);
+            using var cold = NtfsTestVolume.RemountReadOnly(image);
+            var reparse = cold.GetReparsePoint("sample");
+            Assert.Equal(unchecked((int)Wof.ReparsePointTagWofCompressed), reparse.Tag);
+            Assert.Equal(provider, reparse.Content);
+            Assert.Equal(packed, cold.ReadAllBytes("sample:WofCompressedData"));
+            using var selected = cold.OpenFile("sample", FileMode.Open, FileAccess.Read);
+            Assert.Equal(validChunks * Chunk + 1000L, selected.Length);
+            selected.Position = validChunks * Chunk - 1;
+            Assert.Equal((int)'A', selected.ReadByte());
+            await Assert.ThrowsAsync<InvalidDataException>(() => selected.ReadAsync(new byte[1].AsMemory()).AsTask());
             return;
         }
 
