@@ -15,6 +15,10 @@ on:
           - macos-26
           - macos-15-intel
           - macos-26-intel
+      diagnostics:
+        description: Collect detailed VSTest logs in public artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,42 +30,83 @@ concurrency:
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_NOLOGO: true
+  VSTEST_CONNECTION_TIMEOUT: '300'
+  CI_VSTEST_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics }}
 
 jobs:
   build-test-macos:
     name: Build and Test (${{ inputs.runner || 'macos-15' }})
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 60
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 50
-        lfs: 'true'
-    - run: git fetch --tags
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+          lfs: true
+          persist-credentials: false
+      - run: git fetch --tags
 
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v5
-      with:
-        dotnet-version: |
-          10.0.x
-          11.0.x
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
-    - name: Restore dependencies
-      run: dotnet restore
+      - name: Runner and .NET environment
+        run: |
+          Write-Host "$env:RUNNER_OS $env:RUNNER_ARCH ($env:ImageOS $env:ImageVersion)"
+          dotnet --info
 
-    - name: Build
-      run: dotnet build -c Release --no-restore
+      - name: Restore dependencies
+        timeout-minutes: 15
+        run: dotnet restore DiscUtils.slnx
 
-    - name: Verify package READMEs
-      shell: pwsh
-      run: ./tools/Verify-PackageReadmes.ps1
+      - name: Build
+        id: build
+        timeout-minutes: 20
+        run: dotnet build DiscUtils.slnx -c Release --no-restore
 
-    - name: Test (.NET 10)
-      timeout-minutes: 30
-      run: |
-        dotnet test Tests/LibraryTests/LibraryTests.csproj -c Release --no-restore -f net10.0 --logger "console;verbosity=detailed" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type full
-        dotnet test Tests/RegistrationTests/RegistrationTests.csproj -c Release --no-restore -f net10.0 --logger "console;verbosity=detailed" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type full
+      - name: Verify package READMEs
+        timeout-minutes: 5
+        run: ./tools/Verify-PackageReadmes.ps1
 
-    - name: Test (.NET 11)
-      timeout-minutes: 30
-      run: dotnet test -c Release --no-restore -f net11.0 --logger "console;verbosity=detailed" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type full
+      - name: Test (net10.0)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: ./tools/Invoke-CiTests.ps1 -Framework net10.0
+
+      - name: Test (net11.0)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: ./tools/Invoke-CiTests.ps1 -Framework net11.0
+
+      - name: Summarize and verify test results
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./tools/Invoke-CiTests.ps1 -Summary
+
+      - name: Upload test results
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/**/*.trx
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload available test diagnostics
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-diagnostics-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            TestResults/**/Sequence*.xml
+            TestResults/**/*.dmp
+            TestResults/**/*.dump
+            TestResults/**/vstest*.log
+          if-no-files-found: ignore
+          retention-days: 2
