@@ -304,27 +304,24 @@ internal sealed class RedoOverlay
 
     /// <summary>
     ///     A top-level UpdateRow overwrites part of the stored row in place: v1 at the byte offset in v2 (a u32, 0 when absent), the row keeping its length.
-    ///     Windows refuses an offset + length beyond the stored row, and copies the bytes at the offset. Without a stored row to patch
-    ///     (the base read failed or the row is new to this reader) the value is kept whole, as before.
+    ///     An update requires its base even at offset zero, since untouched trailing bytes belong to that base.
     /// </summary>
     private void ApplyTopLevelUpdate(RedoRecord record, ulong objectId, BaseRowReader readBase)
     {
         var key = ResolveNameKey(objectId, record.Values[0].ToArray(), readBase);
         var update = record.Values[1].ToArray();
-        var offset = record.Values.Count >= 3 && record.Values[2].Length == 4 ? record.Values[2].Span.U32(0) : 0;
+        if (record.Values.Count >= 3 && record.Values[2].Length != 4)
+            throw new ReFsFormatException($"Redo UpdateRow at 0x{record.EntryLsn:X} has an invalid offset field.");
+        var offset = record.Values.Count >= 3 ? record.Values[2].Span.U32(0) : 0;
 
-        var replayed = _tables.TryGetValue(objectId, out var table) && table.TryGet(key, out var row) ? row : null;
-        var stored = replayed is not null ? replayed.Value : readBase(objectId, key);
+        OverlayRow? replayed = null;
+        var stored = _tables.TryGetValue(objectId, out var table) && table.TryGet(key, out replayed)
+            ? replayed?.Value
+            : readBase(objectId, key);
 
         if (stored is null)
         {
-            if (offset != 0)
-            {
-                throw new NotSupportedException($"Redo UpdateRow at 0x{record.EntryLsn:X} writes at offset {offset} of a row of object 0x{objectId:X} that does not exist.");
-            }
-
-            Table(objectId).Set(key, new OverlayRow(update, null));
-            return;
+            throw new NotSupportedException($"Redo UpdateRow at 0x{record.EntryLsn:X} needs the base row of object 0x{objectId:X}.");
         }
 
         if (offset + (ulong)update.Length > (ulong)stored.Length)
