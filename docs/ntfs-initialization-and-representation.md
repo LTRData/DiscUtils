@@ -55,9 +55,9 @@ The storage requirement for a transition with old and target stored counts *O* a
 
 An outstanding storage call, synchronous allocation scan, metadata recursion, or necessary compensation has no elapsed-time bound. Bitmap edits can require a full volume-cluster read-modify-write. Physical release establishes live ownership ordering. A pre-publication snapshot can still contain an older file record referencing released storage. Ordinary flush, MFT mirror eligibility and journal durability retain their established semantics. [Allocation and bitmap bounds](ntfs-allocation-ownership.md) · [Fault containment](ntfs-structural-fault-containment.md)
 
-## G5 prerequisites
+## Public asynchronous operations
 
-The direct memory-based nonresident read, write, short write, capacity and clear paths have cooperative progress rules. General stream forwarding must still preserve derived span/array dispatch, handler access checks, cancellation token identity, and cursor advancement only after successful completion. The logical attribute's specialized async clear and the shared stream's memory methods still use compatibility fallbacks. Internal attribute and bitmap users need the same audit as ordinary file handles. Public dirty flags and F21 retry must continue to represent completed metadata work even when a lower layer throws. G5 covers these adapter decisions. G6 covers shared-buffer flush semantics. [Stream adapter](../Library/DiscUtils.Streams/Buffer/BufferStream.cs) · [Operation entry and publication](ntfs-operation-context-and-flush.md)
+The built-in stream adapter now reaches the current attribute representation for asynchronous reads, writes and clears. Completed groups can survive a failed public mutation while the adapter cursor stays at the original position. Large sparse initialization uses checked 64-bit prefix arithmetic and can skip an entire logical hole. [Forwarding contract and G6 considerations](ntfs-asynchronous-forwarding.md) · [Sparse gap tests](../Tests/LibraryTests/Ntfs/SparseAllocationTest.cs)
 
 ## Measured costs
 

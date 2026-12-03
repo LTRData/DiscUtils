@@ -22,7 +22,7 @@ Both NTFS file wrappers validate access before write preparation. The inner wrap
 
 Array ranges are checked without signed addition overflow. The outer array write checks for disposal before validating the slice. The inherited array read validates its slice first. Negative clear counts are rejected before allocation. The default `SparseStream` and `Buffer` memory operations honor pre-cancellation and otherwise call the existing synchronous span overrides inline. Nonempty generic async clear continues to use virtual asynchronous write with zero-filled data. [Fallback tests](../Tests/LibraryTests/Streams/AsyncFallbackTest.cs)
 
-Logical and raw attribute buffers check pre-cancellation at entry. The nonresident buffer records each completed initialization group and protects the handoff of reserved storage. G5 covers public asynchronous forwarding and specialized sparse clear. G6 covers shared buffer flush. [Initialization and representation](ntfs-initialization-and-representation.md)
+Logical and raw attribute buffers check pre-cancellation at entry. The nonresident buffer records each completed initialization group and protects the handoff of reserved storage. Public built-in file operations forward asynchronous payloads and specialized clear through the same scope. Shared buffer flush remains scheduled for G6. [Forwarding and compatibility](ntfs-asynchronous-forwarding.md) [Initialization and representation](ntfs-initialization-and-representation.md)
 
 ## When does FlushAsync publish metadata?
 
