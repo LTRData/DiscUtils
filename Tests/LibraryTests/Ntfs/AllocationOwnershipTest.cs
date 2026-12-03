@@ -1129,7 +1129,7 @@ public class AllocationOwnershipTest
         }
     }
 
-    private sealed class Device(MemoryStream image) : WrappingMappedStream<MemoryStream>(image, Ownership.None, null)
+    internal sealed class Device(MemoryStream image) : WrappingMappedStream<MemoryStream>(image, Ownership.None, null)
     {
         internal delegate void WriteProbe(long position, ReadOnlySpan<byte> proposed);
         internal WriteProbe? BeforeWrite;
