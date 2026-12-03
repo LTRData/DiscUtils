@@ -441,7 +441,8 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
             return Math.Min(count, _attribute.CompressionUnitSize - (int)(vcn % _attribute.CompressionUnitSize));
 
         // Preserve the bulk overwrite path. Progress beyond VDL follows physical runs.
-        if (!clearing && vcn * _bytesPerCluster + remaining <= PrimaryAttributeRecord.InitializedDataLength)
+        if ((!clearing || _activeStream is SparseClusterStream) &&
+            vcn * _bytesPerCluster + remaining <= PrimaryAttributeRecord.InitializedDataLength)
             return count;
         count = _rawStream.RunLength(vcn, count, out var stored);
         if (clearing && _activeStream == _rawStream)

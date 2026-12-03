@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils;
+using DiscUtils.Compression;
 using DiscUtils.Ntfs;
 using DiscUtils.Streams;
 
@@ -906,6 +907,73 @@ public class AllocationOwnershipTest
         v.Handle.Flush();
         using var retry = v.Snapshot();
         CheckSparse(retry, v.Fs.UsedSpace, 16, Length, data);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task CompressionPreparationFailureKeepsOriginalUnit(bool asyncIo, bool warm)
+    {
+        using var v = new Volume(compressed: true);
+        var original = UnitPayload(2, 33);
+        await v.Write(asyncIo, 0, original);
+        v.Handle.Flush();
+        if (warm) Assert.Equal(3, CheckUnit(v.Fs, original));
+        var codec = v.Fs.NtfsOptions.Compressor;
+        v.Fs.NtfsOptions.Compressor = new FailingCodec();
+        var bitmap = v.BitmapBytes();
+        int calls = v.Disk.Mutations;
+        await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, Cluster, Block));
+        v.Fs.NtfsOptions.Compressor = codec;
+        Assert.Equal(calls, v.Disk.Mutations);
+        Assert.Equal(bitmap, v.BitmapBytes());
+        Assert.Equal(3, CheckUnit(v.Fs, original));
+        await v.Write(asyncIo, Cluster, Block);
+        Block.CopyTo(original, Cluster);
+        v.Handle.Flush();
+        using var copy = v.Snapshot();
+        Assert.Equal(original, copy.ReadAllBytes("sample"));
+    }
+
+    private sealed class FailingCodec : IBlockCompressor
+    {
+        public int BlockSize { get; set; }
+        public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int size)
+        {
+            destination[0] = 9;
+            size = 0;
+            return false;
+        }
+        public CompressionResult TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int size)
+        {
+            size = destination.Length + 1;
+            return CompressionResult.Compressed;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task IncompleteChangeOfStoredEncodingRetiresMount(bool asyncIo, bool growing)
+    {
+        using var v = new Volume(compressed: true);
+        var original = UnitPayload(growing ? 2 : 16, 11);
+        await v.Write(asyncIo, 0, original);
+        v.Handle.Flush();
+        long first = v.Attr.OffsetToAbsolutePos(0);
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            // Growth has handed off its extra suffix. Shrink has submitted the new encoded prefix.
+            if (growing ? pos == first : v.IsBitmap(pos, bytes.Length))
+                v.Disk.FailAfter(bytes, Math.Min(bytes.Length, 17));
+        };
+        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(
+            () => v.Write(asyncIo, 0, UnitPayload(growing ? 16 : 2, 97))));
+        v.AssertRetired(v.Disk.Error);
     }
 
     private static SparseStream FragmentFreeSpace(Volume v)

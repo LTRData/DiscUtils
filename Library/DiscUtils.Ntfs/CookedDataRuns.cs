@@ -93,14 +93,20 @@ public class CookedDataRuns
                 throw new IOException("Looking for VCN outside of data runs");
             }
 
-            for (var i = startIdx; i < numRuns; ++i)
+            // Callers walking forward usually want the current or next run. An
+            // independent progress boundary can start anywhere in a fragmented file.
+            int low = startIdx, high = numRuns - 1;
+            if (low > high) throw new IOException("Looking for VCN outside of data runs");
+            if (low == high || _runs[low + 1].StartVcn > vcn) return low;
+            ++low;
+            if (_runs[low + 1].StartVcn > vcn) return low;
+            while (high - low > 1)
             {
-                run = _runs[i];
-                if (run.StartVcn + run.Length > vcn)
-                {
-                    return i;
-                }
+                int mid = low + (high - low) / 2;
+                if (_runs[mid].StartVcn <= vcn) low = mid;
+                else high = mid;
             }
+            return low;
         }
 
         throw new IOException("Looking for VCN outside of data runs");
@@ -270,10 +276,15 @@ public class CookedDataRuns
     /// <param name="index">The first run to be truncated.</param>
     internal void TruncateAt(int index)
     {
-        while (index < _runs.Count)
+        for (int i = _runs.Count - 1; i >= index; --i)
         {
-            _runs[index].AttributeExtent.RemoveRun(_runs[index].DataRun);
-            _runs.RemoveAt(index);
+            var run = _runs[i];
+            var extentRuns = run.AttributeExtent.DataRuns;
+            int last = extentRuns.Count - 1;
+            if (last < 0 || extentRuns[last] != run.DataRun)
+                throw new IOException("Missing extent mapping during tail truncation");
+            extentRuns.RemoveAt(last);
+            _runs.RemoveAt(i);
         }
     }
 
