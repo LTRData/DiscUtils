@@ -56,6 +56,28 @@ public class DatasetCompareTest
         Assert.Empty(failures);
     }
 
+    [Fact]
+    public void MixedSeparatorsAndRootPrefixesShareOneOrdinalKey()
+    {
+        using var fs = Volume();
+        fs.CreateDirectory("System Volume Information");
+        var entries = Manifest();
+        entries[2]["path"] = "/D/INNER.TXT";
+        var failures = new List<string>();
+        DatasetCompare.Compare("fat", fs, entries, true, failures);
+        Assert.Empty(failures);
+
+        entries.Add(Entry(@"D\INNER.TXT", Inner));
+        DatasetCompare.Compare("fat", fs, entries, false, failures);
+        Assert.Contains(@"fat: 'D\INNER.TXT' listed twice in the Windows manifest", failures);
+        failures.Clear();
+
+        entries.RemoveAt(entries.Count - 1);
+        entries[2]["path"] = "D/inner.txt";
+        DatasetCompare.Compare("fat", fs, entries, false, failures, p => p == @"D\INNER.TXT");
+        Assert.Equal(new[] { @"fat: 'D\inner.txt' is missing from the listing" }, failures);
+    }
+
     private static FatFileSystem Volume()
     {
         var fs = FatFileSystem.FormatFloppy(new MemoryStream(), FloppyDiskType.HighDensity, "LAB");

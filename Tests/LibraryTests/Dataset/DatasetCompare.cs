@@ -18,13 +18,15 @@ internal static class DatasetCompare
     public const uint NameSurrogateTag = 0x20000000;
     public const uint DedupTag = 0x80000013;
 
+    private static string ComparisonKey(string path) => path.Replace('/', '\\').TrimStart('\\');
+
     /// <summary>
     ///     Every name the file system lists (path without a leading '\', is a directory), walked from the root without entering reparse points
     ///     and leaving out the root's System Volume Information (the manifests leave it out). A name listed twice is a failure.
     /// </summary>
-    public static Dictionary<string, bool> Walk(DiscFileSystem fs, string image, List<string> failures)
+    private static Dictionary<string, (string ListedPath, bool IsDirectory)> Walk(DiscFileSystem fs, string image, List<string> failures)
     {
-        var found = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var found = new Dictionary<string, (string, bool)>(StringComparer.Ordinal);
         var pending = new Stack<string>();
         pending.Push(string.Empty);
 
@@ -34,29 +36,28 @@ internal static class DatasetCompare
 
             foreach (var listedPath in fs.GetFileSystemEntries(directory))
             {
-                var path = listedPath.TrimStart('\\');
-                var name = path.Substring(path.LastIndexOf('\\') + 1);
-
-                if (directory.Length == 0 && name == "System Volume Information")
+                var path = ComparisonKey(listedPath);
+                if (directory.Length == 0 && path == "System Volume Information")
                 {
                     continue;
                 }
 
-                var attributes = fs.GetAttributes(path);
+                var attributes = fs.GetAttributes(listedPath);
                 var isDirectory = (attributes & FileAttributes.Directory) != 0;
 
                 if (!found.ContainsKey(path))
                 {
-                    found.Add(path, isDirectory);
+                    found.Add(path, (listedPath, isDirectory));
                 }
                 else
                 {
                     failures.Add($"{image}: '{path}' listed twice");
+                    continue;
                 }
 
                 if (isDirectory && (attributes & FileAttributes.ReparsePoint) == 0)
                 {
-                    pending.Push(path);
+                    pending.Push(listedPath);
                 }
             }
         }
@@ -74,7 +75,12 @@ internal static class DatasetCompare
         Func<string, bool>? ignoreExtra = null)
     {
         var found = Walk(fs, image, failures);
-        var expected = new HashSet<string>(entries.Select(e => DatasetManifest.Str(e, "path")!), StringComparer.Ordinal);
+        var expected = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            var key = ComparisonKey(DatasetManifest.Str(entry, "path")!);
+            if (!expected.Add(key)) failures.Add($"{image}: '{key}' listed twice in the Windows manifest");
+        }
 
         foreach (var extra in found.Keys.Where(p => !expected.Contains(p) && ignoreExtra?.Invoke(p) != true).Take(10))
         {
@@ -83,18 +89,18 @@ internal static class DatasetCompare
 
         foreach (var entry in entries)
         {
-            var path = DatasetManifest.Str(entry, "path")!;
+            var path = ComparisonKey(DatasetManifest.Str(entry, "path")!);
             var directory = DatasetManifest.Bool(entry, "directory");
 
-            if (!found.TryGetValue(path, out var isDirectory))
+            if (!found.TryGetValue(path, out var listed))
             {
                 failures.Add($"{image}: '{path}' is missing from the listing");
                 continue;
             }
 
-            if (isDirectory != directory)
+            if (listed.IsDirectory != directory)
             {
-                failures.Add($"{image}: '{path}' is a {(isDirectory ? "directory" : "file")}, Windows says otherwise");
+                failures.Add($"{image}: '{path}' is a {(listed.IsDirectory ? "directory" : "file")}, Windows says otherwise");
                 continue;
             }
 
@@ -107,14 +113,15 @@ internal static class DatasetCompare
             {
                 var length = DatasetManifest.Num(entry, "length");
 
-                if (fs.GetFileLength(path) != length)
+                var actualLength = fs.GetFileLength(listed.ListedPath);
+                if (actualLength != length)
                 {
-                    failures.Add($"{image}: '{path}' length {fs.GetFileLength(path)}, Windows {length}");
+                    failures.Add($"{image}: '{path}' length {actualLength}, Windows {length}");
                 }
 
                 if (content)
                 {
-                    using var stream = fs.OpenFile(path, FileMode.Open, FileAccess.Read);
+                    using var stream = fs.OpenFile(listed.ListedPath, FileMode.Open, FileAccess.Read);
 
                     if (!DatasetManifest.Sha256Matches(stream, DatasetManifest.Str(entry, "sha256")))
                     {
