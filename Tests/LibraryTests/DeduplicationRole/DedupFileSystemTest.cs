@@ -161,10 +161,19 @@ public class DedupFileSystemTest
                 Assert.Equal(want, Hash(ntfs.OpenFile(path, FileMode.Open, FileAccess.Read)));
             }
 
+            var optimized = files[0];
+            var logicalHash = Hash(expected.OpenFile(optimized, FileMode.Open, FileAccess.Read));
+            var metadata = ntfs.GetReparsePoint(optimized)!.Content;
+            Assert.Throws<NotSupportedException>(() => ntfs.OpenFile(optimized, FileMode.Create, FileAccess.ReadWrite));
+            Assert.Equal(metadata, ntfs.GetReparsePoint(optimized)!.Content);
+            Assert.Equal(logicalHash, Hash(ntfs.OpenFile(optimized + "::$DATA", FileMode.OpenOrCreate, FileAccess.Read)));
+
             // Turned off, the files read as their stubs through OpenFile, and the reader reads them from the chunk store itself.
             ntfs.NtfsOptions.ReadDeduplicatedFiles = false;
             Assert.NotEqual(Hash(expected.OpenFile(files[0], FileMode.Open, FileAccess.Read)), Hash(ntfs.OpenFile(files[0], FileMode.Open, FileAccess.Read)));
-            Assert.Equal(Hash(expected.OpenFile(files[0], FileMode.Open, FileAccess.Read)), Hash(reader.OpenRead(files[0])));
+            Assert.Equal(logicalHash, Hash(reader.OpenRead(optimized)));
+            Assert.True(reader.IsDeduplicated(optimized + "::$DATA"));
+            Assert.Equal(logicalHash, Hash(reader.OpenRead(optimized + "::$DATA")));
         }
     }
 

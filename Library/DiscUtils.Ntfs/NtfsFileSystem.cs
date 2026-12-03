@@ -365,6 +365,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var origFile = GetFile(sourceEntry.Value.Reference);
+            // CopyFile copies physical attributes and cannot create an independent logical copy of an optimized file.
+            Deduplication.RejectModification(origFile);
 
             var destParentDirEntry = GetDirectoryEntry(Utilities.GetDirectoryFromPath(destinationFile));
             if (destParentDirEntry == null || !destParentDirEntry.Value.IsDirectory)
@@ -486,6 +488,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 continue;
 
             var file = GetFile(entry.Reference) ?? throw new IOException("Invalid directory entry");
+            Deduplication.RejectModification(file);
             var names = GetFileNameEntries(parent, file, entry);
             if (names.Length == 2)
                 pairedNames.Add(names[1].Details);
@@ -533,6 +536,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             if (string.IsNullOrEmpty(attributeName) && attributeType == AttributeType.Data)
             {
+                Deduplication.RejectModification(file);
                 var names = GetFileNameEntries(parentDir, file, dirEntry.Value);
                 UnlinkFile(parentDir, file, names);
             }
@@ -877,6 +881,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var file = GetFile(dirEntry.Reference);
+
+            if (!dirEntry.IsDirectory && (changedAttribs & (FileAttributes.SparseFile | FileAttributes.Compressed)) != 0)
+                Deduplication.RejectModification(file);
 
             if ((changedAttribs & FileAttributes.SparseFile) != 0)
             {
@@ -2033,6 +2040,11 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             var truncate = mode is FileMode.Create or FileMode.Truncate;
+            // Even a read-access Create or Truncate can resize an existing stream. Check before creating an attribute.
+            if (baseFileExists && attributeType == AttributeType.Data && string.IsNullOrEmpty(attributeName)
+                && (truncate || mode == FileMode.Append || ntfsStream == null))
+                Deduplication.RejectModification(file);
+
             if (truncate && _context.ReadOnly)
             {
                 throw new IOException("Cannot truncate a file on a read-only volume");
@@ -2292,6 +2304,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
         var oldFile = GetFile(entry.Reference);
+        Deduplication.RejectModification(oldFile);
         var names = GetFileNameEntries(parent, oldFile, entry);
         UnlinkFile(parent, oldFile, names);
         return names;

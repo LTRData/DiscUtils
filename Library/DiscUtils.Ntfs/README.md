@@ -19,11 +19,23 @@ dotnet add package LTRData.DiscUtils.Ntfs
 | Modify files and directories | Yes, with a writable backing stream |
 | NTFS `$LogFile` journal analysis and recovery | Yes, for supported records and safe recovery states |
 | WOF-compressed files (`compact /exe`: XPRESS 4K/8K/16K, LZX) | Read, decompressed transparently; WIM-backed (WIMBoot) files read as their stubs |
-| Files optimized by Windows Server Data Deduplication | Read from the chunk store transparently (`NtfsOptions.ReadDeduplicatedFiles`, on by default; via `LTRData.DiscUtils.DeduplicationRole`); opened for writing they are stubs |
+| Files optimized by Windows Server Data Deduplication | Transparent read-only access to the unnamed stream through `LTRData.DiscUtils.DeduplicationRole`. Set `NtfsOptions.ReadDeduplicatedFiles` to `false` for raw stub access |
 
 ## Usage notes
 
 Supports alternate data streams, security descriptors, reparse points, hard links and allocation metadata through NTFS-specific APIs. Formatting is available through NtfsFileSystem.Format. Support for these APIs does not imply support for every Windows NTFS feature.
+
+### Files optimized by Data Deduplication
+
+| Operation on an existing optimized file | Default NTFS behavior |
+| --- | --- |
+| Open or open-or-create the unnamed stream for reading | Read reconstructed data |
+| Open the unnamed stream for write or read/write, create, truncate or append | Reject before changing the file |
+| Create a new file at the same name | Report that the file exists |
+| Open a named data stream | Apply ordinary NTFS access and mode rules |
+| Copy an optimized source, overwrite an optimized destination, delete it (including through recursive deletion), or change sparse/compressed representation | Reject while transparent handling is enabled |
+
+`ReadDeduplicatedFiles = false` exposes the physical stub. Raw writes, edits to reparse points, and direct access to the chunk store require the caller to manage consistency. DiscUtils does not implement rehydration, chunk reference-count maintenance or garbage collection. Rename and hard-link APIs use ordinary NTFS namespace semantics. Their interaction with the Windows deduplication service has not been qualified.
 
 ### NTFS journal recovery
 
