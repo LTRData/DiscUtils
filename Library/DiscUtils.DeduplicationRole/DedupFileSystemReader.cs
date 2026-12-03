@@ -1,12 +1,11 @@
 namespace DiscUtils.DeduplicationRole;
 
 /// <summary>
-///     Reads the files of a volume as Windows does with the Data Deduplication filter loaded: a file optimized by the role (reparse tag
-///     <see cref="DedupReader.ReparseTag" />) is read from the volume's chunk store, any other file as the file system gives it. The file system must
-///     expose reparse points (<see cref="IWindowsFileSystem" />: NTFS, ReFS); on any other file system every file is read as stored. When the file system reads deduplicated files by
-///     itself
-///     (<see cref="IDedupAwareFileSystem" />), <see cref="OpenRead" /> returns what it opens. Use one reader per
-///     volume: it keeps the chunk store's container files open until disposed. Not thread-safe.
+///     Opens logical file content on a volume with Windows Data Deduplication. Explicit reconstruction needs
+///     <see cref="IWindowsFileSystem" /> reparse data, the stored stream and access to the volume's chunk-store files.
+///     Without that interface, the reader returns the ordinary filesystem stream. When an <see cref="IDedupAwareFileSystem" /> already reconstructs
+///     optimized files, <see cref="OpenRead" /> uses its stream. Use one reader per volume and serialize access.
+///     This reader keeps the containers it opens until disposal.
 /// </summary>
 public sealed class DedupFileSystemReader : IDisposable
 {

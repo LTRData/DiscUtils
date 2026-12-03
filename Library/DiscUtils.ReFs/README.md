@@ -88,10 +88,6 @@ Microsoft does not publish the ReFS on-disk format. The format knowledge comes f
 
 Data Deduplication support comes from `LTRData.DiscUtils.DeduplicationRole`; its README describes its own sources.
 
-## Extracting to a host directory
+## Command-line access
 
-The `discutils` CLI publishes each completed file separately. Normal extraction requires a new output name. Force permits atomic replacement of a final directory entry. A failed read or cancellation before publication leaves the previous file intact. Earlier completed files and newly created directories remain. File timestamps are set before publication. Directory timestamps and Linux creation times use host defaults.
-
-Windows extraction uses local drive paths, relative directory handles and reparse-point checks. Linux x64 and Arm64 require Landlock ABI 3, `openat2`, `/proc/self/fd` and a destination supporting `O_TMPFILE`. Output directories and files on Linux are created with owner-only permissions. Unsupported hosts, including macOS and Mono, refuse extraction. Native runtime qualification in this stage covers Linux x64. Native Windows and Linux Arm64 qualification is outstanding.
-
-Published-library compatibility covers the library packages. The former public executable type `DiskClone.UnbufferedNativeStream` was replaced by the shared Windows device helper. Consumers of the old executable type require a source change.
+The experimental `DiscUtilsCli` utility can inspect volumes and exercise these readers. Its host extraction requirements and development status are documented in the [utility README](../../Utilities/DiscUtilsCli/README.md). ReFS mount and replay behavior are governed by the library options described above.

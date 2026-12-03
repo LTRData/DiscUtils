@@ -1,15 +1,13 @@
 # LTRData.DiscUtils.DeduplicationRole
 
-Reads files optimized by the **Windows Server Data Deduplication** role from their chunk store, on any DiscUtils file system that exposes
-reparse points (NTFS, ReFS). **Read-only.**
+Reads files optimized by the **Windows Server Data Deduplication** role. NTFS and ReFS provide transparent read access. Explicit reconstruction needs the file’s deduplication reparse data, its stored stream and access to its chunk store. **Read-only.**
 
 Part of the [LTRData DiscUtils fork](https://github.com/LTRData/DiscUtils). Package IDs use `LTRData.DiscUtils`; C# namespaces remain `DiscUtils`.
 
 ## What Data Deduplication does to a file
 
 When the role optimizes a file, Windows moves its data into a chunk store under `System Volume Information\Dedup\ChunkStore\{GUID}.ddp` and
-leaves a sparse stub with a reparse point (tag `IO_REPARSE_TAG_DEDUP`, `0x80000013`). Read without the dedup filter, such a file is all zeros,
-apart from ranges written after the optimization. This library reads the file the way Windows does with the filter loaded.
+leaves a sparse stub with a reparse point (tag `IO_REPARSE_TAG_DEDUP`, `0x80000013`). The stub can contain locally written or recalled data. Its sparse holes read as zeros on raw access. A logical read combines the local ranges with data from the chunk store.
 
 The pinned [Windows fixture dataset](https://github.com/LTRData/Test-Fixtures/tree/52dc653e3c985b43495be41fd823ea47fec600c3) includes independently optimized Server 2025 NTFS and ReFS images. Materialize Git LFS objects with `git lfs pull` and set `DISCUTILS_DATASET` to the checkout's `dataset` directory.
 
@@ -20,7 +18,7 @@ The pinned [Windows fixture dataset](https://github.com/LTRData/Test-Fixtures/tr
 | Reparse data (property blocks `FeRp`/`DdRp`, the short form) | Yes, checked against their CRC-32 |
 | Stream maps, data chunks, the redirection table of moved stream maps | Yes |
 | Chunk compression: none, LZNT1, XPRESS, XPRESS Huffman | Yes, with the DiscUtils decoders |
-| Data written after the optimization (the stub's own ranges) | Yes: the blocks the recall bitmap marks, else the stub's `SparseStream.Extents`; bytes past the deduplicated size from the stub |
+| Locally stored and recalled data | Yes: the blocks the recall bitmap marks, else the stub's `SparseStream.Extents`; bytes past the deduplicated size from the stub |
 | Verification of chunk hashes (SHA-512) and record checksums (CRC-64) | Yes, can be turned off |
 | Recall bitmap (`RbRp`, partly recalled files; bitmap type 0) | Yes: one bit per 2^`RbRp[1]` bytes (4 KiB on the lab image), checked against its CRC-32. Refused: bitmap pages on disk (depth 1, 2), the volume-default block size (shift 0), the legacy form, bitmap type 1 |
 | Optimizing files, writing to the chunk store, garbage collection | No |
@@ -29,10 +27,10 @@ The pinned [Windows fixture dataset](https://github.com/LTRData/Test-Fixtures/tr
 
 **NTFS and ReFS read optimized files by themselves**: `NtfsFileSystem` and `ReFsFileSystem` use this library when a deduplicated file is
 opened for reading (`NtfsOptions.ReadDeduplicatedFiles` and `ReFsFileSystemOptions.ReadDeduplicatedFiles`, both on by default). With the
-option off they return the stub, holding only the ranges written since the optimization. Both implement `IDedupAwareFileSystem`, so
+option off they return the physical stub, including its locally stored or recalled ranges. Both implement `IDedupAwareFileSystem`, so
 `DedupFileSystemReader` returns what they open as it is when the option is on, and reads the chunk store itself when it is off.
 
-For other file systems with reparse points (`IWindowsFileSystem`), or to read deduplicated files explicitly:
+For explicit reconstruction, `DedupFileSystemReader` uses `IWindowsFileSystem.GetReparsePoint` on a `DiscFileSystem`. The filesystem must expose the stored stream and allow the reader to enumerate and open the volume’s chunk-store files. Without a supported recall bitmap, reconstruction uses the stub’s sparse extents to identify local ranges. A filesystem without `IWindowsFileSystem` supplies its ordinary stream contents.
 
 ```csharp
 using DiscUtils.DeduplicationRole;

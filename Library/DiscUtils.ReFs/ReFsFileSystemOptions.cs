@@ -23,8 +23,8 @@ public sealed class ReFsFileSystemOptions
 
     /// <summary>
     /// Read a file optimized by the Windows Data Deduplication role (reparse tag 0x80000013) as Windows does, from the volume's chunk store under
-    /// <c>System Volume Information\Dedup</c> (default: true). When false, such a file reads as its sparse stub, holding only the ranges written
-    /// since the optimization. Chunks are checked against their hashes when <see cref="VerifyDataChecksums"/> is set.
+    /// <c>System Volume Information\Dedup</c> (default: true). When false, reads expose the physical stub, including locally stored or recalled ranges.
+    /// Sparse holes in the stub read as zeros. Chunks are checked against their hashes when <see cref="VerifyDataChecksums"/> is set.
     /// </summary>
     public bool ReadDeduplicatedFiles { get; set; } = true;
 }

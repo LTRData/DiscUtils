@@ -7,7 +7,7 @@ namespace DiscUtils.DeduplicationRole;
 
 /// <summary>
 ///     Reads files optimized by the Windows Data Deduplication role as Windows reads them through the dedup filter: the content comes from the volume's
-///     chunk store, except for the clusters the file has written since its optimization. Independent of the file system: <see cref="IDedupSource" /> gives
+///     chunk store and any locally stored or recalled ranges in the sparse stub. Independent of the file system: <see cref="IDedupSource" /> gives
 ///     the chunk store's files. Keeps each chunk store's container files open until disposed. Not thread-safe.
 /// </summary>
 /// <param name="source">The file system that holds the chunk store.</param>

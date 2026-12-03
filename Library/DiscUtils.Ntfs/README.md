@@ -33,9 +33,11 @@ Supports alternate data streams, security descriptors, reparse points, hard link
 | Open the unnamed stream for write or read/write, create, truncate or append | Reject before changing the file |
 | Create a new file at the same name | Report that the file exists |
 | Open a named data stream | Apply ordinary NTFS access and mode rules |
-| Copy an optimized source, overwrite an optimized destination, delete it (including through recursive deletion), or change sparse/compressed representation | Reject while transparent handling is enabled |
+| Copy an optimized source with `CopyFile`, or overwrite an optimized destination with a copy or move | Reject before copying physical attributes or replacing the destination |
+| Delete an optimized file, including through recursive directory deletion | Reject while transparent handling is enabled |
+| Change the sparse or compressed attribute of an optimized file | Reject the representation change |
 
-`ReadDeduplicatedFiles = false` exposes the physical stub. Raw writes, edits to reparse points, and direct access to the chunk store require the caller to manage consistency. DiscUtils does not implement rehydration, chunk reference-count maintenance or garbage collection. Rename and hard-link APIs use ordinary NTFS namespace semantics. Their interaction with the Windows deduplication service has not been qualified.
+`ReadDeduplicatedFiles = false` exposes the physical stub, including locally stored or recalled ranges. Raw reads of holes return zeros. Raw writes, edits to reparse points, and direct access to the chunk store require the caller to manage consistency. DiscUtils does not implement rehydration, chunk reference-count maintenance or garbage collection. Rename and hard-link APIs use ordinary NTFS namespace semantics. Their interaction with the Windows deduplication service has not been qualified.
 
 The Windows Server 2025 NTFS fixture provides independent checks of ten optimized unnamed streams and an alternate stream against Windows lengths and SHA-256 hashes. The transplanted chunk-store test is additional coverage.
 
