@@ -22,6 +22,7 @@
 
 using System;
 using System.Buffers.Binary;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Iscsi;
@@ -32,8 +33,8 @@ namespace LibraryTests.Iscsi;
 
 /// <summary>
 /// Reads and writes of more than one PDU or one sequence, against the in-process target of
-/// <see cref="ConnectionUnsolicitedPduTest"/>: where a read ends (RFC 7143 11.7) and how the data of a write is split
-/// into PDUs the target accepts (13.12).
+/// <see cref="ConnectionUnsolicitedPduTest"/>: where a read ends (RFC 7143 11.7), how the data of a write is split
+/// into PDUs the target accepts (13.12), and how much a disk stream moves per command.
 /// </summary>
 [Collection(nameof(ConnectionUnsolicitedPduTest))]
 public sealed class ConnectionTransferTest : IDisposable
@@ -136,6 +137,159 @@ public sealed class ConnectionTransferTest : IDisposable
             target.Disconnect();
             session.Dispose();
         }
+    }
+
+    /// <summary>
+    /// A disk stream reads and writes up to the LUN's MAXIMUM TRANSFER LENGTH (Block Limits VPD page, SBC-3 6.6.4) in
+    /// one command. It used to split reads at the target's MaxRecvDataSegmentLength (8 KB here, the RFC default; LIO
+    /// declares 256 KB) and writes at FirstBurstLength (64 KB), each a round trip. The data of a write still goes in
+    /// PDUs the target accepts, after an R2T.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiskStreamMovesUpToTheMaximumTransferLengthPerCommand(bool useAsync)
+    {
+        const int targetMaxRecvDataSegmentLength = 8192;
+        const int maximumTransferLength = 1 << 20;
+
+        using var target = FakeTarget.Start();
+        var session = target.Login($"MaxRecvDataSegmentLength={targetMaxRecvDataSegmentLength}\0");
+        try
+        {
+            using var stream = await OpenDiskStream(session, target, command =>
+                target.Send(FakeTarget.DataIn(command, 0, 0, BlockLimitsPage(maximumTransferLength / BlockSize), final: true, withStatus: true)));
+
+            var data = Pattern(maximumTransferLength);
+            var responder = Respond(target, () =>
+            {
+                var command = target.ReadPdu();
+                AssertCommand(command, 0x28, maximumTransferLength); // READ(10)
+                SendReadData(target, command, data, sequenceLength: 256 * 1024);
+            });
+            var buffer = new byte[data.Length];
+            var read = useAsync
+                ? stream.ReadAsync(buffer, 0, buffer.Length)
+                : Task.Run(() => stream.Read(buffer, 0, buffer.Length));
+            Assert.Equal(data.Length, await Bounded(read));
+            await Bounded(responder);
+            Assert.Equal(data, buffer);
+
+            var received = Array.Empty<byte>();
+            responder = Respond(target, () =>
+            {
+                var command = target.ReadPdu(out var immediate);
+                AssertCommand(command, 0x2A, maximumTransferLength); // WRITE(10)
+                received = ReceiveWriteData(target, command, immediate, data.Length, targetMaxRecvDataSegmentLength);
+            });
+            stream.Position = 0;
+            await Bounded(useAsync
+                ? stream.WriteAsync(data, 0, data.Length)
+                : Task.Run(() => stream.Write(data, 0, data.Length)));
+            await Bounded(responder);
+            Assert.Equal(data, received);
+            Assert.False(target.HasPendingData(TimeSpan.FromMilliseconds(100)));
+        }
+        finally
+        {
+            target.Disconnect();
+            session.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A LUN without a Block Limits page (CHECK CONDITION, or no limit in it) keeps the sizes from before: reads of
+    /// the target's MaxRecvDataSegmentLength, writes of FirstBurstLength.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiskStreamWithoutBlockLimitsKeepsThePreviousSizes(bool pageMissing)
+    {
+        const int targetMaxRecvDataSegmentLength = 8192;
+        const int firstBurstLength = 65536; // the default, which DiscUtils proposes and this target accepts
+
+        using var target = FakeTarget.Start();
+        var session = target.Login($"MaxRecvDataSegmentLength={targetMaxRecvDataSegmentLength}\0");
+        try
+        {
+            using var stream = await OpenDiskStream(session, target, command => target.Send(pageMissing
+                ? FakeTarget.CheckCondition(command, senseKey: 0x05, asc: 0x24, ascq: 0x00) // ILLEGAL REQUEST, INVALID FIELD IN CDB
+                : FakeTarget.DataIn(command, 0, 0, BlockLimitsPage(0), final: true, withStatus: true)));
+
+            var data = Pattern(2 * firstBurstLength);
+            var responder = Respond(target, () =>
+            {
+                var command = target.ReadPdu();
+                AssertCommand(command, 0x28, targetMaxRecvDataSegmentLength); // READ(10)
+                SendReadData(target, command, data.AsSpan(0, targetMaxRecvDataSegmentLength).ToArray(), sequenceLength: targetMaxRecvDataSegmentLength);
+            });
+            var buffer = new byte[data.Length];
+            Assert.Equal(targetMaxRecvDataSegmentLength, await Bounded(Task.Run(() => stream.Read(buffer, 0, buffer.Length))));
+            await Bounded(responder);
+
+            var received = new byte[data.Length];
+            responder = Respond(target, () =>
+            {
+                for (var offset = 0; offset < data.Length; offset += firstBurstLength)
+                {
+                    var command = target.ReadPdu(out var immediate);
+                    AssertCommand(command, 0x2A, firstBurstLength); // WRITE(10)
+                    ReceiveWriteData(target, command, immediate, firstBurstLength, targetMaxRecvDataSegmentLength).CopyTo(received, offset);
+                }
+            });
+            await Bounded(Task.Run(() => stream.Write(data, 0, data.Length)));
+            await Bounded(responder);
+            Assert.Equal(data, received);
+        }
+        finally
+        {
+            target.Disconnect();
+            session.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Opens a disk stream on LUN 0 (64 MB of 512 byte blocks), answering READ CAPACITY(16), and the Block Limits
+    /// INQUIRY with <paramref name="answerBlockLimits"/>.
+    /// </summary>
+    private static async Task<DiskStream> OpenDiskStream(Session session, FakeTarget target, Action<byte[]> answerBlockLimits)
+    {
+        var open = Task.Run(() => new DiskStream(session, 0, FileAccess.ReadWrite));
+        await Bounded(Respond(target, () =>
+        {
+            var command = target.ReadPdu();
+            Assert.Equal(0x9E, command[32]); // READ CAPACITY(16)
+            var capacity = new byte[32];
+            BinaryPrimitives.WriteUInt64BigEndian(capacity, (64 << 20) / BlockSize - 1); // last LBA
+            BinaryPrimitives.WriteUInt32BigEndian(capacity.AsSpan(8), BlockSize);
+            target.Send(FakeTarget.DataIn(command, 0, 0, capacity, final: true, withStatus: true));
+
+            command = target.ReadPdu();
+            Assert.Equal(new byte[] { 0x12, 0x01, 0xB0 }, command.AsSpan(32, 3).ToArray()); // INQUIRY, EVPD, Block Limits
+            answerBlockLimits(command);
+        }));
+
+        Assert.Same(open, await Task.WhenAny(open, Task.Delay(TestTimeout)));
+        return await open;
+    }
+
+    private static byte[] BlockLimitsPage(uint maximumTransferBlocks)
+    {
+        var page = new byte[64];
+        page[1] = 0xB0;
+        page[3] = 0x3C; // page length
+        BinaryPrimitives.WriteUInt32BigEndian(page.AsSpan(8), maximumTransferBlocks);
+        return page;
+    }
+
+    /// <summary>Checks a SCSI Command PDU carries a READ(10) or WRITE(10) of <paramref name="bytes"/>.</summary>
+    private static void AssertCommand(byte[] command, byte opcode, int bytes)
+    {
+        Assert.Equal(0x01, command[0] & 0x3F); // SCSI Command
+        Assert.Equal(opcode, command[32]);
+        Assert.Equal(bytes / BlockSize, BinaryPrimitives.ReadUInt16BigEndian(command.AsSpan(32 + 7))); // transfer length in blocks
+        Assert.Equal((uint)bytes, ReadUInt32(command, 20)); // expected data transfer length
     }
 
     /// <summary>

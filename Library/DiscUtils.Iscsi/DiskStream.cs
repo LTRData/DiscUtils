@@ -39,6 +39,12 @@ internal class DiskStream : SparseStream
     private long _position;
     private readonly Session _session;
 
+    /// <summary>
+    /// The most one READ or WRITE command moves, from the LUN's Block Limits (null when the target doesn't report it).
+    /// Larger commands mean fewer round trips: a write over the immediate data is finished with R2T and Data-Out.
+    /// </summary>
+    private readonly int? _maxTransferLength;
+
     public DiskStream(Session session, long lun, FileAccess access)
     {
         _session = session;
@@ -47,6 +53,7 @@ internal class DiskStream : SparseStream
         var capacity = session.GetCapacity(lun);
         _blockSize = capacity.BlockSize;
         _length = capacity.LogicalBlockCount * capacity.BlockSize;
+        _maxTransferLength = session.GetMaximumTransferLength(lun, _blockSize);
         CanWrite = access != FileAccess.Read;
         CanRead = access != FileAccess.Write;
     }
@@ -61,6 +68,13 @@ internal class DiskStream : SparseStream
         => SingleValueEnumerable.Get(new StreamExtent(0, _length));
 
     public int BlockSize => _blockSize;
+
+    private int MaxBytesPerRead => _maxTransferLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength;
+
+    private int MaxBytesPerWrite => _maxTransferLength
+        ?? (_session.ImmediateData
+            ? _session.FirstBurstLength
+            : (_session.ActiveConnection.MaxTargetReceiveDataSegmentLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength));
 
     public override long Length => _length;
 
@@ -109,7 +123,7 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), MaxBytesPerRead);
 
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
@@ -130,7 +144,7 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        var maxToRead = Math.Min((int)Math.Min(_length - _position, buffer.Length), MaxBytesPerRead);
 
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
@@ -185,9 +199,7 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxBytesPerWrite = _session.ImmediateData
-            ? _session.FirstBurstLength
-            : (_session.ActiveConnection.MaxTargetReceiveDataSegmentLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        var maxBytesPerWrite = MaxBytesPerWrite;
 
         var numWritten = 0;
 
@@ -233,9 +245,7 @@ internal class DiskStream : SparseStream
             throw new ArgumentException("I/O not aligned to block boundaries is not supported");
         }
 
-        var maxBytesPerWrite = _session.ImmediateData
-            ? _session.FirstBurstLength
-            : (_session.ActiveConnection.MaxTargetReceiveDataSegmentLength ?? _session.ActiveConnection.MaxInitiatorTransmitDataSegmentLength);
+        var maxBytesPerWrite = MaxBytesPerWrite;
 
         var numWritten = 0;
 

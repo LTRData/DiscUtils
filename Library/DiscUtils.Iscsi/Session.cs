@@ -27,6 +27,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using DiscUtils.Streams;
 
 namespace DiscUtils.Iscsi;
 
@@ -64,7 +65,9 @@ public sealed class Session : IDisposable
         MaxConnections = 1;
         InitialR2T = true;
         ImmediateData = true;
-        MaxBurstLength = 262144;
+        // Proposed: the result is the smaller of this and the target's value (RFC 7143 13.13). A larger burst lets a
+        // big write be sent after a single R2T instead of one R2T (a round trip) per 256 KB.
+        MaxBurstLength = 8 << 20;
         FirstBurstLength = 65536;
         DefaultTime2Wait = 0;
         DefaultTime2Retain = 60;
@@ -385,6 +388,51 @@ public sealed class Session : IDisposable
     {
         var cmd = new ScsiRawCommand((ulong)lun, command);
         return Send(cmd, outBuffer, inBuffer);
+    }
+
+    /// <summary>
+    /// Upper bound for one READ or WRITE command, whatever the target allows: keeps the buffers of a single command
+    /// reasonable and the block count within READ(10)/WRITE(10) for 512 byte blocks.
+    /// </summary>
+    internal const int MaxTransferLengthCap = 16 << 20;
+
+    /// <summary>
+    /// Gets the most data a single READ or WRITE command may transfer for a LUN, in bytes: the MAXIMUM TRANSFER LENGTH
+    /// of its Block Limits VPD page (SBC-3, page B0h), capped at <see cref="MaxTransferLengthCap"/>.
+    /// </summary>
+    /// <param name="lun">The LUN to query.</param>
+    /// <param name="blockSize">The LUN's block size.</param>
+    /// <returns>The limit, or <c>null</c> if the target doesn't report one (or doesn't support the page).</returns>
+    internal int? GetMaximumTransferLength(long lun, int blockSize)
+    {
+        var page = new byte[64];
+        try
+        {
+            // INQUIRY, EVPD=1, page B0h (Block Limits).
+            var read = RawCommand(lun, new byte[] { 0x12, 0x01, 0xB0, 0x00, (byte)page.Length, 0x00 }, default, page);
+            return ParseMaximumTransferLength(page.AsSpan(0, Math.Min(read, page.Length)), blockSize);
+        }
+        catch (ScsiCommandException)
+        {
+            return null;
+        }
+    }
+
+    internal static int? ParseMaximumTransferLength(ReadOnlySpan<byte> blockLimitsPage, int blockSize)
+    {
+        if (blockLimitsPage.Length < 12 || blockLimitsPage[1] != 0xB0 || blockSize <= 0)
+        {
+            return null;
+        }
+
+        var blocks = EndianUtilities.ToUInt32BigEndian(blockLimitsPage[8..]);
+        if (blocks == 0)
+        {
+            return null; // no limit reported
+        }
+
+        var bytes = Math.Min((long)blocks * blockSize, MaxTransferLengthCap);
+        return (int)(bytes - (bytes % blockSize));
     }
 
     /// <summary>

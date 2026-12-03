@@ -711,6 +711,31 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             return pdu;
         }
 
+        /// <summary>
+        /// SCSI Response for <paramref name="request"/> with CHECK CONDITION and fixed format sense data (SPC-4 4.5.3).
+        /// </summary>
+        public static byte[] CheckCondition(byte[] request, byte senseKey, byte asc, byte ascq)
+        {
+            var sense = new byte[18];
+            sense[0] = 0x70; // current, fixed format
+            sense[2] = senseKey;
+            sense[7] = 10; // additional sense length
+            sense[12] = asc;
+            sense[13] = ascq;
+
+            var length = 2 + sense.Length; // SenseLength, then the sense data (RFC 7143 11.4.7)
+            var pdu = new byte[48 + ((length + 3) & ~3)];
+            pdu[0] = 0x21; // SCSI Response
+            pdu[1] = 0x80;
+            pdu[3] = (byte)ScsiStatus.CheckCondition;
+            SetDataSegmentLength(pdu, length);
+            Array.Copy(request, 16, pdu, 16, 4); // ITT
+            Array.Copy(request, 28, pdu, 24, 4); // StatSN: the one the initiator expects
+            BinaryPrimitives.WriteUInt16BigEndian(pdu.AsSpan(48), (ushort)sense.Length);
+            sense.CopyTo(pdu, 50);
+            return pdu;
+        }
+
         public static byte[] AsyncMessage(byte asyncEvent, ushort parameter3)
         {
             var pdu = new byte[48];
