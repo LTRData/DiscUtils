@@ -424,7 +424,8 @@ internal sealed class Connection : IDisposable
                     var outBufferCount = outBuffer.Length;
                     var inBufferMax = inBuffer.Length;
 
-                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Session.FirstBurstLength : 0);
+                    // Immediate data is limited by FirstBurstLength and, as the PDU's data segment, by what the target receives.
+                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Math.Min(Session.FirstBurstLength, MaxDataOutSegmentLength) : 0);
 
                     // F bit (isFinalData) = true means "no more unsolicited Data-Out PDUs will follow".
                     // Even if we're sending < outBufferCount, we set F=1 because any remaining data
@@ -456,7 +457,7 @@ internal sealed class Connection : IDisposable
                         var pktsSent = 0;
                         while (numApproved > 0)
                         {
-                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxTargetReceiveDataSegmentLength ?? MaxInitiatorTransmitDataSegmentLength);
+                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxDataOutSegmentLength);
 
                             var pkt = new DataOutPacket(this, cmd.TargetLun);
                             var currentDataSN = pktsSent++;
@@ -526,7 +527,10 @@ internal sealed class Connection : IDisposable
                                 numRead += resp.ReadData.Length;
                             }
 
-                            isFinal = resp.Header.FinalPdu;
+                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
+                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
+                            // at the SCSI Response the target sends after the last one.
+                            isFinal = resp.StatusPresent;
 
                             expectedDataSN++;
                         }
@@ -592,7 +596,8 @@ internal sealed class Connection : IDisposable
                     var outBufferCount = outBuffer.Length;
                     var inBufferMax = inBuffer.Length;
 
-                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Session.FirstBurstLength : 0);
+                    // Immediate data is limited by FirstBurstLength and, as the PDU's data segment, by what the target receives.
+                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Math.Min(Session.FirstBurstLength, MaxDataOutSegmentLength) : 0);
 
                     // F bit (isFinalData) = true means "no more unsolicited Data-Out PDUs will follow".
                     // Even if we're sending < outBufferCount, we set F=1 because any remaining data
@@ -622,7 +627,7 @@ internal sealed class Connection : IDisposable
 
                         while (numApproved > 0)
                         {
-                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxTargetReceiveDataSegmentLength ?? MaxInitiatorTransmitDataSegmentLength);
+                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxDataOutSegmentLength);
 
                             var pkt = new DataOutPacket(this, cmd.TargetLun);
                             var currentDataSN = pktsSent++;
@@ -687,7 +692,10 @@ internal sealed class Connection : IDisposable
                                 numRead += resp.ReadData.Length;
                             }
 
-                            isFinal = resp.Header.FinalPdu;
+                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
+                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
+                            // at the SCSI Response the target sends after the last one.
+                            isFinal = resp.StatusPresent;
                         }
                         else
                         {
@@ -1365,6 +1373,13 @@ internal sealed class Connection : IDisposable
 
     [ProtocolKey("TargetRecvDataSegmentLength", "", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Declarative)]
     public int? MaxTargetReceiveDataSegmentLength { get; set; }
+
+    /// <summary>
+    /// The largest data segment the target accepts in one PDU from us: the MaxRecvDataSegmentLength it declared
+    /// (RFC 7143 13.12), and TargetRecvDataSegmentLength when it declared that too. An R2T can ask for more than this
+    /// (up to MaxBurstLength); that burst is then sent as several Data-Out PDUs.
+    /// </summary>
+    internal int MaxDataOutSegmentLength => Math.Min(MaxInitiatorTransmitDataSegmentLength, MaxTargetReceiveDataSegmentLength ?? int.MaxValue);
 
     #endregion
 }

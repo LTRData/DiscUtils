@@ -522,11 +522,11 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
     private static uint ReadUInt32(byte[] buffer, int offset) => BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(offset));
 
     /// <summary>
-    /// Just enough of an iSCSI target for these tests: accepts one connection, completes the login (security stage with
-    /// AuthMethod=None, then the operational stage straight to Full Feature Phase), then sends whatever a test asks for
-    /// and lets the test read what the initiator sends.
+    /// Just enough of an iSCSI target for these tests and <see cref="ConnectionTransferTest"/>: accepts one connection,
+    /// completes the login (security stage with AuthMethod=None, then the operational stage straight to Full Feature
+    /// Phase), then sends whatever a test asks for and lets the test read what the initiator sends.
     /// </summary>
-    private sealed class FakeTarget : IDisposable
+    internal sealed class FakeTarget : IDisposable
     {
         private readonly TcpListener _listener;
         private TcpClient _client;
@@ -544,7 +544,9 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             return new FakeTarget(listener);
         }
 
-        public Session Login()
+        /// <param name="operationalText">Keys the target answers in the operational stage, each ending with \0 (only
+        /// keys DiscUtils knows: anything else would continue the negotiation).</param>
+        public Session Login(string? operationalText = null)
         {
             var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             var accept = Task.Run(() =>
@@ -560,7 +562,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
 
                 // Operational stage -> Full Feature Phase
                 request = ReadPdu();
-                Send(LoginResponse(request, flags: 0x87, text: null));
+                Send(LoginResponse(request, flags: 0x87, text: operationalText));
             });
 
             var connect = Task.Run(() => new Initiator().ConnectTo(new TargetInfo("iqn.2026-11.test:target", [new TargetAddress("127.0.0.1", port, null)])));
@@ -595,15 +597,14 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
         }
 
         /// <summary>Reads one PDU from the initiator and returns its 48-byte basic header segment.</summary>
-        public byte[] ReadPdu()
+        public byte[] ReadPdu() => ReadPdu(out _);
+
+        /// <summary>Reads one PDU from the initiator and returns its 48-byte basic header segment and its data segment.</summary>
+        public byte[] ReadPdu(out byte[] data)
         {
             var header = ReadExactly(48);
             var dataLength = (header[5] << 16) | (header[6] << 8) | header[7];
-            if (dataLength > 0)
-            {
-                ReadExactly((dataLength + 3) & ~3);
-            }
-
+            data = dataLength > 0 ? ReadExactly((dataLength + 3) & ~3).AsSpan(0, dataLength).ToArray() : [];
             return header;
         }
 
@@ -641,7 +642,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             return buffer;
         }
 
-        private static byte[] LoginResponse(byte[] request, byte flags, string text)
+        private static byte[] LoginResponse(byte[] request, byte flags, string? text)
         {
             var data = text is null ? [] : Encoding.ASCII.GetBytes(text);
             var pdu = new byte[48 + ((data.Length + 3) & ~3)];
@@ -665,6 +666,48 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(16), itt);
             BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(20), ttt);
             BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(24), 101); // StatSN (next)
+            return pdu;
+        }
+
+        /// <summary>
+        /// SCSI Data-In for <paramref name="request"/> (RFC 7143 11.7). <paramref name="final"/> (F) ends a sequence;
+        /// <paramref name="withStatus"/> (S) also ends the command, with GOOD status.
+        /// </summary>
+        public static byte[] DataIn(byte[] request, uint dataSN, int offset, ReadOnlySpan<byte> data, bool final, bool withStatus)
+        {
+            var pdu = new byte[48 + ((data.Length + 3) & ~3)];
+            pdu[0] = 0x25; // SCSI Data-In
+            pdu[1] = (byte)((final ? 0x80 : 0) | (withStatus ? 0x01 : 0));
+            SetDataSegmentLength(pdu, data.Length);
+            Array.Copy(request, 16, pdu, 16, 4); // ITT
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(20), Reserved); // TTT
+            if (withStatus)
+            {
+                Array.Copy(request, 28, pdu, 24, 4); // StatSN: the one the initiator expects
+            }
+
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(36), dataSN);
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(40), (uint)offset);
+            data.CopyTo(pdu.AsSpan(48));
+            return pdu;
+        }
+
+        /// <summary>
+        /// R2T for <paramref name="request"/> (RFC 7143 11.8): asks for <paramref name="length"/> bytes of the command's
+        /// data from <paramref name="offset"/>, to be sent with <paramref name="ttt"/>.
+        /// </summary>
+        public static byte[] ReadyToTransfer(byte[] request, uint r2tSN, uint ttt, int offset, int length)
+        {
+            var pdu = new byte[48];
+            pdu[0] = 0x31; // R2T
+            pdu[1] = 0x80;
+            Array.Copy(request, 8, pdu, 8, 8); // LUN
+            Array.Copy(request, 16, pdu, 16, 4); // ITT
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(20), ttt);
+            Array.Copy(request, 28, pdu, 24, 4); // StatSN: the next one, not advanced by an R2T
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(36), r2tSN);
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(40), (uint)offset);
+            BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(44), (uint)length);
             return pdu;
         }
 
