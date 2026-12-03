@@ -343,6 +343,8 @@ public class AllocationOwnershipTest
         using var guard = v.Fs.OpenFile("guard", FileMode.Create);
         guard.SetLength(5 * Cluster);
         file.SetLength(512 * Cluster);
+        var original = UnitPayload(16, 29);
+        for (int i = 0; i < 32; ++i) file.Write(original, 0, original.Length);
         file.Flush();
         var data = v.Fs.GetFile(v.Fs.GetDirectoryEntry("ordinary")!.Value.Reference).GetAttribute(AttributeType.Data, null);
         Assert.True(data.GetClusters().Count() >= 2);
@@ -366,22 +368,40 @@ public class AllocationOwnershipTest
         Assert.Equal(v.Fs.UsedSpace, copy.UsedSpace);
         Assert.True(copy.UsedSpace < used);
         Assert.Equal(1, submitted);
+        var expected = new byte[512 * Cluster];
+        for (int pos = 0; pos < retained; pos++)
+            expected[pos] = original[pos % original.Length];
+        Assert.Equal(retained, data.PrimaryRecord.InitializedDataLength);
+        Assert.Equal(expected.Take((int)retained), copy.ReadAllBytes("ordinary"));
+        v.Disk.BeforeWrite = null;
+        file.SetLength(expected.Length);
+        file.Flush();
+        using var regrown = v.Snapshot();
+        Assert.Equal(expected, regrown.ReadAllBytes("ordinary"));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResidentCopyFailureAfterDetachmentRetiresMount(bool asyncIo)
+    [InlineData(false, 0)]
+    [InlineData(false, 137)]
+    [InlineData(true, 4096)]
+    public async Task PrivateResidentCopyFailurePreservesIdentityAndContents(bool asyncIo, int accepted)
     {
         using var v = new Volume();
-        using var file = v.Fs.OpenFile("resident", FileMode.Create);
+        const string path = "sample:resident";
+        using var file = v.Fs.OpenFile(path, FileMode.Create);
         var original = Enumerable.Repeat((byte)0x31, 17).ToArray();
         file.Write(original, 0, original.Length);
         file.Flush();
+        var attr = v.File.GetAttribute(AttributeType.Data, "resident");
+        var reference = attr.Reference;
+        var logical = attr.GetDataBuffer();
+        var alias = attr.RawBuffer;
+        var used = v.Fs.UsedSpace;
+        var bitmap = v.BitmapBytes();
         v.Disk.BeforeWrite = (pos, bytes) =>
         {
             if (!v.IsBitmap(pos, bytes.Length) && bytes.Length >= Cluster && bytes[0] == original[0])
-                v.Disk.FailAfter(bytes, 0);
+                v.Disk.FailAfter(bytes, accepted);
         };
         async Task Convert()
         {
@@ -390,9 +410,51 @@ public class AllocationOwnershipTest
             else file.Write(Block, 0, Block.Length);
         }
         Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(Convert));
+        v.Disk.BeforeWrite = null;
+        Assert.False(attr.IsNonResident);
+        Assert.Equal(used, v.Fs.UsedSpace);
+        Assert.Equal(bitmap, v.BitmapBytes());
+        Assert.Equal(original, alias.ReadExactly(0, original.Length));
+        Assert.Equal(original, logical.ReadExactly(0, original.Length));
+        file.Flush();
+        using (var copy = v.Snapshot()) Assert.Equal(original, copy.ReadAllBytes(path));
+        await Convert();
+        Assert.True(attr.IsNonResident);
+        Assert.False(alias.CanWrite);
+        Assert.Throws<IOException>(() => alias.Write(0, Block));
+        Assert.Equal(reference, attr.Reference);
+        var expected = new byte[Length + Cluster];
+        original.CopyTo(expected, 0);
+        Block.CopyTo(expected, Length);
+        Assert.Equal(expected, logical.ReadExactly(0, expected.Length));
+        file.Flush();
+        using (var copy = v.Snapshot()) Assert.Equal(expected, copy.ReadAllBytes(path));
+
+        alias = attr.RawBuffer;
+        file.SetLength(original.Length);
+        Assert.False(attr.IsNonResident);
+        Assert.Equal(reference, attr.Reference);
+        Assert.False(alias.CanRead);
+        Assert.Throws<IOException>(() => alias.ReadExactly(0, 1));
+        Assert.Equal(original, logical.ReadExactly(0, original.Length));
+        file.Flush();
+        using var demoted = v.Snapshot();
+        Assert.Equal(original, demoted.ReadAllBytes(path));
+        Assert.Equal(used, demoted.UsedSpace);
+    }
+
+    [Fact]
+    public void AmbiguousRetirementAfterResidentInstallationContainsMount()
+    {
+        using var v = new Volume();
+        v.Handle.Write(Block, 0, Block.Length);
+        v.Handle.Flush();
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (v.IsBitmap(pos, bytes.Length)) v.Disk.FailAfter(bytes, bytes.Length);
+        };
+        Assert.Same(v.Disk.Error, Assert.Throws<IOException>(() => v.Handle.SetLength(17)));
         v.AssertRetired(v.Disk.Error);
-        using var copy = v.Snapshot();
-        Assert.Equal(original, copy.ReadAllBytes("resident"));
     }
 
     [Theory]
@@ -624,6 +686,86 @@ public class AllocationOwnershipTest
         Assert.Equal(expected, retry.ReadAllBytes(path));
     }
 
+    [Fact]
+    public async Task ResidentPrefixCancellationBeforeSwapKeepsOldRecord()
+    {
+        using var v = new Volume();
+        using var handle = v.Fs.OpenFile("sample:prefix", FileMode.Create);
+        handle.Write(Block, 0, 29);
+        handle.Flush();
+        var bitmap = v.BitmapBytes();
+        var attr = v.File.GetAttribute(AttributeType.Data, "prefix");
+        using var cancel = new CancellationTokenSource();
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (!v.IsBitmap(pos, bytes.Length) && bytes.Length == Cluster) cancel.Cancel();
+        };
+        handle.Position = Length;
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => handle.WriteAsync(Block, 0, Block.Length, cancel.Token));
+        Assert.Equal(cancel.Token, error.CancellationToken);
+        v.Disk.BeforeWrite = null;
+        Assert.False(attr.IsNonResident);
+        Assert.Equal(bitmap, v.BitmapBytes());
+        handle.Flush();
+        using var copy = v.Snapshot();
+        Assert.Equal(Block.Take(29), copy.ReadAllBytes("sample:prefix"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PrivatePayloadAndCompensationErrorsAreBothRetained(bool asyncIo)
+    {
+        using var v = new Volume();
+        v.Attr.RawBuffer.Clear(0, Length);
+        v.Handle.Flush();
+        var payloadError = new IOException("private payload");
+        bool submitted = false;
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (!v.IsBitmap(pos, bytes.Length))
+            {
+                submitted = true;
+                throw payloadError;
+            }
+            if (submitted) v.Disk.FailAfter(bytes, 0);
+        };
+        var error = await Assert.ThrowsAsync<AggregateException>(() => v.Write(asyncIo, 0, Block));
+        Assert.Contains(payloadError, error.Flatten().InnerExceptions);
+        Assert.Contains(v.Disk.Error, error.Flatten().InnerExceptions);
+        var rejected = Assert.IsType<AggregateException>(v.RejectionCause());
+        Assert.Contains(payloadError, rejected.Flatten().InnerExceptions);
+        Assert.Contains(v.Disk.Error, rejected.Flatten().InnerExceptions);
+        v.AssertRetired(rejected);
+    }
+
+    [Fact]
+    public async Task CompressionCancellationCompletesOneDestructiveUnitBeforeStopping()
+    {
+        using var v = new Volume(compressed: true);
+        v.Handle.SetLength(2 * Length);
+        var raw = UnitPayload(16, 77);
+        var before = raw.Concat(raw).ToArray();
+        await v.Write(true, 0, before);
+        var encoded = UnitPayload(2, 11);
+        using var cancel = new CancellationTokenSource();
+        int payloads = 0;
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (!v.IsBitmap(pos, bytes.Length) && ++payloads == 1) cancel.Cancel();
+        };
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => v.Attr.RawBuffer.WriteAsync(0, encoded.Concat(encoded).ToArray(), cancel.Token).AsTask());
+        Assert.Equal(cancel.Token, error.CancellationToken);
+        Assert.Equal(1, payloads);
+        v.Disk.BeforeWrite = null;
+        v.Handle.Flush();
+        using var copy = v.Snapshot();
+        Assert.Equal(encoded.Concat(raw), copy.ReadAllBytes("sample"));
+        Assert.Equal(19, copy.GetAllocatedClustersCount("sample"));
+    }
+
     private static byte[] UnitPayload(int noiseClusters, int seed)
     {
         var result = new byte[Length];
@@ -734,6 +876,36 @@ public class AllocationOwnershipTest
         v.Handle.Flush();
         using var copy = v.Snapshot();
         Assert.Equal(16, CheckUnit(copy, before));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FragmentedTailRecordsConfirmedPhysicalRunProgress(bool asyncIo)
+    {
+        using var v = new Volume();
+        using var filler = FragmentFreeSpace(v);
+        var data = UnitPayload(16, 17);
+        int submitted = 0, completed = 0;
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (v.IsBitmap(pos, bytes.Length)) return;
+            if (++submitted == 2) v.Disk.FailAfter(bytes, 41);
+            completed = bytes.Length;
+        };
+        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, data)));
+        v.Disk.BeforeWrite = null;
+        Assert.InRange(completed, Cluster, Length - Cluster);
+        Assert.Equal(completed, v.Attr.PrimaryRecord.InitializedDataLength);
+        Assert.Equal(Length, v.Attr.CompressedDataSize);
+        var expected = new byte[Length];
+        Array.Copy(data, expected, completed);
+        v.Handle.Flush();
+        using (var copy = v.Snapshot()) CheckSparse(copy, v.Fs.UsedSpace, 16, completed, expected);
+        await v.Write(asyncIo, completed, data.Skip(completed).ToArray());
+        v.Handle.Flush();
+        using var retry = v.Snapshot();
+        CheckSparse(retry, v.Fs.UsedSpace, 16, Length, data);
     }
 
     private static SparseStream FragmentFreeSpace(Volume v)

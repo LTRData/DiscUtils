@@ -37,6 +37,8 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
     protected byte _nonResidentFlag;
     protected AttributeType _type;
 
+    internal bool Retired { get; set; }
+
     public AttributeRecord() { }
 
     public AttributeRecord(AttributeType type, string name, ushort id, AttributeFlags flags)

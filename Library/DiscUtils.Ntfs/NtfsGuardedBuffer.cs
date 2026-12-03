@@ -7,19 +7,20 @@ using System.Threading.Tasks;
 namespace DiscUtils.Ntfs;
 
 // Covers buffers that can service even writes entirely from the resident record.
-internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer) : Streams.Buffer
+internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, AttributeRecord record = null) : Streams.Buffer
 {
     private IBuffer Storage
     {
         get
         {
             state.ThrowIfFaulted();
+            if (record?.Retired == true) throw new System.IO.IOException("Attribute representation has been replaced");
             return buffer;
         }
     }
 
-    public override bool CanRead => !state.IsFaulted && buffer.CanRead;
-    public override bool CanWrite => !state.IsFaulted && buffer.CanWrite;
+    public override bool CanRead => !state.IsFaulted && record?.Retired != true && buffer.CanRead;
+    public override bool CanWrite => !state.IsFaulted && record?.Retired != true && buffer.CanWrite;
     public override long Capacity => Storage.Capacity;
     public override IEnumerable<StreamExtent> Extents => state.GuardEnumeration(Storage.Extents);
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count) =>

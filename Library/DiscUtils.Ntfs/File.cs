@@ -799,7 +799,7 @@ internal class File
         }
     }
 
-    internal void MakeAttributeNonResident(AttributeReference attrRef, int maxData)
+    internal void MakeAttributeNonResident(AttributeReference attrRef, int maxData, CancellationToken token = default)
     {
         _context.State.ThrowIfFaulted();
         var attr = GetAttribute(attrRef);
@@ -808,7 +808,7 @@ internal class File
             throw new InvalidOperationException("Attribute is already non-resident");
         }
 
-        ChangeResidency(attr, maxData, false);
+        ChangeResidency(attr, maxData, false, token);
     }
 
     internal void FreshenFileName(FileNameRecord fileName, bool updateMftRecord)
@@ -1246,28 +1246,134 @@ internal class File
         ChangeResidency(attr, maxData, true);
     }
 
-    private void ChangeResidency(NtfsAttribute attr, int maxData, bool resident)
+    private void ChangeResidency(NtfsAttribute attr, int maxData, bool resident, CancellationToken token = default)
     {
-        IBuffer source = attr.GetDataBuffer();
+        var reference = attr.Reference;
+        var home = GetFileRecord(reference.File);
+        int slot = home.Attributes.IndexOf(attr.PrimaryRecord);
+        if (slot < 0) throw new IOException("Missing primary attribute in its containing MFT record");
+
+        var oldExtents = attr.Extents.ToArray();
+        var retired = attr.GetClusters().ToArray();
+        var source = attr.GetDataBuffer();
         var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));
-        // From record creation through rebuilding the attribute list, the original
-        // representation may already be detached. A retry cannot reconstruct it.
+        ClusterReservation receipt = null;
+        bool installing = false;
         try
         {
-            var id = resident
-                ? _records[0].CreateAttribute(attr.Type, attr.Name, _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags)
-                : _records[0].CreateNonResidentAttribute(attr.Type, attr.Name, attr.Flags);
-            var replacement = _records[0].GetAttribute(id);
-            RemoveAttributeExtents(attr);
-            attr.SetExtent(_records[0].Reference, replacement);
-            attr.GetDataBuffer().Write(0, data, 0, data.Length);
+            AttributeRecord replacement;
+            if (resident)
+            {
+                var record = new ResidentAttributeRecord(attr.Type, attr.Name, attr.Id,
+                    _context.AttributeDefinitions.IsIndexed(attr.Type), attr.Flags, State);
+                record.DataBuffer.Write(0, data);
+                // Demotion is optional. A later SetLength can still truncate the old mapping.
+                if (home.Size - attr.PrimaryRecord.Size + record.Size > MaxMftRecordSize) return;
+                replacement = record;
+            }
+            else
+            {
+                replacement = PrepareNonResident(attr, data, ref receipt, token);
+            }
+
+            // Same record, type, name, starting VCN and identifier preserve sort order
+            // and existing locators. Only the logical attribute follows this replacement.
+            token.ThrowIfCancellationRequested();
+            installing = true;
+            if (receipt != null) receipt.State = ClusterReservation.Ownership.Installing;
+            home.Attributes[slot] = replacement;
+            attr.SetExtent(home.Reference, replacement);
+            foreach (var old in oldExtents)
+            {
+                old.Value.Retired = true;
+                if (!old.Key.Equals(reference)) RemoveAttributeExtent(old.Key);
+            }
+            MarkMftRecordDirty();
+            if (receipt != null) receipt.State = ClusterReservation.Ownership.Transferred;
             UpdateAttributeList();
+            foreach (var run in retired)
+            {
+                for (long offset = 0; offset < run.Count;)
+                {
+                    using var edit = _context.ClusterBitmap.PrepareRelease(run.Offset + offset,
+                        (int)Math.Min(int.MaxValue, run.Count - offset));
+                    _context.ClusterBitmap.CommitRelease(edit);
+                    offset += edit.Count;
+                }
+            }
         }
         catch (Exception error)
         {
-            _context.State.SetFault($"changing residency of attribute {attr.Id} on MFT record {IndexInMft}", error);
+            if (installing)
+            {
+                if (receipt?.State == ClusterReservation.Ownership.Installing)
+                    receipt.State = ClusterReservation.Ownership.Indeterminate;
+                State.SetFault($"changing residency of attribute {reference} on MFT record {IndexInMft}", error);
+            }
+            else if (receipt != null)
+            {
+                _context.ClusterBitmap.CancelReservation(receipt, error);
+            }
             throw;
         }
+    }
+
+    private NonResidentAttributeRecord PrepareNonResident(NtfsAttribute attr, byte[] data, ref ClusterReservation receipt, CancellationToken token)
+    {
+        var record = new NonResidentAttributeRecord(attr.Type, attr.Name, attr.Id, attr.Flags, 0, []);
+        if (data.Length == 0) return record;
+
+        int cluster = _context.BiosParameterBlock.BytesPerCluster;
+        int dataClusters = MathUtilities.Ceil(data.Length, cluster);
+        bool compressed = (attr.Flags & AttributeFlags.Compressed) != 0;
+        bool hasStoredSize = (attr.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0;
+        int coverage = hasStoredSize ? MathUtilities.RoundUp(dataClusters, record.CompressionUnitSize) : dataClusters;
+        int group = compressed ? record.CompressionUnitSize : coverage;
+        var lengths = new int[coverage / group];
+        var payload = new byte[checked((compressed ? coverage : dataClusters) * cluster)];
+        data.CopyTo(payload, 0);
+        int physical = dataClusters;
+        if (compressed)
+        {
+            physical = 0;
+            var encoded = new byte[checked(group * cluster)];
+            for (int i = 0; i < lengths.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var unit = payload.AsSpan(i * encoded.Length, encoded.Length);
+                int stored = CompressedClusterStream.PrepareUnit(_context, unit, encoded);
+                lengths[i] = stored;
+                var source = stored == group ? unit : encoded.AsSpan(0, stored * cluster);
+                source.CopyTo(payload.AsSpan(physical * cluster));
+                physical += stored;
+            }
+        }
+        else lengths[0] = dataClusters;
+
+        if (physical != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0);
+        }
+        long previous = 0;
+        var cursor = new ClusterReservation.Cursor(receipt);
+        foreach (int stored in lengths)
+        {
+            for (long left = stored; left > 0;)
+            {
+                var part = cursor.Take(left);
+                record.DataRuns.Add(new DataRun(part.Offset - previous, part.Count, false));
+                previous = part.Offset;
+                left -= part.Count;
+            }
+            if (stored < group) record.DataRuns.Add(new DataRun(0, group - stored, true));
+        }
+        record.LastVcn = coverage - 1;
+        record.AllocatedLength = (long)coverage * cluster;
+        record.DataLength = record.InitializedDataLength = data.Length;
+        if (hasStoredSize) record.CompressedDataSize = (long)physical * cluster;
+        receipt?.Populate(_context, payload.AsSpan(0, physical * cluster), token);
+        return record;
     }
 
     private FileRecord GetFileRecord(FileRecordReference fileReference)
@@ -1519,7 +1625,7 @@ internal class File
                 return Task.CompletedTask;
             }
 
-            PrepareWrite(count);
+            PrepareWrite(count, cancellationToken);
 
             return _wrapped.WriteAsync(buffer, offset, count, cancellationToken);
         }
@@ -1549,7 +1655,7 @@ internal class File
                 return default;
             }
 
-            PrepareWrite(buffer.Length);
+            PrepareWrite(buffer.Length, cancellationToken);
 
             return _wrapped.WriteAsync(buffer, cancellationToken);
         }
@@ -1571,11 +1677,12 @@ internal class File
         public override Task FlushAsync(CancellationToken cancellationToken) =>
             CheckedStream.FlushAsync(cancellationToken);
 
-        private void PrepareWrite(int count)
+        private void PrepareWrite(int count, CancellationToken token = default)
         {
-            if (_wrapped.Position + count > Length)
+            var end = checked(_wrapped.Position + count);
+            if (end > Length)
             {
-                ChangeAttributeResidencyByLength(_wrapped.Position + count);
+                ChangeAttributeResidencyByLength(end, token);
             }
         }
 
@@ -1656,9 +1763,10 @@ internal class File
         /// Change attribute residency if it gets too big (or small).
         /// </summary>
         /// <param name="value">The new (anticipated) length of the stream.</param>
+        /// <param name="token">Cancellation before handing off a prepared replacement.</param>
         /// <remarks>Has hysteresis - the decision is based on the input and the current
         /// state, not the current state alone.</remarks>
-        private void ChangeAttributeResidencyByLength(long value)
+        private void ChangeAttributeResidencyByLength(long value, CancellationToken token = default)
         {
             // This is a bit of a hack - but it's really important the bitmap file remains non-resident
             if (_file._records[0].MasterFileTableIndex == MasterFileTable.BitmapIndex)
@@ -1668,7 +1776,7 @@ internal class File
 
             if (!_attr.IsNonResident && value >= _file.MaxMftRecordSize)
             {
-                _file.MakeAttributeNonResident(_attr.Reference, (int)Math.Min(value, _wrapped.Length));
+                _file.MakeAttributeNonResident(_attr.Reference, (int)Math.Min(value, _wrapped.Length), token);
             }
             else if (_attr.IsNonResident && value <= _file.MaxMftRecordSize / 4)
             {

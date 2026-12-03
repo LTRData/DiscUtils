@@ -49,11 +49,12 @@ internal sealed class ClusterReservation
         return checked((int)(range.Count * cluster));
     }
 
-    internal void Populate(INtfsContext context, ReadOnlySpan<byte> payload)
+    internal void Populate(INtfsContext context, ReadOnlySpan<byte> payload, CancellationToken token = default)
     {
         foreach (var range in _ranges)
         {
             var bytes = PositionPrivateRange(context, range);
+            token.ThrowIfCancellationRequested();
             context.RawStream.Write(payload[..bytes]);
             payload = payload[bytes..];
         }

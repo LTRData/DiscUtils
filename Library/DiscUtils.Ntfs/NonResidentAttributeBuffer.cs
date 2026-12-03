@@ -49,13 +49,13 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         };
     }
 
-    public override bool CanWrite => !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
+    public override bool CanWrite => !_sourceRecord.Retired && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
 
     public override long Capacity
     {
         get
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             return PrimaryAttributeRecord.DataLength;
         }
     }
@@ -64,7 +64,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
     public void AlignVirtualClusterCount()
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         _file.MarkMftRecordDirty();
         _activeStream.ExpandToClusters(MathUtilities.Ceil(_attribute.Length, _bytesPerCluster),
             (NonResidentAttributeRecord)_attribute.LastExtent, false);
@@ -74,7 +74,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -99,7 +99,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             _activeStream.ExpandToClusters(newClusterCount, (NonResidentAttributeRecord)_attribute.LastExtent, true);
 
-            PrimaryAttributeRecord.AllocatedLength = coverage * _bytesPerCluster;
+            PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
             PrimaryAttributeRecord.DataLength = value;
         }
 
@@ -110,7 +110,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -137,7 +137,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         {
             await _activeStream.ExpandToClustersAsync(newClusterCount, (NonResidentAttributeRecord)_attribute.LastExtent, true, cancellationToken).ConfigureAwait(false);
 
-            PrimaryAttributeRecord.AllocatedLength = coverage * _bytesPerCluster;
+            PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
             PrimaryAttributeRecord.DataLength = value;
         }
 
@@ -148,7 +148,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -161,7 +161,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -225,7 +225,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -292,7 +292,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
 
@@ -359,7 +359,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
     {
         if (!CanWrite)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to erase bytes from file not opened for write");
         }
 

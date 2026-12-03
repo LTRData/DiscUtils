@@ -32,6 +32,7 @@ namespace DiscUtils.Ntfs;
 
 internal class NonResidentDataBuffer : Buffer, IMappedBuffer
 {
+    protected readonly AttributeRecord _sourceRecord;
     protected ClusterStream _activeStream;
 
     protected long _bytesPerCluster;
@@ -42,10 +43,11 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     protected RawClusterStream _rawStream;
 
     public NonResidentDataBuffer(INtfsContext context, NonResidentAttributeRecord record)
-        : this(context, new CookedDataRuns(record.DataRuns, record), false) { }
+        : this(context, new CookedDataRuns(record.DataRuns, record), false) => _sourceRecord = record;
 
     public NonResidentDataBuffer(INtfsContext context, CookedDataRuns cookedRuns, bool isMft, File file = null, NtfsAttribute attribute = null)
     {
+        _sourceRecord = attribute?.PrimaryRecord;
         _context = context;
         _cookedRuns = cookedRuns;
 
@@ -56,20 +58,26 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
         _ioBuffer = StreamUtilities.GetUninitializedArray<byte>((int)_bytesPerCluster);
     }
 
+    protected void CheckRepresentation()
+    {
+        _context.State.ThrowIfFaulted();
+        if (_sourceRecord?.Retired == true) throw new IOException("Attribute representation has been replaced");
+    }
+
     public long VirtualClusterCount
     {
         get
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             return _cookedRuns.NextVirtualCluster;
         }
     }
 
-    public override bool CanRead => !_context.State.IsFaulted && _context.RawStream.CanRead;
+    public override bool CanRead => _sourceRecord?.Retired != true && !_context.State.IsFaulted && _context.RawStream.CanRead;
 
     public override bool CanWrite => false;
 
-    public override void Flush() => _context.State.ThrowIfFaulted();
+    public override void Flush() => CheckRepresentation();
 
     public override long Capacity => VirtualClusterCount * _bytesPerCluster;
 
@@ -77,7 +85,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         get
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             var extents = new List<StreamExtent>();
             foreach (var range in _activeStream.StoredClusters)
             {
@@ -95,7 +103,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
 
     public long MapPosition(long pos)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         var vcn = pos / _bytesPerCluster;
         var dataRunIdx = _cookedRuns.FindDataRun(vcn, 0);
 
@@ -112,7 +120,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -158,7 +166,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         throw new NotSupportedException();
     }
 
@@ -166,7 +174,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -212,7 +220,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
     {
         if (!CanRead)
         {
-            _context.State.ThrowIfFaulted();
+            CheckRepresentation();
             throw new IOException("Attempt to read from file not opened for read");
         }
 
@@ -258,31 +266,31 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer
 
     public override void Write(long pos, ReadOnlySpan<byte> buffer)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         throw new NotSupportedException();
     }
 
     public override ValueTask WriteAsync(long pos, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         throw new NotSupportedException();
     }
 
     public override void Clear(long pos, int count)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         base.Clear(pos, count);
     }
 
     public override ValueTask ClearAsync(long pos, int count, CancellationToken cancellationToken)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         return base.ClearAsync(pos, count, cancellationToken);
     }
 
     public override void SetCapacity(long value)
     {
-        _context.State.ThrowIfFaulted();
+        CheckRepresentation();
         throw new NotSupportedException();
     }
 
