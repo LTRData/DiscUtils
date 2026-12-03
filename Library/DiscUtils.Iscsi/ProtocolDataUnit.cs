@@ -100,7 +100,7 @@ internal class ProtocolDataUnit
 
         if (headerDigestEnabled)
         {
-            var digest = ReadDigest(stream);
+            var digest = await ReadDigestAsync(stream, cancellationToken).ConfigureAwait(false);
             numRead += 4;
         }
 

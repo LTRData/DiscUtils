@@ -58,6 +58,35 @@ internal sealed class Connection : IDisposable
     /// </summary>
     private Timer _keepAliveTimer;
 
+    /// <summary>
+    /// Why this connection can no longer be used, or <see langword="null"/> while it is healthy. Set (once) by
+    /// <see cref="Fault"/> when the PDU stream may be out of step with the target - a PDU we cannot process, a
+    /// partially received PDU, or an error or cancellation in the middle of a command - after which every
+    /// further operation fails with an <see cref="IscsiException"/> that wraps this reason. An active
+    /// operation can also be faulted by its cancellation callback, which closes the transport to interrupt I/O.
+    /// </summary>
+    private Exception _fault;
+
+    /// <summary>Set by <see cref="Close"/>; keepalive callbacks still queued after that do nothing.</summary>
+    private bool _closed;
+
+    /// <summary>
+    /// How often the keepalive timer runs (<see cref="KeepAliveTickAsync()"/>). Internal so tests can disable
+    /// the timer (<see cref="Timeout.InfiniteTimeSpan"/>) and drive ticks deterministically.
+    /// </summary>
+    internal static TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Total time available for one idle exchange, including the receive and both NOP-Out writes.
+    /// </summary>
+    internal static TimeSpan IdleOperationTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Test hook: whether bytes from the target are waiting to be read, so a test can wait until what the target sent
+    /// has actually arrived before driving a keepalive tick.
+    /// </summary>
+    internal bool HasIncomingData => _stream.DataAvailable;
+
     public Connection(Session session, TargetAddress address, Authenticator[] authenticators)
     {
         Session = session;
@@ -93,13 +122,12 @@ internal sealed class Connection : IDisposable
         NegotiateSecurity();
         NegotiateFeatures();
 
-        // Start keepalive timer after login completes.
-        // Send a NOP-Out every 10 seconds to prevent the target from
-        // timing out the session during idle periods.
+        // Start keepalive timer after login completes. Every KeepAliveInterval (10 s) it answers target
+        // NOP-In pings that arrived while idle and sends a NOP-Out, so the target doesn't time the session out.
         _keepAliveTimer = new Timer(callback: KeepAliveCallback,
                                     state: null,
-                                    dueTime: TimeSpan.FromSeconds(10),
-                                    period: TimeSpan.FromSeconds(10));
+                                    dueTime: KeepAliveInterval,
+                                    period: KeepAliveInterval);
     }
 
     internal LoginStages CurrentLoginStage { get; private set; } = LoginStages.SecurityNegotiation;
@@ -124,16 +152,25 @@ internal sealed class Connection : IDisposable
 
     public void Close(LogoutReason reason)
     {
+        _streamSemaphore.Wait();
         try
         {
-            _streamSemaphore.Wait();
+            if (_closed)
+            {
+                return;
+            }
+
+            _closed = true;
+            _keepAliveTimer?.Dispose();
+            _keepAliveTimer = null;
+
+            if (_fault is not null)
+            {
+                return; // Fault already closed the transport.
+            }
+
             try
             {
-                // Stop the keepalive timer while holding the semaphore
-                // to ensure no callback is in-flight.
-                _keepAliveTimer?.Dispose();
-                _keepAliveTimer = null;
-
                 var req = new LogoutRequest(this);
                 var packet = req.GetBytes(reason);
                 _stream.Write(packet, 0, packet.Length);
@@ -147,57 +184,177 @@ internal sealed class Connection : IDisposable
                     throw new InvalidProtocolException($"Target indicated failure during logout: {resp.Response}");
                 }
             }
+            catch (EndOfStreamException)
+            {
+                // Target may have already closed the connection.
+            }
+            catch (IOException ex) when (ex.InnerException is SocketException)
+            {
+                // A target that closed first need not acknowledge logout.
+            }
             finally
             {
-                _streamSemaphore.Release();
+                _stream.Dispose();
             }
-        }
-        catch (EndOfStreamException)
-        {
-            // Target may have already closed the connection - this is non-fatal during logout
-        }
-        catch (IOException ex) when (ex.InnerException is SocketException)
-        {
-            // Target forcibly closed connection - this can happen during logout if target closes first
         }
         finally
         {
-            _stream.Dispose();
+            _streamSemaphore.Release();
         }
     }
 
     /// <summary>
-    /// Timer callback: sends a NOP-Out to keep the iSCSI session alive.
-    /// Uses ITT=0xFFFFFFFF and TTT=0xFFFFFFFF so the target does not send a NOP-In response
-    /// (RFC 3720 §10.18), avoiding read-side contention with the main Send path.
+    /// Timer callback. <see cref="KeepAliveTickAsync()"/> handles every failure itself (by faulting the
+    /// connection); the catch-all is a last line of defence, because an exception escaping an
+    /// <see langword="async void"/> method on the thread pool would terminate the hosting process.
     /// </summary>
     private async void KeepAliveCallback(object _)
     {
+        try
+        {
+            await KeepAliveTickAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"iSCSI keepalive failed unexpectedly: {ex}");
+        }
+    }
+
+    /// <summary>
+    /// Gives a single idle exchange an overall deadline. Bytes arriving in fragments never restart it.
+    /// </summary>
+    internal async Task KeepAliveTickAsync()
+    {
+        using var timeout = new CancellationTokenSource(IdleOperationTimeout);
+        await KeepAliveTickAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    internal async Task KeepAliveTickAsync(CancellationToken deadline)
+    {
         if (!_streamSemaphore.Wait(0))
         {
-            // A Send or Close is in progress; skip this ping and retry on the next timer tick.
             return;
         }
 
         try
         {
-#if DEBUG
-            Trace.WriteLine("Sending keep-alive...");
-#endif
+            if (_closed || _fault is not null || deadline.IsCancellationRequested)
+            {
+                return;
+            }
 
-            await SendNopOutAsync().ConfigureAwait(false);
+            // NetworkStream cancellation on legacy runtimes cannot interrupt every pending operation.
+            // Closing the transport also interrupts the synchronous reply in HandleNopIn. Disarming
+            // this callback before releasing the semaphore keeps it from closing a later command.
+            const string timeoutMessage = "The iSCSI idle exchange exceeded its deadline";
+            using var abort = deadline.Register(() => Fault(new TimeoutException(timeoutMessage)));
+            try
+            {
+                // Leave any subsequent PDU untouched for a command, logout or the next tick.
+                if (_stream.DataAvailable)
+                {
+                    var pdu = await ProtocolDataUnit.ReadFromAsync(_stream, HeaderDigest != Digest.None,
+                        DataDigest != Digest.None, deadline).ConfigureAwait(false);
+                    if (!HandleUnsolicitedPdu(pdu))
+                    {
+                        throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while no command was outstanding");
+                    }
+                }
+
+                await SendNopOutAsync(deadline).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested)
+            {
+                Fault(new TimeoutException(timeoutMessage, ex));
+            }
         }
-        catch (IOException)
+        catch (Exception ex)
         {
-            // Connection is dead — the next Send will surface the error.
-        }
-        catch (ObjectDisposedException)
-        {
-            // Stream was disposed — connection is shutting down.
+            Fault(ex);
         }
         finally
         {
             _streamSemaphore.Release();
+        }
+    }
+
+    /// <summary>
+    /// Handles the PDUs a target may send at any time, not just in response to a command. A NOP-In is processed and
+    /// <see langword="true"/> returned; an Asynchronous Message or Reject faults the connection and throws; any other
+    /// PDU is left to the caller (<see langword="false"/>).
+    /// <para>
+    /// DiscUtils does not implement what RFC 7143 requires in response to Asynchronous Messages (11.9.1: e.g. log
+    /// out within Parameter3 seconds for a Logout Request, a Text Request for a Negotiation Request, treat the
+    /// connection as failed for drop notifications) or to a Reject (7.3: plug the CmdSN gap, recover). Both also
+    /// advance StatSN (11.9, 11.17.3). Rather than silently discarding them - which used to happen in the command path
+    /// too, and later failed with a confusing StatSN mismatch - the connection is closed with an exception that says
+    /// what the target sent.
+    /// </para>
+    /// </summary>
+    private bool HandleUnsolicitedPdu(ProtocolDataUnit pdu)
+    {
+        switch (pdu.OpCode)
+        {
+            case OpCode.NopIn:
+                HandleNopIn(pdu);
+                return true;
+
+            case OpCode.AsynchronousMessage:
+                throw Fault(new IscsiException($"Target sent an Asynchronous Message ({DescribeAsyncEvent(pdu.HeaderData)}), which DiscUtils does not support"));
+
+            case OpCode.Reject:
+                var reject = new RejectPacket();
+                reject.Parse(pdu);
+                throw Fault(new IscsiException($"Target sent reject packet, reason {reject.Reason}"));
+
+            default:
+                return false;
+        }
+    }
+
+    private static string DescribeAsyncEvent(byte[] header)
+    {
+        // RFC 7143 11.9: AsyncEvent at byte 36, AsyncVCode at 37, Parameter1/2/3 at 38/40/42.
+        var asyncEvent = header[36];
+        var parameter3 = EndianUtilities.ToUInt16BigEndian(header, 42);
+        return asyncEvent switch
+        {
+            0 => "AsyncEvent 0, SCSI asynchronous event",
+            1 => $"AsyncEvent 1, Logout Request within {parameter3} s",
+            2 => "AsyncEvent 2, Connection Drop Notification",
+            3 => "AsyncEvent 3, Session Drop Notification",
+            4 => $"AsyncEvent 4, Negotiation Request within {parameter3} s",
+            5 => "AsyncEvent 5, Task Termination",
+            >= 248 => $"AsyncEvent {asyncEvent}, vendor-specific, AsyncVCode {header[37]}",
+            _ => $"AsyncEvent {asyncEvent}, unassigned",
+        };
+    }
+
+    /// <summary>
+    /// Marks the connection as unusable and closes the TCP connection (RFC 7143 7.7 requires that for format
+    /// errors; for the other reasons the PDU stream can no longer be trusted either). Idempotent: the first reason
+    /// is kept. Called by the semaphore owner or its in-flight cancellation callback.
+    /// </summary>
+    private Exception Fault(Exception reason)
+    {
+        if (Interlocked.CompareExchange(ref _fault, reason, null) is null)
+        {
+            _keepAliveTimer?.Dispose();
+            _keepAliveTimer = null;
+            _stream.Dispose();
+        }
+
+        return reason;
+    }
+
+    /// <summary>
+    /// Throws if the connection has faulted. Must be called with <see cref="_streamSemaphore"/> held.
+    /// </summary>
+    private void ThrowIfFaulted()
+    {
+        if (_fault is not null)
+        {
+            throw new IscsiException($"The iSCSI connection can no longer be used: {_fault.Message}", _fault);
         }
     }
 
@@ -207,7 +364,7 @@ internal sealed class Connection : IDisposable
     /// Sends an initiator-initiated NOP-Out with ITT=0xFFFFFFFF and TTT=0xFFFFFFFF.
     /// This is a "ping" that keeps the iSCSI session alive without requiring a response.
     /// </summary>
-    private async ValueTask SendNopOutAsync()
+    private async ValueTask SendNopOutAsync(CancellationToken deadline)
     {
         if (nopOut is null)
         {
@@ -228,9 +385,9 @@ internal sealed class Connection : IDisposable
         // Bytes 28-31: ExpStatSN
         EndianUtilities.WriteBytesBigEndian(ExpectedStatusSequenceNumber, nopOut, 28);
 
-        await _stream.WriteAsync(nopOut).ConfigureAwait(false);
+        await _stream.WriteAsync(nopOut, deadline).ConfigureAwait(false);
 
-        await _stream.FlushAsync().ConfigureAwait(false);
+        await _stream.FlushAsync(deadline).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -246,6 +403,8 @@ internal sealed class Connection : IDisposable
 
         try
         {
+            ThrowIfFaulted();
+
             for (var i = 0; ; i++)
             {
                 try
@@ -371,6 +530,10 @@ internal sealed class Connection : IDisposable
 
                             expectedDataSN++;
                         }
+                        else
+                        {
+                            throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while a SCSI command was outstanding");
+                        }
                     }
 
                     return Math.Max(numRead, numSent);
@@ -385,6 +548,14 @@ internal sealed class Connection : IDisposable
                 {
                 }
             }
+        }
+        catch (Exception ex) when (ex is not ScsiCommandException)
+        {
+            // A ScsiCommandException is thrown after the command's final PDU was received, so the PDU stream is
+            // still in step. Anything else (I/O error, protocol error, unsupported PDU) can leave the remainder of
+            // this command's PDUs unread, which a later command would misinterpret.
+            Fault(ex);
+            throw;
         }
         finally
         {
@@ -404,8 +575,11 @@ internal sealed class Connection : IDisposable
     {
         await _streamSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
+        CancellationTokenRegistration abort = default;
         try
         {
+            ThrowIfFaulted();
+
             for (var i = 0; ; i++)
             {
                 try
@@ -428,6 +602,12 @@ internal sealed class Connection : IDisposable
                     var expectedTransferLength = outBufferCount != 0 ? (uint)outBufferCount : (uint)inBufferMax;
 
                     var packet = req.GetBytes(cmd, outBuffer.Span[..toSend], true, inBufferMax != 0, outBufferCount != 0, expectedTransferLength);
+                    // Desktop NetworkStream can ignore cancellation once I/O has started. Arm the
+                    // transport abort only after acquiring the semaphore and preparing the first request.
+                    if (i == 0 && cancellationToken.CanBeCanceled)
+                    {
+                        abort = cancellationToken.Register(() => Fault(new OperationCanceledException(cancellationToken)));
+                    }
                     await _stream.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
                     await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     var numSent = toSend;
@@ -509,6 +689,10 @@ internal sealed class Connection : IDisposable
 
                             isFinal = resp.Header.FinalPdu;
                         }
+                        else
+                        {
+                            throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while a SCSI command was outstanding");
+                        }
                     }
 
                     return Math.Max(numRead, numSent);
@@ -524,8 +708,20 @@ internal sealed class Connection : IDisposable
                 }
             }
         }
+        catch (Exception ex) when ((ex is IOException or ObjectDisposedException) && _fault is OperationCanceledException && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The iSCSI command was cancelled", ex, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not ScsiCommandException)
+        {
+            // As in Send. This includes cancellation: once the command has been sent, its response is still on
+            // its way, and a later command on this connection would read it as its own.
+            Fault(ex);
+            throw;
+        }
         finally
         {
+            abort.Dispose();
             _streamSemaphore.Release();
         }
     }
@@ -550,28 +746,7 @@ internal sealed class Connection : IDisposable
 
     public IEnumerable<TargetInfo> EnumerateTargets()
     {
-        var parameters = new TextBuffer();
-        parameters.Add(SendTargetsParameter, "All");
-
-        var paramBuffer = ArrayPool<byte>.Shared.Rent(parameters.Size);
-        try
-        {
-            parameters.WriteTo(paramBuffer, 0);
-
-            var req = new TextRequest(this);
-            var packet = req.GetBytes(0, paramBuffer, 0, parameters.Size, true);
-            _stream.Write(packet, 0, packet.Length);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(paramBuffer);
-        }
-
-        _stream.Flush();
-
-        var pdu = ReadPdu();
-        var resp = ParseResponse<TextResponse>(pdu);
-
+        var resp = SendTargets();
         var buffer = new TextBuffer();
         if (resp.TextData != null)
         {
@@ -607,6 +782,47 @@ internal sealed class Connection : IDisposable
         if (currentTarget != null)
         {
             yield return new TargetInfo(currentTarget, currentAddresses.ToArray());
+        }
+    }
+
+    // Serialize discovery I/O with commands and the idle receiver. Release the semaphore before
+    // yielding any TargetInfo, since the caller controls the lifetime of the enumeration.
+    private TextResponse SendTargets()
+    {
+        _streamSemaphore.Wait();
+        try
+        {
+            ThrowIfFaulted();
+            var parameters = new TextBuffer();
+            parameters.Add(SendTargetsParameter, "All");
+
+            var paramBuffer = ArrayPool<byte>.Shared.Rent(parameters.Size);
+            try
+            {
+                parameters.WriteTo(paramBuffer, 0);
+
+                var req = new TextRequest(this);
+                var packet = req.GetBytes(0, paramBuffer, 0, parameters.Size, true);
+                _stream.Write(packet, 0, packet.Length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(paramBuffer);
+            }
+
+            _stream.Flush();
+
+            var pdu = ReadPdu();
+            return ParseResponse<TextResponse>(pdu);
+        }
+        catch (Exception ex)
+        {
+            Fault(ex);
+            throw;
+        }
+        finally
+        {
+            _streamSemaphore.Release();
         }
     }
 
@@ -939,25 +1155,15 @@ internal sealed class Connection : IDisposable
         {
             var pdu = ProtocolDataUnit.ReadFrom(_stream, HeaderDigest != Digest.None, DataDigest != Digest.None);
 
-            if (pdu.OpCode == OpCode.Reject)
+            // NOP-In is handled (a target ping is answered) and we read on; Asynchronous Message and Reject fault the
+            // connection and throw (see HandleUnsolicitedPdu).
+            if (pdu.OpCode == OpCode.NopIn && nopCount >= MaxNopInRetries)
             {
-                var pkt = new RejectPacket();
-                pkt.Parse(pdu);
-
-                throw new IscsiException($"Target sent reject packet, reason {pkt.Reason}");
+                throw new InvalidProtocolException($"Received {nopCount} consecutive NOP-In PDUs without a command response");
             }
 
-            // RFC 3720 §10.19: Handle target-initiated NOP-In (ping).
-            // Respond with NOP-Out echoing the Target Transfer Tag, then
-            // continue reading the next PDU.
-            if (pdu.OpCode == OpCode.NopIn)
+            if (HandleUnsolicitedPdu(pdu))
             {
-                if (nopCount >= MaxNopInRetries)
-                {
-                    throw new InvalidProtocolException($"Received {nopCount} consecutive NOP-In PDUs without a command response");
-                }
-
-                HandleNopIn(pdu);
                 continue;
             }
 
@@ -972,22 +1178,13 @@ internal sealed class Connection : IDisposable
         {
             var pdu = await ProtocolDataUnit.ReadFromAsync(_stream, HeaderDigest != Digest.None, DataDigest != Digest.None, cancellationToken).ConfigureAwait(false);
 
-            if (pdu.OpCode == OpCode.Reject)
+            if (pdu.OpCode == OpCode.NopIn && nopCount >= MaxNopInRetries)
             {
-                var pkt = new RejectPacket();
-                pkt.Parse(pdu);
-
-                throw new IscsiException($"Target sent reject packet, reason {pkt.Reason}");
+                throw new InvalidProtocolException($"Received {nopCount} consecutive NOP-In PDUs without a command response");
             }
 
-            if (pdu.OpCode == OpCode.NopIn)
+            if (HandleUnsolicitedPdu(pdu))
             {
-                if (nopCount >= MaxNopInRetries)
-                {
-                    throw new InvalidProtocolException($"Received {nopCount} consecutive NOP-In PDUs without a command response");
-                }
-
-                HandleNopIn(pdu);
                 continue;
             }
 
@@ -996,47 +1193,58 @@ internal sealed class Connection : IDisposable
     }
 
     /// <summary>
-    /// Responds to a target-initiated NOP-In with a NOP-Out (RFC 3720 §10.18/10.19).
-    /// Target-initiated NOP-In has TTT != 0xFFFFFFFF and requires a NOP-Out reply.
-    /// The StatSN in a target-initiated NOP-In is informational and does NOT consume
-    /// a sequence number, so we must NOT call SeenStatusSequenceNumber here.
+    /// Processes a NOP-In (RFC 7143 11.19). Its Initiator Task Tag (ITT) and Target Transfer Tag (TTT) say what it is:
+    /// <list type="bullet">
+    /// <item>ITT 0xffffffff, TTT valid: a target ping. The initiator MUST answer with a NOP-Out that copies the TTT
+    /// and the LUN (11.18, 11.18.2), with ITT 0xffffffff, the I bit set and the current CmdSN, not advanced (11.18.1).</item>
+    /// <item>ITT 0xffffffff, TTT 0xffffffff: a one-way update (e.g. of MaxCmdSN, 11.4.11) that wants no reply; the
+    /// initiator SHOULD NOT send one (11.18).</item>
+    /// <item>ITT valid, TTT 0xffffffff: the echo of an initiator ping. DiscUtils never sends a NOP-Out with a valid ITT
+    /// (its keepalive uses ITT 0xffffffff, so the target sends no echo), so this cannot be legitimate here; and unlike the
+    /// other kinds it would advance StatSN, so the connection is faulted rather than letting StatSN tracking drift.</item>
+    /// <item>ITT valid, TTT valid: a format error (7.7), which MUST terminate the connection.</item>
+    /// </list>
+    /// A NOP-In with ITT 0xffffffff does not advance StatSN (11.19.2), so SeenStatusSequenceNumber is not called: its
+    /// StatSN is the one the next real response will carry. (DiscUtils does not track ExpCmdSN/MaxCmdSN from any PDU,
+    /// so the command window a one-way NOP-In may announce is not used either.)
     /// </summary>
     private void HandleNopIn(ProtocolDataUnit pdu)
     {
         var headerData = pdu.HeaderData;
 
-        // Target Transfer Tag at offset 20
+        // ITT at offset 16, TTT at offset 20
+        var initiatorTaskTag = EndianUtilities.ToUInt32BigEndian(headerData.AsSpan(16));
         var targetTransferTag = EndianUtilities.ToUInt32BigEndian(headerData.AsSpan(20));
 
-        // If TTT is 0xFFFFFFFF, this is a response to our own NOP-Out (unsolicited);
-        // no reply needed.
+        if (initiatorTaskTag != 0xFFFFFFFF)
+        {
+            throw Fault(targetTransferTag != 0xFFFFFFFF
+                ? new InvalidProtocolException($"Target sent a NOP-In with both a valid Initiator Task Tag (0x{initiatorTaskTag:X8}) and a valid Target Transfer Tag (0x{targetTransferTag:X8}), a format error (RFC 7143 7.7)")
+                : new InvalidProtocolException($"Target sent a NOP-In response (Initiator Task Tag 0x{initiatorTaskTag:X8}) to a ping that was never sent"));
+        }
+
         if (targetTransferTag == 0xFFFFFFFF)
         {
+            // One-way NOP-In: no reply wanted.
             return;
         }
 
         // LUN at offset 8
         var lun = EndianUtilities.ToUInt64BigEndian(headerData.AsSpan(8));
 
-        // NOTE: We intentionally do NOT call SeenStatusSequenceNumber() here.
-        // RFC 3720 §10.19: A target-initiated NOP-In carries a StatSN, but this
-        // StatSN is NOT consumed — it's the same value the target will use for the
-        // next real command response. Advancing ExpectedStatusSequenceNumber here
-        // would cause the next ParseResponse to fail with a sequence mismatch.
-
-        // Build NOP-Out response (RFC 3720 §10.18)
+        // Build the NOP-Out answering the ping (RFC 7143 11.18)
         var nopOut = new byte[48];
         // Byte 0: Immediate bit (0x40) | OpCode NopOut (0x00)
         nopOut[0] = 0x40;
         // Byte 1: Final bit (0x80)
         nopOut[1] = 0x80;
-        // Bytes 8-15: LUN (copy from NOP-In)
+        // Bytes 8-15: LUN (copied from the NOP-In, 11.18.2)
         EndianUtilities.WriteBytesBigEndian(lun, nopOut, 8);
-        // Bytes 16-19: Initiator Task Tag = 0xFFFFFFFF (response to target ping)
+        // Bytes 16-19: Initiator Task Tag = 0xFFFFFFFF (no NOP-In response wanted, 11.18.1)
         EndianUtilities.WriteBytesBigEndian(0xFFFFFFFF, nopOut, 16);
-        // Bytes 20-23: Target Transfer Tag (echo from NOP-In)
+        // Bytes 20-23: Target Transfer Tag (copied from the NOP-In, 11.18.2)
         EndianUtilities.WriteBytesBigEndian(targetTransferTag, nopOut, 20);
-        // Bytes 24-27: CmdSN (not consumed for immediate PDUs with ITT=0xFFFFFFFF)
+        // Bytes 24-27: current CmdSN, not advanced for a NOP-Out with ITT 0xffffffff (11.18.1)
         EndianUtilities.WriteBytesBigEndian(Session.CommandSequenceNumber, nopOut, 24);
         // Bytes 28-31: ExpStatSN
         EndianUtilities.WriteBytesBigEndian(ExpectedStatusSequenceNumber, nopOut, 28);
