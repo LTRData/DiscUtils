@@ -42,7 +42,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
         _activeStream = (attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) switch
         {
-            AttributeFlags.Sparse => new SparseClusterStream(_attribute, _rawStream),
+            AttributeFlags.Sparse => new SparseClusterStream(_attribute, _rawStream, (int)_bytesPerCluster),
             AttributeFlags.Compressed => new CompressedClusterStream(_context, _attribute, _rawStream),
             AttributeFlags.None => _rawStream,
             _ => throw new NotImplementedException($"Unhandled attribute type '{attribute.Flags}'"),

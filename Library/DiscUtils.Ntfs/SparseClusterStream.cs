@@ -30,12 +30,14 @@ namespace DiscUtils.Ntfs;
 
 internal sealed class SparseClusterStream : ClusterStream
 {
+    private readonly int _bytesPerCluster;
     private readonly NtfsAttribute _attr;
     private readonly RawClusterStream _rawStream;
 
-    public SparseClusterStream(NtfsAttribute attr, RawClusterStream rawStream)
+    public SparseClusterStream(NtfsAttribute attr, RawClusterStream rawStream, int bytesPerCluster)
     {
         _attr = attr;
+        _bytesPerCluster = bytesPerCluster;
         _rawStream = rawStream;
     }
 
@@ -93,55 +95,58 @@ internal sealed class SparseClusterStream : ClusterStream
         return _rawStream.ReadClustersAsync(startVcn, count, buffer, cancellationToken);
     }
 
-    public override int WriteClusters(long startVcn, int count, byte[] buffer, int offset)
-    {
-        var initializedVersion = _rawStream.InitializedAllocationVersion;
-        try
-        {
-            var clustersAllocated = 0;
-            clustersAllocated += _rawStream.AllocateClusters(startVcn, count);
-            clustersAllocated += _rawStream.WriteClusters(startVcn, count, buffer, offset);
-            return clustersAllocated;
-        }
-        catch (Exception error) when (initializedVersion != _rawStream.InitializedAllocationVersion)
-        {
-            _rawStream.FaultExposedHole(startVcn, error);
-            throw;
-        }
-    }
+    public override int WriteClusters(long startVcn, int count, byte[] buffer, int offset) =>
+        WriteClusters(startVcn, count, buffer.AsSpan(offset, checked(count * _bytesPerCluster)));
 
     public override int WriteClusters(long startVcn, int count, ReadOnlySpan<byte> buffer)
     {
-        var initializedVersion = _rawStream.InitializedAllocationVersion;
-        try
+        int allocated = 0;
+        while (count > 0)
         {
-            var clustersAllocated = 0;
-            clustersAllocated += _rawStream.AllocateClusters(startVcn, count);
-            clustersAllocated += _rawStream.WriteClusters(startVcn, count, buffer);
-            return clustersAllocated;
+            int clusters = _rawStream.RunLength(startVcn, count, out var stored);
+            if (!stored) clusters = Math.Min(clusters, Math.Max(1, (int)Sizes.OneMiB / _bytesPerCluster));
+            var bytes = checked(clusters * _bytesPerCluster);
+            if (!stored && startVcn * _bytesPerCluster < _attr.PrimaryRecord.InitializedDataLength)
+            {
+                _rawStream.WritePrivateClusters(startVcn, clusters, buffer[..bytes]);
+                allocated += clusters;
+            }
+            else
+            {
+                if (!stored) allocated += _rawStream.AllocateClusters(startVcn, clusters);
+                _rawStream.WriteClusters(startVcn, clusters, buffer[..bytes]);
+            }
+            buffer = buffer[bytes..];
+            startVcn += clusters;
+            count -= clusters;
         }
-        catch (Exception error) when (initializedVersion != _rawStream.InitializedAllocationVersion)
-        {
-            _rawStream.FaultExposedHole(startVcn, error);
-            throw;
-        }
+        return allocated;
     }
 
     public override async ValueTask<int> WriteClustersAsync(long startVcn, int count, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        var initializedVersion = _rawStream.InitializedAllocationVersion;
-        try
+        int allocated = 0;
+        while (count > 0)
         {
-            var clustersAllocated = 0;
-            clustersAllocated += await _rawStream.AllocateClustersAsync(startVcn, count, cancellationToken).ConfigureAwait(false);
-            clustersAllocated += await _rawStream.WriteClustersAsync(startVcn, count, buffer, cancellationToken).ConfigureAwait(false);
-            return clustersAllocated;
+            cancellationToken.ThrowIfCancellationRequested();
+            int clusters = _rawStream.RunLength(startVcn, count, out var stored);
+            if (!stored) clusters = Math.Min(clusters, Math.Max(1, (int)Sizes.OneMiB / _bytesPerCluster));
+            var bytes = checked(clusters * _bytesPerCluster);
+            if (!stored && startVcn * _bytesPerCluster < _attr.PrimaryRecord.InitializedDataLength)
+            {
+                await _rawStream.WritePrivateClustersAsync(startVcn, clusters, buffer[..bytes], cancellationToken).ConfigureAwait(false);
+                allocated += clusters;
+            }
+            else
+            {
+                if (!stored) allocated += await _rawStream.AllocateClustersAsync(startVcn, clusters, cancellationToken).ConfigureAwait(false);
+                await _rawStream.WriteClustersAsync(startVcn, clusters, buffer[..bytes], cancellationToken).ConfigureAwait(false);
+            }
+            buffer = buffer[bytes..];
+            startVcn += clusters;
+            count -= clusters;
         }
-        catch (Exception error) when (initializedVersion != _rawStream.InitializedAllocationVersion)
-        {
-            _rawStream.FaultExposedHole(startVcn, error);
-            throw;
-        }
+        return allocated;
     }
 
     public override int ClearClusters(long startVcn, int count)

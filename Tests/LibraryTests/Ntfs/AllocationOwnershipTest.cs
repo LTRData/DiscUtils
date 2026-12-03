@@ -218,32 +218,48 @@ public class AllocationOwnershipTest
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NewlyMappedInitializedHoleWithUnknownPayloadRetiresMount(bool asyncIo)
+    [InlineData(false, 0, 0)]
+    [InlineData(false, 113, 137)]
+    [InlineData(true, 0, 4096)]
+    [InlineData(true, 113, 137)]
+    public async Task PrivateHoleFailurePreservesZerosAndCanRetry(bool asyncIo, int offset, int accepted)
     {
         using var v = new Volume();
         await v.Write(asyncIo, Length - Cluster, Block);
         v.Handle.Flush();
         long used = v.Fs.UsedSpace;
+        var bitmap = v.BitmapBytes();
+        var expected = new byte[Length];
+        Block.CopyTo(expected, Length - Cluster);
         for (int i = 0; i < v.Fs.TotalClusters; ++i)
             if (!v.Fs.IsClusterInUse(i)) v.Image.GetBuffer().AsSpan(i * Cluster, Cluster).Fill(0xa5);
+        var payload = offset == 0 ? Block : Block.Take(73).ToArray();
         long address = -1;
         v.Disk.BeforeWrite = (pos, bytes) =>
         {
-            if (!v.IsBitmap(pos, bytes.Length) && bytes[0] == Block[0])
+            if (!v.IsBitmap(pos, bytes.Length) && bytes.Length == Cluster && bytes[offset] == Block[0])
             {
                 address = pos;
-                v.Disk.FailAfter(bytes, 0);
+                v.Disk.FailAfter(bytes, accepted);
             }
         };
-        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, Block)));
-        v.AssertRetired(v.Disk.Error);
-        using var snapshot = v.Snapshot();
-        Assert.Equal(used + Cluster, snapshot.UsedSpace);
-        Assert.True(snapshot.IsClusterInUse(address / Cluster));
-        Assert.Equal(0xa5, v.Image.GetBuffer()[(int)address]);
-        Assert.Equal(-1, Data(snapshot).OffsetToAbsolutePos(0));
+        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, offset, payload)));
+        v.Disk.BeforeWrite = null;
+        Assert.True(address >= 0);
+        Assert.Equal(bitmap, v.BitmapBytes());
+        CheckSparse(v.Fs, used, 1, Length, expected);
+        v.Handle.Flush();
+        using (var snapshot = v.Snapshot())
+        {
+            Assert.False(snapshot.IsClusterInUse(address / Cluster));
+            Assert.Equal(-1, Data(snapshot).OffsetToAbsolutePos(0));
+            CheckSparse(snapshot, used, 1, Length, expected);
+        }
+        await v.Write(asyncIo, offset, payload);
+        v.Handle.Flush();
+        payload.CopyTo(expected, offset);
+        using var retry = v.Snapshot();
+        CheckSparse(retry, used + Cluster, 2, Length, expected);
     }
 
     [Theory]
@@ -396,18 +412,7 @@ public class AllocationOwnershipTest
     public async Task SingleHoleAcceptsMultiplePhysicalRangesAndReleasesThem(bool asyncIo)
     {
         using var v = new Volume();
-        using var filler = v.Fs.OpenFile("filler", FileMode.Create);
-        v.Fs.SetAttributes("filler", v.Fs.GetAttributes("filler") | FileAttributes.SparseFile);
-        int clusters = (int)(v.Fs.AvailableSpace / Cluster) - 4;
-        filler.SetLength((long)clusters * Cluster);
-        // Keep four clusters available for metadata. Punch isolated holes in owned storage.
-        var data = v.Fs.GetFile(v.Fs.GetDirectoryEntry("filler")!.Value.Reference).GetAttribute(AttributeType.Data, null);
-        var fill = new byte[64 * Cluster];
-        for (int i = 0; i < clusters; i += 64)
-            data.RawBuffer.Write((long)i * Cluster, fill, 0, Math.Min(64, clusters - i) * Cluster);
-        for (int i = 2; i < 80; i += 2)
-            data.RawBuffer.Clear((long)i * Cluster, Cluster);
-        filler.Flush();
+        using var filler = FragmentFreeSpace(v);
         long used = v.Fs.UsedSpace;
         var payload = Enumerable.Repeat(Block[0], Length).ToArray();
         await v.Write(asyncIo, 0, payload);
@@ -516,6 +521,65 @@ public class AllocationOwnershipTest
         var expected = (byte[])Block.Clone();
         Array.Clear(expected, 0, 137);
         Assert.Equal(expected, snapshot.ReadAllBytes("ordinary"));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PrivateFragmentedHolePreservesOldMapping(bool asyncIo, bool cancel)
+    {
+        using var v = new Volume();
+        using var filler = FragmentFreeSpace(v);
+        v.Attr.RawBuffer.Clear(0, Length);
+        v.Handle.Flush();
+        var bitmap = v.BitmapBytes();
+        long used = v.Fs.UsedSpace;
+        var payload = Enumerable.Range(0, Length).Select(i => (byte)(0x40 + i / Cluster)).ToArray();
+        using var source = new CancellationTokenSource();
+        int submitted = 0;
+        v.Disk.BeforeWrite = (pos, bytes) =>
+        {
+            if (v.IsBitmap(pos, bytes.Length) || ++submitted != 2) return;
+            if (cancel) source.Cancel();
+            else v.Disk.FailAfter(bytes, 137);
+        };
+        if (cancel)
+        {
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => v.Attr.RawBuffer.WriteAsync(0, payload, source.Token).AsTask());
+            Assert.Equal(source.Token, error.CancellationToken);
+        }
+        else
+            Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(() => v.Write(asyncIo, 0, payload)));
+        Assert.Equal(2, submitted);
+        v.Disk.BeforeWrite = null;
+        Assert.Equal(bitmap, v.BitmapBytes());
+        CheckSparse(v.Fs, used, 0, Length, new byte[Length]);
+        v.Handle.Flush();
+        using (var original = v.Snapshot()) CheckSparse(original, used, 0, Length, new byte[Length]);
+        await v.Write(asyncIo, 0, payload);
+        v.Handle.Flush();
+        using var copy = v.Snapshot();
+        Assert.True(Data(copy).GetClusters().Count() > 1);
+        CheckSparse(copy, used + Length, 16, Length, payload);
+    }
+
+    private static SparseStream FragmentFreeSpace(Volume v)
+    {
+        var filler = v.Fs.OpenFile("filler", FileMode.Create);
+        v.Fs.SetAttributes("filler", v.Fs.GetAttributes("filler") | FileAttributes.SparseFile);
+        int clusters = (int)(v.Fs.AvailableSpace / Cluster) - 4;
+        filler.SetLength((long)clusters * Cluster);
+        // Keep four clusters available for metadata. Punch isolated holes in owned storage.
+        var data = v.Fs.GetFile(v.Fs.GetDirectoryEntry("filler")!.Value.Reference).GetAttribute(AttributeType.Data, null);
+        var fill = new byte[64 * Cluster];
+        for (int i = 0; i < clusters; i += 64)
+            data.RawBuffer.Write((long)i * Cluster, fill, 0, Math.Min(64, clusters - i) * Cluster);
+        for (int i = 2; i < 80; i += 2)
+            data.RawBuffer.Clear((long)i * Cluster, Cluster);
+        filler.Flush();
+        return filler;
     }
 
     private static NtfsAttribute Data(NtfsFileSystem fs) =>

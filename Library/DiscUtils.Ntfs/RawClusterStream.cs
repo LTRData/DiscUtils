@@ -54,7 +54,6 @@ internal sealed class RawClusterStream : ClusterStream
     private readonly File _file;
     private readonly NtfsAttribute _attribute;
     internal long MappingVersion { get; private set; }
-    internal long InitializedAllocationVersion { get; private set; }
 
     public RawClusterStream(INtfsContext context, CookedDataRuns cookedRuns, bool isMft, File file, NtfsAttribute attribute)
     {
@@ -333,8 +332,71 @@ internal sealed class RawClusterStream : ClusterStream
         }
     }
 
-    internal void FaultExposedHole(long vcn, Exception error) =>
-        _context.State.SetFault($"writing a newly mapped initialized sparse hole at VCN {vcn}", error);
+    internal int RunLength(long vcn, int maximum, out bool stored)
+    {
+        var run = _cookedRuns[_cookedRuns.FindDataRun(vcn, 0)];
+        stored = !run.IsSparse;
+        return (int)Math.Min(maximum, run.StartVcn + run.Length - vcn);
+    }
+
+    internal void WritePrivateClusters(long start, int count, ReadOnlySpan<byte> payload)
+    {
+        var index = _cookedRuns.FindDataRun(start, 0);
+        var receipt = _context.ClusterBitmap.AllocateClusters(count, ProposedStart(index), _isMft, AllocatedClusterCount);
+        try
+        {
+            receipt.Populate(_context, payload);
+            InstallPrivate(start, count, index, receipt);
+        }
+        catch (Exception error)
+        {
+            _context.ClusterBitmap.CancelReservation(receipt, error);
+            throw;
+        }
+    }
+
+    internal async ValueTask WritePrivateClustersAsync(long start, int count, ReadOnlyMemory<byte> payload, CancellationToken token)
+    {
+        var index = _cookedRuns.FindDataRun(start, 0);
+        var receipt = await _context.ClusterBitmap.AllocateClustersAsync(count, ProposedStart(index), _isMft,
+            AllocatedClusterCount, token).ConfigureAwait(false);
+        try
+        {
+            await receipt.PopulateAsync(_context, payload, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            InstallPrivate(start, count, index, receipt);
+        }
+        catch (Exception error)
+        {
+            await _context.ClusterBitmap.CancelReservationAsync(receipt, error).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private void InstallPrivate(long start, int count, int index, ClusterReservation receipt)
+    {
+        var end = checked(start + count);
+        var cursor = new ClusterReservation.Cursor(receipt);
+        try
+        {
+            for (var vcn = start; vcn < end;)
+            {
+                index = _cookedRuns.FindDataRun(vcn, index);
+                var run = IsolateSegment(ref index, vcn, end, false);
+                _cookedRuns.InstallSegment(index, receipt, ref cursor);
+                MappingChanged(vcn, run.Length);
+                vcn += run.Length;
+            }
+            if (!cursor.AtEnd) throw new IOException("Private reservation exceeds its target mapping");
+            receipt.State = ClusterReservation.Ownership.Transferred;
+        }
+        catch (Exception error) when (receipt.State == ClusterReservation.Ownership.Installing)
+        {
+            receipt.State = ClusterReservation.Ownership.Indeterminate;
+            _context.State.SetFault($"installing private storage at VCN {start}", error);
+            throw;
+        }
+    }
 
     private void MappingChanged(long vcn, long delta)
     {
@@ -345,8 +407,6 @@ internal sealed class RawClusterStream : ClusterStream
             var size = checked(primary.CompressedDataSize + delta * _bytesPerCluster);
             if (size < 0) throw new IOException("Mapped release exceeds recorded physical size");
             primary.CompressedDataSize = size;
-            if (delta > 0 && checked(vcn * _bytesPerCluster) < primary.InitializedDataLength)
-                ++InitializedAllocationVersion;
         }
         _file.MarkMftRecordDirty();
     }

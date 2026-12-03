@@ -154,25 +154,39 @@ public class CookedDataRuns
 
     internal void MakeNonSparse(int index, ClusterReservation reservation)
     {
+        var cursor = new ClusterReservation.Cursor(reservation);
+        InstallSegment(index, reservation, ref cursor);
+        if (!cursor.AtEnd) throw new IOException("Reservation exceeds its target mapping");
+    }
+
+    internal void InstallSegment(int index, ClusterReservation reservation, ref ClusterReservation.Cursor cursor)
+    {
         var run = _runs[index];
         var extent = run.AttributeExtent;
         var insertAt = extent.DataRuns.IndexOf(run.DataRun);
-        if (!run.IsSparse || insertAt < 0 || reservation.State != ClusterReservation.Ownership.Confirmed || reservation.Count == 0)
+        if (!run.IsSparse || insertAt < 0 ||
+            reservation.State is not (ClusterReservation.Ownership.Confirmed or ClusterReservation.Ownership.Installing))
             throw new IOException("Missing sparse mapping at reservation handoff");
 
-        var replacements = new CookedDataRun[reservation.Count];
+        var measure = cursor;
+        var remaining = run.Length;
+        int count = 0;
+        while (remaining > 0)
+        {
+            remaining -= measure.Take(remaining).Count;
+            ++count;
+        }
+        var replacements = new CookedDataRun[count];
         var lcn = run.StartLcn;
         var vcn = run.StartVcn;
         for (var i = 0; i < replacements.Length; i++)
         {
-            var range = reservation.Ranges[i];
+            var range = cursor.Take(run.StartVcn + run.Length - vcn);
             var raw = new DataRun(checked(range.Offset - lcn), range.Count, false);
             replacements[i] = new CookedDataRun(raw, vcn, lcn, extent);
             lcn = replacements[i].StartLcn;
             vcn = checked(vcn + raw.RunLength);
         }
-        if (vcn - run.StartVcn != run.Length)
-            throw new IOException("Reserved extent length does not match the target run");
 
         ReserveSlots(_runs, replacements.Length - 1);
         ReserveSlots(extent.DataRuns, replacements.Length - 1);
