@@ -337,19 +337,30 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         if (index * RecordSize >= _recordStream.Length)
         {
-            var currentRecordCount = _recordStream.Length / RecordSize;
-            var requiredRecordCount = index + 1;
-            var growthRecordCount = GetMftGrowthRecords();
-
-            var newEndIndex = Math.Max(
-                requiredRecordCount,
-                currentRecordCount + growthRecordCount);
-
-            newEndIndex = MathUtilities.RoundUp(
-                newEndIndex,
-                MinimumMftGrowthRecords);
-
-            _recordStream.SetLength(newEndIndex * RecordSize);
+            long newEndIndex;
+            try
+            {
+                var currentRecordCount = _recordStream.Length / RecordSize;
+                var requiredRecordCount = Math.Max(index + 1, currentRecordCount + GetMftGrowthRecords());
+                newEndIndex = MathUtilities.RoundUp(requiredRecordCount, MinimumMftGrowthRecords);
+                _recordStream.SetLength(newEndIndex * RecordSize);
+            }
+            catch (Exception error) when (!_state.IsFaulted)
+            {
+                // Only the bitmap reservation exists for this record. No FILE bytes have been written.
+                try
+                {
+                    using var release = _bitmap.Prepare(index, 1, false);
+                    _bitmap.Submit(release, error);
+                }
+                catch (Exception cleanup)
+                {
+                    var failure = new AggregateException("Unable to release the MFT record reservation", error, cleanup);
+                    _state.SetFault($"releasing MFT record {index}", failure);
+                    throw failure;
+                }
+                throw;
+            }
 
             for (var i = index; i < newEndIndex; ++i)
             {
