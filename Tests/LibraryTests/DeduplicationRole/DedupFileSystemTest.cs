@@ -8,6 +8,8 @@ using DiscUtils.DeduplicationRole;
 using DiscUtils.Ntfs;
 using DiscUtils.ReFs;
 using DiscUtils.Streams;
+using LibraryTests.Ntfs;
+using static LibraryTests.Dataset.DatasetManifest;
 using static LibraryTests.ReFs.ReFsFixtureTest;
 
 namespace LibraryTests.DeduplicationRole;
@@ -15,7 +17,8 @@ namespace LibraryTests.DeduplicationRole;
 /// <summary>
 /// <see cref="DedupFileSystemReader"/> over a file system, with the chunk store and the optimized files of the lab image <c>w2025-dedup</c>
 /// (Windows Server 2025, ReFS): read through the generic reader on the ReFS volume itself, and on an NTFS volume built in memory with a copy of the
-/// chunk store, the sparse stubs (with the data written since the optimization) and the reparse points.
+/// chunk store, the sparse stubs (with the data written since the optimization) and the reparse points. The separate Windows-optimized NTFS image
+/// supplies independent manifest lengths and hashes for its default and named streams.
 /// </summary>
 public class DedupFileSystemTest
 {
@@ -174,6 +177,46 @@ public class DedupFileSystemTest
             Assert.Equal(logicalHash, Hash(reader.OpenRead(optimized)));
             Assert.True(reader.IsDeduplicated(optimized + "::$DATA"));
             Assert.Equal(logicalHash, Hash(reader.OpenRead(optimized + "::$DATA")));
+        }
+    }
+
+    [Theory]
+    [NtfsFixtureData("w2025-dedup", 10)]
+    public void WindowsOptimizedNtfsMatchesManifest(string fixture, int optimizedCount)
+    {
+        var dataset = NtfsDatasetTest.Fixtures;
+        var entries = Entries(ForImage(dataset, fixture)).Where(e => Reparse(e) == DedupReader.ReparseTag).ToList();
+        Assert.Equal(optimizedCount, entries.Count);
+        using var disk = new DiscUtils.Vhdx.Disk(dataset.Path(fixture + ".vhdx"), FileAccess.Read);
+        using var volume = disk.Partitions!.Partitions.Single(p =>
+        {
+            using var candidate = p.Open();
+            return NtfsFileSystem.Detect(candidate);
+        }).Open();
+        using var fs = new NtfsFileSystem(volume, NtfsJournalMode.Ignore);
+        using var reader = new DedupFileSystemReader(fs);
+        foreach (bool transparent in new[] { true, false })
+        {
+            fs.NtfsOptions.ReadDeduplicatedFiles = transparent;
+            foreach (var entry in entries)
+            {
+                var path = Str(entry, "path")!;
+                Assert.True(reader.IsDeduplicated(path), path);
+                CheckStream(path, entry);
+                foreach (var named in Dataset.DatasetManifest.Streams(entry))
+                {
+                    var streamPath = path + ":" + Str(named, "name");
+                    Assert.False(reader.IsDeduplicated(streamPath));
+                    CheckStream(streamPath, named);
+                }
+            }
+        }
+
+        void CheckStream(string path, Dictionary<string, object?> entry)
+        {
+            using var stream = reader.OpenRead(path);
+            Assert.Equal(Num(entry, "length"), stream.Length);
+            Assert.Equal(Str(entry, "sha256"), Sha256Hex(stream));
         }
     }
 

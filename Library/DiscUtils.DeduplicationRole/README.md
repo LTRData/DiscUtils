@@ -57,10 +57,10 @@ An absent container in the directory listing, invalid stream map, bad checksum o
 
 - Synthetic containers, stream maps and the redirection table, and damaged reparse data and chunks (`Tests/LibraryTests/DeduplicationRole`).
 - The chunk decoders against Windows' own compressor (`Tests/LibraryTests/Compression`).
-- A Windows Server 2025 ReFS volume with deduplicated files (lab image `w2025-dedup`; needs `REFS_FIXTURE_ROOT`): every optimized file read on
+- A Windows Server 2025 ReFS volume with deduplicated files (lab image `w2025-dedup` in the ReFS dataset): every optimized file read on
   the ReFS volume, and on an NTFS volume built from it (the chunk store, the sparse stubs and the reparse points copied), matches the content
   Windows reports, both through `DedupFileSystemReader` and through `NtfsFileSystem.OpenFile`.
-- Not yet tested on an NTFS volume deduplicated by Windows itself.
+- On the Windows Server 2025 NTFS `w2025-dedup` image, all ten optimized unnamed streams and the named data stream match the lengths and SHA-256 hashes in the Windows manifest. The test exercises transparent NTFS access and explicit generic reconstruction. Set `DISCUTILS_DATASET` to the Test-Fixtures `dataset` directory to run both filesystem fixtures.
 
 ## Provenance
 
