@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
@@ -84,15 +85,33 @@ internal sealed class IndexEntry
         }
     }
 
-    public void Read(ReadOnlySpan<byte> buffer)
+    /// <summary>
+    /// Reads the entry at the start of <paramref name="buffer"/>, which ends where the entries of the node end.
+    /// </summary>
+    /// <returns>The length the entry has on disk.</returns>
+    public int Read(ReadOnlySpan<byte> buffer)
     {
+        if (buffer.Length < 0x10)
+        {
+            throw new InvalidDataException("Corrupt index node, entry outside of the node");
+        }
+
         var dataOffset = EndianUtilities.ToUInt16LittleEndian(buffer[..]);
         var dataLength = EndianUtilities.ToUInt16LittleEndian(buffer[0x02..]);
         var length = EndianUtilities.ToUInt16LittleEndian(buffer[0x08..]);
         var keyLength = EndianUtilities.ToUInt16LittleEndian(buffer[0x0A..]);
         Flags = (IndexEntryFlags)EndianUtilities.ToUInt16LittleEndian(buffer[0x0C..]);
 
-        if ((Flags & IndexEntryFlags.End) == 0)
+        // The key, the data of a view entry and the child pointer all lie inside the entry.
+        var isEnd = (Flags & IndexEntryFlags.End) != 0;
+        var content = 0x10 + (isEnd ? 0 : keyLength + (IsFileIndexEntry ? 0 : dataLength)) +
+                      ((Flags & IndexEntryFlags.Node) != 0 ? 8 : 0);
+        if (length > buffer.Length || content > length)
+        {
+            throw new InvalidDataException("Corrupt index node, entry outside of the node");
+        }
+
+        if (!isEnd)
         {
             KeyBuffer = StreamUtilities.GetUninitializedArray<byte>(keyLength);
             buffer.Slice(0x10, keyLength).CopyTo(KeyBuffer);
@@ -114,6 +133,8 @@ internal sealed class IndexEntry
         {
             ChildrenVirtualCluster = EndianUtilities.ToInt64LittleEndian(buffer[(length - 8)..]);
         }
+
+        return length;
     }
 
     public void WriteTo(Span<byte> buffer)

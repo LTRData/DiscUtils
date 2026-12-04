@@ -22,6 +22,7 @@
 
 using System;
 using System.Buffers;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
@@ -57,9 +58,20 @@ internal class IndexBlock : FixupRecordBase
             stream.ReadExactly(span);
             FromBytes(span);
         }
+        catch (ArgumentOutOfRangeException e)
+        {
+            throw new InvalidDataException("Corrupt index block, entry outside of the block", e);
+        }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        // A stale or misdirected block would put the entries of another part of the tree here.
+        if (_indexBlockVcn != (ulong)parentEntry.ChildrenVirtualCluster)
+        {
+            throw new InvalidDataException(
+                $"Corrupt index block, the block at VCN {parentEntry.ChildrenVirtualCluster} identifies itself as VCN {_indexBlockVcn}");
         }
     }
 

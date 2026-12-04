@@ -214,4 +214,173 @@ public class CorruptVolumeTest
         record.FromBytes(bytes);
         Assert.Equal(bytes.Length, record.Content.Length);
     }
+
+    private const int IndexBlockHeader = 0x18;
+
+    private static ushort U16(ReadOnlySpan<byte> bytes) => BinaryPrimitives.ReadUInt16LittleEndian(bytes);
+
+    // The offset of the end entry in a node that starts with its index header.
+    private static int EndEntry(ReadOnlySpan<byte> node)
+    {
+        var entry = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(node));
+        while ((U16(node[(entry + 0x0C)..]) & 2) == 0)
+        {
+            entry += U16(node[(entry + 8)..]);
+        }
+
+        return entry;
+    }
+
+    // The block with its update sequence array applied, as the driver sees it after reading.
+    private static byte[] ReadBlock(Stream allocation, long position, int size)
+    {
+        var block = new byte[size];
+        allocation.Position = position;
+        var done = 0;
+        while (done < size)
+        {
+            done += allocation.Read(block, done, size - done);
+        }
+
+        int array = U16(block.AsSpan(4));
+        for (var i = 1; i < U16(block.AsSpan(6)); i++)
+        {
+            block.AsSpan(array + 2 * i, 2).CopyTo(block.AsSpan(i * Sector - 2));
+        }
+
+        return block;
+    }
+
+    private static void WriteBlock(Stream allocation, long position, byte[] block)
+    {
+        int array = U16(block.AsSpan(4));
+        for (var i = 1; i < U16(block.AsSpan(6)); i++)
+        {
+            block.AsSpan(i * Sector - 2, 2).CopyTo(block.AsSpan(array + 2 * i));
+            block.AsSpan(array, 2).CopyTo(block.AsSpan(i * Sector - 2));
+        }
+
+        allocation.Position = position;
+        allocation.Write(block, 0, block.Length);
+    }
+
+    private delegate void IndexEdit(Stream allocation, IndexRoot root, byte[] rootNode);
+
+    // A directory "d" with enough names for several index blocks, whose index allocation is then edited.
+    private static MemoryStream VolumeWithIndex(IndexEdit edit)
+    {
+        var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        fs.CreateDirectory("d");
+        for (var i = 0; i < 300; i++)
+        {
+            fs.WriteAllBytes($@"d\a-file-with-quite-a-long-name-{i:D5}.txt", []);
+        }
+
+        File directory = fs.GetFile(fs.GetDirectoryEntry("d")!.Value.Reference);
+        var root = directory.GetStream(AttributeType.IndexRoot, "$I30")!.Value.GetContent<IndexRoot>();
+        byte[] rootBytes;
+        using (var stream = directory.OpenStream(AttributeType.IndexRoot, "$I30", FileAccess.Read))
+        {
+            rootBytes = ReadAll(stream);
+        }
+
+        using var allocation = directory.OpenStream(AttributeType.IndexAllocation, "$I30", FileAccess.ReadWrite);
+        Assert.True(allocation.Length >= 2 * root.IndexAllocationSize);
+        edit(allocation, root, rootBytes.AsSpan(IndexRoot.HeaderOffset).ToArray());
+        return image;
+    }
+
+    [Theory]
+    [InlineData("enumerate")]
+    [InlineData("find")]
+    [InlineData("add")]
+    public void AnIndexThatLeadsBackToItselfIsRefused(string operation)
+    {
+        using var image = VolumeWithIndex((allocation, root, rootNode) =>
+        {
+            var size = checked((int)root.IndexAllocationSize);
+
+            // Follow the last child pointer of each node down to a leaf.
+            var node = rootNode;
+            long vcn = -1;
+            byte[] block = null;
+            while (true)
+            {
+                var end = EndEntry(node);
+                if ((U16(node.AsSpan(end + 0x0C)) & 1) == 0)
+                {
+                    break;
+                }
+
+                vcn = BinaryPrimitives.ReadInt64LittleEndian(node.AsSpan(end + U16(node.AsSpan(end + 8)) - 8));
+                block = ReadBlock(allocation, root.GetBlockIndex(vcn) * size, size);
+                node = block.AsSpan(IndexBlockHeader).ToArray();
+            }
+
+            Assert.NotNull(block);
+
+            // Give the end entry of the leaf a child pointer: the leaf itself.
+            var leaf = block.AsSpan(IndexBlockHeader);
+            var last = EndEntry(leaf);
+            var used = BinaryPrimitives.ReadUInt32LittleEndian(leaf[4..]);
+            Assert.True(used + 8 <= BinaryPrimitives.ReadUInt32LittleEndian(leaf[8..]));
+            BinaryPrimitives.WriteUInt16LittleEndian(leaf[(last + 8)..], 0x18);
+            BinaryPrimitives.WriteUInt16LittleEndian(leaf[(last + 0x0C)..], 3);
+            BinaryPrimitives.WriteInt64LittleEndian(leaf[(last + 0x10)..], vcn);
+            BinaryPrimitives.WriteUInt32LittleEndian(leaf[4..], used + 8);
+            leaf[0x0C] = 1;
+            WriteBlock(allocation, root.GetBlockIndex(vcn) * size, block);
+        });
+
+        using var fs = Remount(image);
+        const string AfterEveryName = @"d\~after-every-name";
+        switch (operation)
+        {
+            case "enumerate":
+                Assert.Throws<InvalidDataException>(() => fs.GetFiles("d").Count());
+                break;
+            case "find":
+                Assert.Throws<InvalidDataException>(() => fs.FileExists(AfterEveryName));
+                break;
+            case "add":
+                Assert.Throws<InvalidDataException>(() => fs.WriteAllBytes(AfterEveryName, []));
+                break;
+        }
+    }
+
+    [Fact]
+    public void AnIndexBlockFromAnotherPositionIsRefused()
+    {
+        using var image = VolumeWithIndex((allocation, root, _) =>
+        {
+            var size = checked((int)root.IndexAllocationSize);
+            var first = new byte[size];
+            allocation.Position = 0;
+            Assert.Equal(size, allocation.Read(first, 0, size));
+            Assert.Equal("INDX"u8.ToArray(), first.AsSpan(0, 4).ToArray());
+            allocation.Position = size;
+            allocation.Write(first, 0, size);
+        });
+
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Throws<InvalidDataException>(() => fs.GetFiles("d").Count());
+    }
+
+    [Fact]
+    public void AnIndexEntryThatLeavesItsBlockIsRefused()
+    {
+        using var image = VolumeWithIndex((allocation, root, _) =>
+        {
+            var size = checked((int)root.IndexAllocationSize);
+            var block = ReadBlock(allocation, 0, size);
+            var node = block.AsSpan(IndexBlockHeader);
+            var entry = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(node));
+            BinaryPrimitives.WriteUInt16LittleEndian(node[(entry + 0x0A)..], 0xFFF0);
+            WriteBlock(allocation, 0, block);
+        });
+
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Throws<InvalidDataException>(() => fs.GetFiles("d").Count());
+    }
 }
