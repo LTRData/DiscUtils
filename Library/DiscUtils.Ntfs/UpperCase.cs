@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
 
@@ -174,9 +175,19 @@ internal readonly struct UpperCase : IComparer<string>
     {
         var table = (char[])Table.Clone();
 
+        var bytes = MemoryMarshal.AsBytes(table.AsSpan());
         using (var s = file.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite))
         {
-            s.Write(MemoryMarshal.AsBytes(table.AsSpan()));
+            s.Write(bytes);
+        }
+
+        // Windows stores the structure size and a CRC-64/NVME of the unnamed DATA in $Info.
+        var info = new byte[32];
+        EndianUtilities.WriteBytesLittleEndian(info.Length, info);
+        EndianUtilities.WriteBytesLittleEndian(Crc64LittleEndian.Compute(Crc64Algorithm.Nvme, bytes), info.AsSpan(8));
+        using (var stream = file.CreateStream(AttributeType.Data, "$Info").Open(FileAccess.Write))
+        {
+            stream.Write(info, 0, info.Length);
         }
 
         return new UpperCase(table);

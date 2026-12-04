@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using DiscUtils;
 using DiscUtils.Ntfs;
 using DiscUtils.Streams;
@@ -12,6 +13,27 @@ namespace LibraryTests.Ntfs;
 /// </summary>
 public class OnDiskInvariantTest
 {
+    [Fact]
+    public void FormattedUpCaseMatchesWindowsTableAndResidentInfo()
+    {
+        using var image = new SparseMemoryStream();
+        NtfsTestVolume.Format(image).Dispose();
+        using var reopened = new NtfsFileSystem(image);
+        var table = reopened.ReadAllBytes("$UpCase");
+        Assert.Equal(131072, table.Length);
+        using var sha = SHA256.Create();
+        Assert.Equal("41-C2-6B-C7-A1-2B-DA-EB-26-02-5C-93-11-86-97-C7-E3-EF-81-EE-04-8B-00-FE-5C-CE-2A-47-2E-0E-07-42",
+            BitConverter.ToString(sha.ComputeHash(table)));
+
+        // Complete resident value from independently Windows-formatted volumes.
+        byte[] expected = [
+            0x20, 0, 0, 0, 0, 0, 0, 0, 0x0C, 0x69, 0x1B, 0x6B, 0x77, 0x7E, 0xDC, 0xDA,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ];
+        Assert.Equal(expected, reopened.ReadAllBytes("$UpCase:$Info"));
+        Assert.False(reopened.GetFile(10).GetAttribute(AttributeType.Data, "$Info").IsNonResident);
+    }
+
     private static byte[] Pattern(int length)
     {
         var data = new byte[length];
