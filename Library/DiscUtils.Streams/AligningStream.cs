@@ -39,7 +39,12 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     private readonly bool _allowUnalignedReadContinuation;
     private long _position;
 
-    /// <summary>Wraps a stream whose I/O requests must begin on block boundaries.</summary>
+    /// <summary>Aligns backing reads and writes to whole blocks.</summary>
+    /// <param name="toWrap">The seekable backing stream.</param>
+    /// <param name="ownership">Whether disposing this wrapper disposes the backing stream.</param>
+    /// <param name="blockSize">The positive size of a backing block in bytes.</param>
+    /// <remarks>A short backing read may return partial progress. If accessing or preserving the requested
+    /// bytes would require a read within a block, the operation throws <see cref="IOException"/>.</remarks>
     public AligningStream(SparseStream toWrap, Ownership ownership, int blockSize)
         : this(toWrap, ownership, blockSize, false)
     {
@@ -47,10 +52,11 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
 
     /// <summary>Wraps a stream with the specified block size and short-read capability.</summary>
     /// <param name="toWrap">The seekable backing stream.</param>
-    /// <param name="ownership">The lifetime of the backing stream.</param>
-    /// <param name="blockSize">The alignment in bytes.</param>
-    /// <param name="allowUnalignedReadContinuation">True if the backing stream accepts byte-granular
-    /// continuation reads and writes ending in a partial final block. Leave false for block devices.</param>
+    /// <param name="ownership">Whether disposing this wrapper disposes the backing stream.</param>
+    /// <param name="blockSize">The positive size of a backing block in bytes.</param>
+    /// <param name="allowUnalignedReadContinuation">Use <see langword="true"/> for a byte-addressable
+    /// stream that can resume short reads at any byte and accept a partial final write. Use
+    /// <see langword="false"/> for a device requiring block-aligned requests.</param>
     public AligningStream(SparseStream toWrap, Ownership ownership, int blockSize, bool allowUnalignedReadContinuation)
         : base(toWrap, ownership, extents: null)
     {
@@ -96,11 +102,11 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     private async ValueTask<int> ReadWindowAsync(long start, Memory<byte> window, int required, int skip,
                                                   bool asyncIo, CancellationToken token)
     {
-        WrappedStream.Position = start;
         var done = 0;
         while (done < required)
         {
             token.ThrowIfCancellationRequested();
+            WrappedStream.Position = start + done;
             var rest = window[done..];
             var n = asyncIo
                 ? await WrappedStream.ReadAsync(rest, token).ConfigureAwait(false)
@@ -195,6 +201,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
     }
 
+    /// <inheritdoc/>
     public override long Seek(long offset, SeekOrigin origin)
     {
         var effectiveOffset = offset;

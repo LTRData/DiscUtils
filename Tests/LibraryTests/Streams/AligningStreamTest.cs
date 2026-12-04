@@ -99,6 +99,58 @@ public class AligningStreamTest
             base.ReadAsync(buffer[..Limit(buffer.Length)], token);
     }
 
+    // iSCSI segment reads use the submitted position and may return just one segment.
+    private sealed class SegmentedDevice(byte[] data)
+        : WrappingStream(FromStream(new MemoryStream(data), Ownership.Dispose), Ownership.Dispose)
+    {
+        public override int Read(Span<byte> buffer)
+        {
+            Assert.Equal(0, Position % 8);
+            Assert.Equal(0, buffer.Length % 8);
+            data.AsSpan((int)Position, 8).CopyTo(buffer);
+            return 8;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token) =>
+            new(Read(buffer.Span));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AlignedContinuationsUseTheNextDeviceOffset(bool asyncIo)
+    {
+        var data = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        using var stream = new AligningStream(new SegmentedDevice(data), Ownership.Dispose, 8);
+        stream.Position = 5;
+        var result = new byte[16];
+        var count = asyncIo ? await stream.ReadAsync(result, 0, result.Length) : stream.Read(result, 0, result.Length);
+        Assert.Equal(result.Length, count);
+        Assert.Equal(data.Skip(5).Take(result.Length), result);
+        Assert.Equal(21, stream.Position);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApmReportsRefusedOperations(bool passState)
+    {
+        var original = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+        using var storage = new MemoryStream(original.ToArray());
+        using var stream = new AligningStream(new ShortReader(storage, true), Ownership.Dispose, 8);
+        stream.Position = 3;
+        object? state = passState ? new object() : null;
+        var callback = new TaskCompletionSource<IAsyncResult>();
+        var write = stream.BeginWrite(new byte[1], 0, 1, r => callback.SetResult(r), state);
+        Assert.Same(write, await callback.Task);
+        Assert.Same(state, write.AsyncState);
+        Assert.Throws<IOException>(() => stream.EndWrite(write));
+        var read = stream.BeginRead(new byte[1], 0, 1, null, state);
+        Assert.Throws<IOException>(() => stream.EndRead(read));
+        Assert.Equal(3, stream.Position);
+        Assert.Equal(original, storage.ToArray());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
