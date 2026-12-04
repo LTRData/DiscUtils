@@ -30,7 +30,7 @@ dotnet test Tests/RegistrationTests/RegistrationTests.csproj -c Release -f net10
 dotnet test DiscUtils.slnx -c Release -f net11.0
 ```
 
-Use a test filter for focused regression work and then run affected broader suites. See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
+Use a test filter for focused regression work and then run affected broader suites. Exercise equivalent sync/async and other affected implementation paths, including relevant boundary and repeated-state cases; record the actual cases executed and any negative-control results. See [test design](IMPLEMENTATION_GUIDELINES.md#82-test-dimensions-and-state-transitions) and [protocol test guidelines](docs/protocol-implementation-guidelines.md#5-deterministic-protocol-tests). See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
 
 ### GitHub Actions
 
@@ -55,6 +55,12 @@ Keep reference images read-only; use disposable images for mutation and native c
 For shared-library or large integration changes, record the baseline revision, preserve individual test outcomes and run affected modern and legacy targets. Verify all relevant target-framework builds; a modern build is not evidence that the desktop or .NET Standard targets compile. On Linux, suitable Mono-based execution may supplement desktop verification; record the actual runtime and selection, and do not claim Windows-native coverage from it. Compare published API metadata and representative precompiled consumers when changing shared APIs.
 
 Distinguish product failures from runner acquisition, approval, testhost startup and dependency failures. A queued or unexecuted job is not a passing test. Inspect actual logs and failed assertions before retrying; do not weaken tests or change target declarations to obtain green CI. Preserve local working files and linked build outputs when redirecting build artifacts or cleaning intermediates.
+
+### Compiler, analyzer and style verification
+
+For code changes, inspect build output for affected library, utility and test projects on the relevant frameworks, not only test pass/fail summaries. Ensure compilation actually occurred; an incremental no-op build is not evidence that changed code is diagnostic-free. Compare baseline and changed builds under equivalent SDK, framework, configuration and analyzer settings when needed, recording diagnostic IDs, locations and causes rather than total counts alone. Fix newly introduced or newly exposed diagnostics attributable to the change (including consumers); report unavoidable residual warnings and pre-existing warnings separately. There is no requirement to clean unrelated historical diagnostics as part of a focused PR.
+
+Follow [.editorconfig](.editorconfig) even for style rules configured as suggestions or silent. Review changed C# code for style and documentation; use a scoped editor/analyzer/formatter check where feasible, not an unrestricted solution-wide rewrite. A clean compiler log is not proof of style compliance or complete documentation: [Directory.Build.props](Directory.Build.props) currently enables XML documentation generation but suppresses CS1591 and CS0649. Preserve existing severity settings unless changing them is explicitly in scope. [LibraryTests.csproj](Tests/LibraryTests/LibraryTests.csproj) enables nullable analysis; verify test fixtures and helpers as well as production code. Do not disable nullable analysis or introduce suppressions merely to hide new warnings. See [code quality requirements](IMPLEMENTATION_GUIDELINES.md#code-style-documentation-and-diagnostic-hygiene).
 
 ## Outputs and packages
 

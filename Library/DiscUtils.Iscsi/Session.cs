@@ -499,15 +499,12 @@ public sealed class Session : IDisposable
             {
                 if (inParameters[attr.Name] != null)
                 {
-                    var value = ProtocolKeyAttribute.GetValueAsObject(inParameters[attr.Name], propInfo.PropertyType);
-
-                    propInfo.GetSetMethod(true).Invoke(this, [value]);
+                    var answer = attr.Consume(this, propInfo, inParameters[attr.Name], _negotiatedParameters.ContainsKey(attr.Name));
                     inParameters.Remove(attr.Name);
 
-                    if (attr.Type == KeyType.Negotiated && !_negotiatedParameters.ContainsKey(attr.Name))
+                    if (answer != null)
                     {
-                        value = propInfo.GetGetMethod(true).Invoke(this, null);
-                        outParameters.Add(attr.Name, ProtocolKeyAttribute.GetValueAsString(value, propInfo.PropertyType));
+                        outParameters.Add(attr.Name, answer);
                         _negotiatedParameters.Add(attr.Name, string.Empty);
                     }
                 }
@@ -538,7 +535,7 @@ public sealed class Session : IDisposable
     [ProtocolKey("SessionType", null, KeyUsagePhase.SecurityNegotiation, KeySender.Initiator, KeyType.Declarative, UsedForDiscovery = true)]
     internal SessionType SessionType { get; set; }
 
-    [ProtocolKey("MaxConnections", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxConnections", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 1, MaximumValue = 65535)]
     internal int MaxConnections { get; set; }
 
     [ProtocolKey("InitiatorAlias", "", KeyUsagePhase.All, KeySender.Initiator, KeyType.Declarative)]
@@ -547,34 +544,34 @@ public sealed class Session : IDisposable
     [ProtocolKey("TargetPortalGroupTag", null, KeyUsagePhase.SecurityNegotiation, KeySender.Target, KeyType.Declarative)]
     internal int TargetPortalGroupTag { get; set; }
 
-    [ProtocolKey("InitialR2T", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("InitialR2T", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool InitialR2T { get; set; }
 
-    [ProtocolKey("ImmediateData", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("ImmediateData", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.And)]
     internal bool ImmediateData { get; set; }
 
-    [ProtocolKey("MaxBurstLength", "262144", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxBurstLength", "262144", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 512, MaximumValue = 16777215)]
     internal int MaxBurstLength { get; set; }
 
-    [ProtocolKey("FirstBurstLength", "65536", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("FirstBurstLength", "65536", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 512, MaximumValue = 16777215)]
     internal int FirstBurstLength { get; set; }
 
-    [ProtocolKey("DefaultTime2Wait", "2", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DefaultTime2Wait", "2", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Maximum, MinimumValue = 0, MaximumValue = 3600)]
     internal int DefaultTime2Wait { get; set; }
 
-    [ProtocolKey("DefaultTime2Retain", "20", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DefaultTime2Retain", "20", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 0, MaximumValue = 3600)]
     internal int DefaultTime2Retain { get; set; }
 
-    [ProtocolKey("MaxOutstandingR2T", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxOutstandingR2T", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 1, MaximumValue = 65535)]
     internal int MaxOutstandingR2T { get; set; }
 
-    [ProtocolKey("DataPDUInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DataPDUInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool DataPDUInOrder { get; set; }
 
-    [ProtocolKey("DataSequenceInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DataSequenceInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool DataSequenceInOrder { get; set; }
 
-    [ProtocolKey("ErrorRecoveryLevel", "0", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("ErrorRecoveryLevel", "0", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 0, MaximumValue = 2)]
     internal int ErrorRecoveryLevel { get; set; }
 
     #endregion
