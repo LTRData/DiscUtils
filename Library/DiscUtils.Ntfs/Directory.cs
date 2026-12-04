@@ -82,7 +82,9 @@ internal class Directory : File
     internal void RefreshEntry(DirectoryEntry entry)
     {
         State.ThrowIfFaulted();
-        if (Index.TryGetValue(entry.Details, out var current) && current == entry.Reference)
+        if (GetEntryByName(entry.Details.FileName) is { } current && current.Reference == entry.Reference &&
+            current.Details.FileNameNamespace == entry.Details.FileNameNamespace &&
+            string.Equals(current.Details.FileName, entry.Details.FileName, StringComparison.Ordinal))
         {
             UpdateEntry(entry);
         }

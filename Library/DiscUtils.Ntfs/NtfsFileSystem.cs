@@ -1655,6 +1655,14 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new InvalidOperationException("Cannot set a short name on hard links");
             }
 
+            if (givenNamespace == FileNameNamespace.Win32AndDos &&
+                dir.GetEntryByName(shortName) is { } existing && existing.Reference == givenEntry.Reference &&
+                existing.Details.FileNameNamespace == givenNamespace &&
+                existing.Details.FileName == givenEntry.Details.FileName)
+            {
+                return;
+            }
+
             // The new name may only take the place of this file's own DOS name in this directory
             if (dir.GetEntryByName(shortName) is { } clash &&
                 !(clash.Reference == givenEntry.Reference && clash.Details.FileNameNamespace == FileNameNamespace.Dos))

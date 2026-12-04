@@ -243,6 +243,45 @@ public class OnDiskInvariantTest
     }
 
     [Fact]
+    public void ClosingRenamedHardLinkPreservesItsCurrentSpelling()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Disabled;
+            fs.WriteAllBytes("original", [1]);
+            fs.CreateHardLink("original", "alias");
+            using var stream = fs.OpenFile("original", FileMode.Open, FileAccess.ReadWrite);
+            fs.MoveFile("original", "staging");
+            fs.MoveFile("staging", "ORIGINAL");
+            stream.WriteByte(2);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Contains("ORIGINAL", reopened.GetFiles("").Select(Path.GetFileName));
+        var entry = reopened.GetMasterFileTable()[reopened.GetFileId("alias") & 0xFFFFFFFFFFFFL];
+        Assert.Contains(entry.EnumerateAttributes(AttributeType.FileName).Cast<DiscUtils.Ntfs.Internals.FileNameAttribute>(),
+            name => name.FileName == "ORIGINAL");
+        Assert.Equal([2], reopened.ReadAllBytes("alias"));
+    }
+
+    [Fact]
+    public void ReassigningCombinedDosNamePreservesSingleEntry()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.WriteAllBytes("SMALL.TXT", [1]);
+            fs.SetShortName("SMALL.TXT", "SMALL.TXT");
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal([FileNameNamespace.Win32AndDos], Namespaces(reopened, "SMALL.TXT"));
+        Assert.Equal([1], reopened.ReadAllBytes("SMALL.TXT"));
+    }
+
+    [Fact]
     public void EmptyExtentEndsBeforeItStarts()
     {
         var first = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0, []);
