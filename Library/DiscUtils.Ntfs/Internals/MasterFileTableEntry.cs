@@ -33,12 +33,14 @@ public sealed class MasterFileTableEntry
 {
     private readonly INtfsContext _context;
     private readonly FileRecord _fileRecord;
+    private readonly FileRecordReference _reference;
 
     private FileRecord Record
     {
         get
         {
             _context.State.ThrowIfFaulted();
+            if (_fileRecord.Reference != _reference) throw new IOException("The inspected FILE record has changed identity");
             return _fileRecord;
         }
     }
@@ -47,6 +49,7 @@ public sealed class MasterFileTableEntry
     {
         _context = context;
         _fileRecord = fileRecord;
+        _reference = fileRecord.Reference;
     }
 
     /// <summary>
@@ -172,6 +175,11 @@ public sealed class MasterFileTableEntry
     /// <param name="access">Access</param>
     public SparseStream Open(IAttributeLocator attr, FileAccess access)
     {
+        if (IsDetached)
+        {
+            if (access != FileAccess.Read) throw new IOException("Detached MFT record streams are read-only");
+            return new BufferStream(GetRawBuffer(attr), FileAccess.Read);
+        }
         var directoryEntry = File.DirectoryEntry;
 
         if (directoryEntry is null)
@@ -191,14 +199,35 @@ public sealed class MasterFileTableEntry
     public long? GetInitializedDataSize(IAttributeLocator attr) =>
         File.GetInitializedDataSize(attr.Identifier, attr.AttributeType);
 
-    public IBuffer GetRawBuffer(IAttributeLocator attr) =>
-        File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+    /// <summary>
+    /// Gets the selected attribute buffer. Reacquire it after a change of representation,
+    /// extent layout or file identity. Buffers for detached records support read-only inspection.
+    /// </summary>
+    public IBuffer GetRawBuffer(IAttributeLocator attr)
+    {
+        if (!IsDetached) return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+        var record = Record.GetAttribute(attr.Identifier);
+        if (record == null || record.AttributeType != attr.AttributeType) throw new FileNotFoundException();
+        var buffer = record.GetReadOnlyDataBuffer(_context);
+        return new StreamBuffer(new BufferStream(buffer, FileAccess.Read), Ownership.Dispose);
+    }
+
+    private bool IsDetached => Record.BaseFile.Value != 0 || (Record.Flags & FileRecordFlags.InUse) == 0;
 
     internal File File
     {
         get
         {
-            _context.State.ThrowIfFaulted();
+            if (!IsDetached)
+            {
+                var current = _context.GetFileByRef(_reference);
+                if (current == null || current.MftReference != _reference)
+                {
+                    throw new IOException("The inspected file is no longer available");
+                }
+                return current;
+            }
+
             return field ??= new File(_context, _fileRecord);
         }
     }

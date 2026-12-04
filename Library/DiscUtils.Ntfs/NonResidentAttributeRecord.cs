@@ -343,7 +343,10 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
         _lastVCN = (ulong)splitVcn - 1;
 
-        return new NonResidentAttributeRecord(_type, _name, 0, _flags, splitVcn, newRecordRuns);
+        return new NonResidentAttributeRecord(_type, _name, 0, _flags, splitVcn, newRecordRuns)
+        {
+            _compressionUnitSize = _compressionUnitSize,
+        };
     }
 
     public override void Dump(TextWriter writer, string indent)

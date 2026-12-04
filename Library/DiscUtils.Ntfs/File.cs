@@ -600,12 +600,17 @@ internal class File
         foreach (var attr in truncateAttrs)
         {
             attr.GetDataBuffer().SetCapacity(0);
+            attr.PrimaryRecord.Retired = true;
         }
 
         // If the attribute list record remains, free any possible clusters it owns.  We've now freed
         // all clusters.
         var attrList = GetAttribute(AttributeType.AttributeList, null);
-        attrList?.GetDataBuffer().SetCapacity(0);
+        if (attrList != null)
+        {
+            attrList.GetDataBuffer().SetCapacity(0);
+            attrList.PrimaryRecord.Retired = true;
+        }
 
         // Now go through the MFT records, freeing them up
         foreach (var mftRecord in _records)
@@ -788,9 +793,10 @@ internal class File
     {
         attr.GetDataBuffer().SetCapacity(0);
 
-        foreach (var extentRef in attr.Extents.Keys)
+        foreach (var extent in attr.Extents)
         {
-            RemoveAttributeExtent(extentRef);
+            extent.Value.Retired = true;
+            RemoveAttributeExtent(extent.Key);
         }
     }
 

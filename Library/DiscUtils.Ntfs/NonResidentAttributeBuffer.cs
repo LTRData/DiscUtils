@@ -50,7 +50,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         };
     }
 
-    public override bool CanWrite => !_sourceRecord.Retired && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
+    public override bool CanWrite => IsCurrent && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
 
     public override long Capacity
     {

@@ -33,6 +33,8 @@ namespace DiscUtils.Ntfs;
 internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
 {
     protected readonly AttributeRecord _sourceRecord;
+    private readonly NtfsAttribute _ownerAttribute;
+    private readonly long _generation;
     protected ClusterStream _activeStream;
 
     protected long _bytesPerCluster;
@@ -48,6 +50,8 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
     public NonResidentDataBuffer(INtfsContext context, CookedDataRuns cookedRuns, bool isMft, File file = null, NtfsAttribute attribute = null)
     {
         _sourceRecord = attribute?.PrimaryRecord;
+        _ownerAttribute = attribute;
+        _generation = attribute?.RawBufferGeneration ?? 0;
         _context = context;
         _cookedRuns = cookedRuns;
 
@@ -58,10 +62,13 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
         _ioBuffer = StreamUtilities.GetUninitializedArray<byte>((int)_bytesPerCluster);
     }
 
+    protected bool IsCurrent => _sourceRecord?.Retired != true &&
+        (_ownerAttribute == null || _ownerAttribute.RawBufferGeneration == _generation);
+
     protected void CheckRepresentation()
     {
         _context.State.ThrowIfFaulted();
-        if (_sourceRecord?.Retired == true) throw new IOException("Attribute representation has been replaced");
+        if (!IsCurrent) throw new IOException("Attribute representation has been replaced");
     }
 
     public long VirtualClusterCount
@@ -73,7 +80,7 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
         }
     }
 
-    public override bool CanRead => _sourceRecord?.Retired != true && !_context.State.IsFaulted && _context.RawStream.CanRead;
+    public override bool CanRead => IsCurrent && !_context.State.IsFaulted && _context.RawStream.CanRead;
 
     public override bool CanWrite => false;
 
