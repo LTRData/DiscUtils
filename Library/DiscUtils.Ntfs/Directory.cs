@@ -73,6 +73,21 @@ internal class Directory : File
         UpdateRecordInMft();
     }
 
+    /// <summary>
+    /// Refreshes the duplicated file information of an entry that is still present.
+    /// </summary>
+    /// <param name="entry">The entry, as it was when the file was opened.</param>
+    /// <remarks>The name may have been renamed, removed or given to another file since. Such an
+    /// entry is left alone: it must not be added again or redirected.</remarks>
+    internal void RefreshEntry(DirectoryEntry entry)
+    {
+        State.ThrowIfFaulted();
+        if (Index.TryGetValue(entry.Details, out var current) && current == entry.Reference)
+        {
+            UpdateEntry(entry);
+        }
+    }
+
     public override void Dump(TextWriter writer, string indent)
     {
         writer.WriteLine($"{indent}DIRECTORY ({base.ToString()})");

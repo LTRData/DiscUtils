@@ -199,4 +199,50 @@ public class OnDiskInvariantTest
         Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("NEW.TXT"));
         Assert.Equal(new[] { "a long file name.txt" }, reopened.GetFiles("").Select(Path.GetFileName).ToArray());
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClosingAStreamDoesNotRestoreTheNameItWasOpenedBy(bool replaced)
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("old", [1]);
+            using (var stream = fs.OpenFile("old", FileMode.Open, FileAccess.ReadWrite))
+            {
+                fs.MoveFile("old", "new");
+                if (replaced)
+                {
+                    // Another file takes the name; the open stream must not redirect it.
+                    fs.WriteAllBytes("old", [9, 9]);
+                }
+
+                stream.Position = 1;
+                stream.WriteByte(2);
+            }
+
+            Verify(fs);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Verify(reopened);
+
+        void Verify(NtfsFileSystem fs)
+        {
+            Assert.Equal(new byte[] { 1, 2 }, fs.ReadAllBytes("new"));
+            Assert.Equal(1, fs.GetHardLinkCount("new"));
+            if (replaced)
+            {
+                Assert.Equal(new byte[] { 9, 9 }, fs.ReadAllBytes("old"));
+                Assert.NotEqual(fs.GetFileId("new"), fs.GetFileId("old"));
+            }
+            else
+            {
+                Assert.False(fs.FileExists("old"));
+            }
+
+            Assert.Equal(replaced ? 2 : 1, fs.GetFiles("").Count());
+        }
+    }
 }
