@@ -245,4 +245,52 @@ public class OnDiskInvariantTest
             Assert.Equal(replaced ? 2 : 1, fs.GetFiles("").Count());
         }
     }
+
+    [Fact]
+    public void EmptyExtentEndsBeforeItStarts()
+    {
+        var first = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0, new List<DataRun>());
+        Assert.Equal(-1, first.LastVcn);
+
+        var later = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 16, new List<DataRun>());
+        Assert.Equal(15, later.LastVcn);
+
+        var mapped = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 16,
+            new List<DataRun> { new(100, 3, false), new(0, 5, true) });
+        Assert.Equal(23, mapped.LastVcn);
+    }
+
+    [Fact]
+    public void EmptyDataMadeNonResidentByRecordOverflowHasNoLastCluster()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("empty", []);
+
+            // Each long name takes about a quarter of a 1 KiB file record.
+            for (var i = 0; i < 12; i++)
+            {
+                fs.CreateHardLink("empty", new string((char)('a' + i), 120));
+            }
+
+            Verify(fs);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Verify(reopened);
+
+        static void Verify(NtfsFileSystem fs)
+        {
+            var file = fs.GetFile(fs.GetDirectoryEntry("empty")!.Value.Reference);
+            var data = file.GetAttribute(AttributeType.Data, null);
+            Assert.True(data.IsNonResident, "The overflow is expected to move the empty data out of the record");
+            var record = (NonResidentAttributeRecord)data.PrimaryRecord;
+            Assert.Empty(record.DataRuns);
+            Assert.Equal(0, record.StartVcn);
+            Assert.Equal(-1, record.LastVcn);
+            Assert.Equal(0, record.AllocatedLength);
+            Assert.Equal(13, fs.GetHardLinkCount("empty"));
+        }
+    }
 }

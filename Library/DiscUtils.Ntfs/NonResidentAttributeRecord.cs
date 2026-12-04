@@ -77,15 +77,15 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
             _compressionUnitSize = DefaultCompressionUnitSize;
         }
 
-        if (dataRuns != null && dataRuns.Count != 0)
+        // An extent without runs ends one cluster before it starts, so an empty
+        // attribute has HighestVcn = LowestVcn - 1 (that is -1 for the first extent).
+        _lastVCN = unchecked(_startingVCN - 1);
+        if (dataRuns != null)
         {
-            _lastVCN = _startingVCN;
             foreach (var run in dataRuns)
             {
-                _lastVCN += (ulong)run.RunLength;
+                _lastVCN = unchecked(_lastVCN + (ulong)run.RunLength);
             }
-
-            _lastVCN -= 1;
         }
     }
 
