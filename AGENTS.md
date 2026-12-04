@@ -19,6 +19,13 @@ The shared correctness, testing and review requirements in the implementation gu
 - Respect the existing checkout and contributor history. Inspect the live branch before publication; stage intended paths explicitly and preserve unrelated local files, generated directories and linked build outputs. Do not create another checkout, rewrite history or force-push without authorization.
 - Keep changes scoped to the requested work. Distinguish implemented, unsupported and deferred features, and state which tests actually ran. Do not merge pull requests or change release/signing policies unless explicitly requested.
 
+## Code style, documentation and diagnostic hygiene
+
+- Follow the applicable [.editorconfig](.editorconfig), project build settings and established local conventions in production code, tests and test helpers. Style suggestions and silent diagnostics are not permission to ignore the intended style. Keep formatting changes limited to affected code.
+- Document new or changed public/protected contracts with meaningful XML documentation (or appropriate `<inheritdoc/>`), and document non-obvious internal invariants and test helpers where useful. Existing suppression of missing-documentation warnings does not remove this expectation.
+- Respect the project's nullable context and express real initialization and lifetime invariants, including in test fixtures. Use constructors, initializers or `required` for genuinely mandatory initialization, nullable annotations for genuinely optional values, and appropriate checks or flow annotations. Do not mask warnings with unjustified `null!`, blanket suppression or disabling nullable analysis; do not make public API compatibility changes merely to silence a diagnostic.
+- Build affected production and test projects for relevant target frameworks and review actual compiler/analyzer diagnostics. Introduce no new unexplained warnings attributable to the change, including in unchanged consumers. Distinguish pre-existing warnings from regressions; fix new diagnostics at their cause or explicitly document and justify unavoidable exceptions. See [code quality requirements](IMPLEMENTATION_GUIDELINES.md#code-style-documentation-and-diagnostic-hygiene) and [BUILD.md](BUILD.md#compiler-analyzer-and-style-verification).
+
 ## Required implementation and review procedure
 
 - Before editing, identify the affected contracts, counterpart implementations, state transitions and boundary/failure cases. For externally defined behavior, derive the expected behavior from the applicable specification or independent reference.
