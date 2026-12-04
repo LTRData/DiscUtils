@@ -365,6 +365,13 @@ internal class FileRecord : FixupRecordBase
 
     private void ReadAttributes(ReadOnlySpan<byte> buffer)
     {
+        if (RealSize > AllocatedSize || AllocatedSize > buffer.Length ||
+            _firstAttributeOffset < UpdateSequenceOffset + UpdateSequenceSize ||
+            (_firstAttributeOffset & 7) != 0 || _firstAttributeOffset > (long)RealSize - 4)
+        {
+            throw new IOException("Corrupt file record, invalid attribute boundaries");
+        }
+        buffer = buffer[..(int)RealSize];
         int focus = _firstAttributeOffset;
         while (true)
         {

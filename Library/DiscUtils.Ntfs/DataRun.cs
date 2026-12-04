@@ -60,9 +60,13 @@ public class DataRun
     /// <remarks><see cref="RunOffset"/> is the signed distance from the previous run's start cluster. A pair without an
     /// offset field describes a sparse run.</remarks>
     /// <exception cref="IOException">A field is longer than eight bytes, the pair does not fit in
-    /// <paramref name="buffer"/>, or the cluster count is negative.</exception>
+    /// <paramref name="buffer"/>, or the cluster count is not positive.</exception>
     public int Read(ReadOnlySpan<byte> buffer)
     {
+        if (buffer.IsEmpty)
+        {
+            throw new IOException("Incomplete mapping pair");
+        }
         var runOffsetSize = (buffer[0] >> 4) & 0x0F;
         var runLengthSize = buffer[0] & 0x0F;
 
@@ -72,9 +76,9 @@ public class DataRun
         }
 
         RunLength = ReadVarLong(buffer.Slice(1, runLengthSize));
-        if (RunLength < 0)
+        if (RunLength <= 0)
         {
-            throw new IOException("Corrupt attribute, mapping pair with a negative cluster count");
+            throw new IOException("Corrupt attribute, mapping pair with a nonpositive cluster count");
         }
 
         RunOffset = ReadVarLong(buffer.Slice(1 + runLengthSize, runOffsetSize));

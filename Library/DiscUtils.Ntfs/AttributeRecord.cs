@@ -102,6 +102,11 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
             return null;
         }
 
+        if (buffer.Length < 0x10)
+        {
+            throw new IOException("Incomplete attribute record header");
+        }
+
         if (buffer[0x08] != 0x00)
         {
             return new NonResidentAttributeRecord(buffer, out length);

@@ -52,7 +52,7 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         : base(type, name, id, flags)
     {
         _nonResidentFlag = 1;
-        DataRuns = [new DataRun(firstCluster, (long)numClusters, false)];
+        DataRuns = numClusters == 0 ? [] : [new DataRun(firstCluster, checked((long)numClusters), false)];
         _lastVCN = numClusters - 1;
         _dataAllocatedSize = bytesPerCluster * numClusters;
         _dataRealSize = bytesPerCluster * numClusters;
@@ -166,6 +166,17 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         }
     }
 
+    internal bool HasImplicitHighestVcn { get; private set; }
+
+    internal void ValidateImplicitCoverage(long clusterSize, int extentCount)
+    {
+        if (HasImplicitHighestVcn && (extentCount != 1 || AllocatedLength < 0 ||
+            AllocatedLength % clusterSize != 0 || AllocatedLength / clusterSize != LastVcn + 1))
+        {
+            throw new IOException("Implicit highest VCN disagrees with the single extent allocation");
+        }
+    }
+
     public override long StartVcn => (long)_startingVCN;
 
     public void ReplaceRun(DataRun oldRun, DataRun newRun)
@@ -224,6 +235,7 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
     public override IBuffer GetReadOnlyDataBuffer(INtfsContext context)
     {
+        ValidateImplicitCoverage(context.BiosParameterBlock.BytesPerCluster, 1);
         return new NonResidentDataBuffer(context, this);
     }
 
@@ -381,6 +393,10 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
         if ((Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0 && _dataRunsOffset > 0x40)
         {
+            if (length < 0x48)
+            {
+                throw new IOException("Incomplete compressed size in nonresident header");
+            }
             _compressedSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x40..]);
         }
 
@@ -395,6 +411,8 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         var pairs = buffer;
         DataRuns = [];
         int pos = _dataRunsOffset;
+        long vcn = StartVcn, lcn = 0;
+        if (vcn < 0) throw new IOException("Invalid lowest VCN");
         while (true)
         {
             if (pos >= pairs.Length)
@@ -409,7 +427,30 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
             var run = new DataRun();
             pos += run.Read(pairs[pos..]);
+            if (run.RunLength > long.MaxValue - vcn)
+            {
+                throw new IOException("Virtual run exceeds the addressable cluster range");
+            }
+            vcn += run.RunLength;
+            if (!run.IsSparse)
+            {
+                if (run.RunOffset < -lcn || run.RunOffset > long.MaxValue - lcn)
+                    throw new IOException("Invalid relative physical cluster address");
+                lcn += run.RunOffset;
+                if (run.RunLength > long.MaxValue - lcn)
+                    throw new IOException("Physical run exceeds the addressable cluster range");
+            }
             DataRuns.Add(run);
+        }
+        if (StartVcn == 0 && LastVcn == 0 && vcn != 1)
+        {
+            // Some single-extent attributes use zero for an unspecified highest VCN.
+            HasImplicitHighestVcn = true;
+            LastVcn = vcn - 1;
+        }
+        else if (LastVcn != vcn - 1)
+        {
+            throw new IOException("Mapping pairs do not cover the declared VCN interval");
         }
     }
 }

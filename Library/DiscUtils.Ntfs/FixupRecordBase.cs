@@ -80,6 +80,10 @@ internal abstract class FixupRecordBase
 
     public void FromBytes(Span<byte> buffer, bool ignoreMagic = false)
     {
+        if (buffer.Length < Sizes.Sector || buffer.Length % Sizes.Sector != 0)
+        {
+            throw new IOException("Incomplete multi-sector record");
+        }
         var diskMagic = EncodingUtilities
             .GetLatin1Encoding()
             .GetString(buffer[..4]);
@@ -110,7 +114,7 @@ internal abstract class FixupRecordBase
         if (UpdateSequenceCount != (buffer.Length / Sizes.Sector) + 1 ||
             UpdateSequenceOffset < minimumOffset || (UpdateSequenceOffset & 1) != 0 ||
             UpdateSequenceOffset >= Sizes.Sector ||
-            UpdateSequenceOffset + (2 * UpdateSequenceCount) > buffer.Length)
+            UpdateSequenceOffset + (2 * UpdateSequenceCount) > Sizes.Sector - 2)
         {
             throw new IOException("Corrupt file system record found: invalid update sequence array");
         }

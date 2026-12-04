@@ -950,7 +950,12 @@ internal class File
             var attrList = attrListAttr.Content;
             _attributes.Add(attrListAttr);
 
-            foreach (var record in attrList)
+            if (isMft && _mft.IsBootstrapping)
+                _mft.ResolveBootstrapExtents(_records[0], attrList);
+            IEnumerable<AttributeListRecord> entries = isMft
+                ? attrList.OrderBy(r => r.Type).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.StartVcn)
+                : attrList;
+            foreach (var record in entries)
             {
                 var attrFileRecord = _records[0];
                 if (record.BaseFileReference.MftIndex != _records[0].MasterFileTableIndex)
@@ -965,18 +970,10 @@ internal class File
                     }
                 }
 
-                if (isMft && attrFileRecord != null && attrFileRecord != _records[0]
-                    && ((attrFileRecord.Flags & FileRecordFlags.InUse) == 0
-                        || attrFileRecord.BaseFile.MftIndex != MasterFileTable.MftIndex))
-                {
-                    // The MFT bitmap cannot be asked yet, so the record has to say itself that it belongs to $MFT.
-                    throw new IOException(
-                        $"Corrupt $MFT: its attribute list names record {record.BaseFileReference.MftIndex}, which is not a record of $MFT");
-                }
-
                 if (attrFileRecord != null)
                 {
-                    var attrRec = attrFileRecord.GetAttribute(record.AttributeId);
+                    var attrRec = isMft ? MasterFileTable.ValidateListedRecord(_records[0], attrFileRecord, record)
+                        : attrFileRecord.GetAttribute(record.AttributeId);
 
                     if (attrRec != null)
                     {
@@ -985,7 +982,7 @@ internal class File
                             lastAttr = NtfsAttribute.FromRecord(this, record.BaseFileReference, attrRec);
                             _attributes.Add(lastAttr);
                         }
-                        else if (lastAttr != null)
+                        else if (lastAttr != null && (!isMft || (lastAttr.Type == record.Type && lastAttr.Name == record.Name)))
                         {
                             lastAttr.AddExtent(record.BaseFileReference, attrRec);
                         }
@@ -994,11 +991,6 @@ internal class File
                             throw new InvalidDataException("Attribute listed in AttributeList not found");
                         }
 
-                        if (isMft && attrRec.AttributeType == AttributeType.Data && attrRec.Name == null)
-                        {
-                            // The records the next extents sit in may lie in this one.
-                            _context.Mft?.AddBootstrapExtent(attrRec);
-                        }
                     }
                     else if (isMft)
                     {
@@ -1023,6 +1015,14 @@ internal class File
             foreach (var record in _records[0].Attributes)
             {
                 _attributes.Add(NtfsAttribute.FromRecord(this, MftReference, record));
+            }
+        }
+
+        foreach (var attribute in _attributes)
+        {
+            if (attribute.PrimaryRecord is NonResidentAttributeRecord { HasImplicitHighestVcn: true } primary)
+            {
+                primary.ValidateImplicitCoverage(_context.BiosParameterBlock.BytesPerCluster, attribute.Extents.Count);
             }
         }
     }

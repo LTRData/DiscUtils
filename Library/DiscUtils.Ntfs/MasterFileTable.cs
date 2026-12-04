@@ -122,6 +122,10 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     // Until $MFT is open as a file, the parts of it that its extents have described so far. An extent of $MFT
     // can sit in any record, so reading the later ones takes the mapping the earlier ones gave.
     private readonly Stream _rawStream;
+    private readonly long _mftStart;
+    private readonly long _volumeClusters;
+    private NonResidentAttributeRecord _bootstrapPrimary;
+    internal bool IsBootstrapping => _bootstrapPrimary != null && _self == null;
     private readonly List<(long Vcn, long Lcn, long Count)> _bootstrapRuns = [];
 
     public NtfsAttribute DataAttribute => field ??= _self.GetAttribute(AttributeType.Data, null);
@@ -136,8 +140,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         _sectorsPerCluster = bpb.SectorsPerCluster;
 
         // Temporary record stream - until we've bootstrapped the MFT properly
-        _recordStream = new SubStream(context.RawStream, bpb.MftCluster * bpb.SectorsPerCluster * bpb.BytesPerSector,
-            24 * RecordSize);
+        _mftStart = bpb.MftCluster;
+        _volumeClusters = Math.Min(bpb.TotalSectors64 / _sectorsPerCluster, context.RawStream.Length / BytesPerCluster);
+        _recordStream = new SubStream(context.RawStream, checked(_mftStart * BytesPerCluster), RecordSize);
 
         _options = context.Options;
         _state = context.State;
@@ -231,42 +236,121 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         _recordStream.Position = 0;
         var mftSelfRecord = new FileRecord(_bytesPerSector, _state);
         mftSelfRecord.FromStream(_recordStream, RecordSize);
-        _recordCache[MftIndex] = mftSelfRecord;
-        AddBootstrapExtent(mftSelfRecord.GetAttribute(AttributeType.Data, null));
-        return mftSelfRecord;
+        return StartBootstrap(mftSelfRecord);
     }
 
-    /// <summary>
-    /// Tells the table where one more piece of its own data lies, while $MFT is still being put together.
-    /// </summary>
-    internal void AddBootstrapExtent(AttributeRecord extent)
+    internal FileRecord StartBootstrap(FileRecord root)
     {
-        if (_self != null || extent is not NonResidentAttributeRecord nonResident)
+        if (root.MasterFileTableIndex != 0 || root.BaseFile.Value != 0 || root.SequenceNumber == 0 ||
+            (root.Flags & FileRecordFlags.InUse) == 0 ||
+            root.Attributes.Count(attr => attr.AttributeType == AttributeType.Data && attr.Name == null && attr.StartVcn == 0) != 1 ||
+            root.GetAttribute(AttributeType.Data, null) is not NonResidentAttributeRecord data ||
+            data.StartVcn != 0 || data.DataLength < RecordSize || data.DataLength % RecordSize != 0 ||
+            data.InitializedDataLength < RecordSize || data.InitializedDataLength % RecordSize != 0 ||
+            data.InitializedDataLength > data.DataLength ||
+            data.AllocatedLength < data.DataLength || data.AllocatedLength % BytesPerCluster != 0)
         {
-            return;
+            throw new IOException("Corrupt $MFT base FILE record or unnamed DATA lengths");
         }
 
-        if (nonResident.StartVcn == 0)
+        data.ValidateImplicitCoverage(BytesPerCluster, 1);
+        _bootstrapPrimary = data;
+        AddBootstrapExtent(data);
+        if (_bootstrapRuns.Count == 0 || _bootstrapRuns[0].Lcn != _mftStart)
+            throw new IOException("The first $MFT run disagrees with the boot sector");
+        _recordCache[MftIndex] = root;
+        return root;
+    }
+
+    private void AddBootstrapExtent(NonResidentAttributeRecord extent)
+    {
+        if (extent.Flags != AttributeFlags.None || extent.DataRuns.Count == 0 || extent.StartVcn < 0 ||
+            extent.LastVcn >= _bootstrapPrimary.AllocatedLength / BytesPerCluster)
         {
-            _bootstrapRuns.Clear();
+            throw new IOException("Unsupported or invalid $MFT DATA extent");
         }
 
-        var vcn = nonResident.StartVcn;
+        var vcn = extent.StartVcn;
         long lcn = 0;
-        foreach (var run in nonResident.DataRuns)
+        foreach (var run in extent.DataRuns)
         {
-            if (!run.IsSparse)
-            {
-                lcn += run.RunOffset;
-                _bootstrapRuns.Add((vcn, lcn, run.RunLength));
-            }
+            if (run.IsSparse || run.RunLength <= 0 || run.RunOffset < -lcn || run.RunOffset > long.MaxValue - lcn)
+                throw new IOException("Invalid physical $MFT run");
+            lcn += run.RunOffset;
+            if (lcn > _volumeClusters - run.RunLength ||
+                vcn > _bootstrapPrimary.AllocatedLength / BytesPerCluster - run.RunLength)
+                throw new IOException("$MFT run exceeds volume or allocation bounds");
 
+            _bootstrapRuns.Add((vcn, lcn, run.RunLength));
             vcn += run.RunLength;
+        }
+        if (extent.LastVcn != vcn - 1) throw new IOException("Incorrect $MFT extent coverage");
+
+        long virtualEnd = 0, physicalEnd = 0;
+        foreach (var run in _bootstrapRuns.OrderBy(run => run.Lcn))
+        {
+            if (run.Lcn < physicalEnd) throw new IOException("Overlapping physical $MFT runs");
+            physicalEnd = run.Lcn + run.Count;
+        }
+        _bootstrapRuns.Sort(static (a, b) => a.Vcn.CompareTo(b.Vcn));
+        foreach (var run in _bootstrapRuns)
+        {
+            if (run.Vcn < virtualEnd) throw new IOException("Overlapping virtual $MFT runs");
+            virtualEnd = run.Vcn + run.Count;
+        }
+    }
+
+    internal static AttributeRecord ValidateListedRecord(FileRecord root, FileRecord carrier, AttributeListRecord entry)
+    {
+        var attr = carrier?.GetAttribute(entry.AttributeId);
+        if (carrier == null || carrier.Reference != entry.BaseFileReference ||
+            (carrier.Flags & FileRecordFlags.InUse) == 0 ||
+            (carrier != root && carrier.BaseFile != root.Reference) ||
+            attr == null || attr.AttributeType != entry.Type || attr.Name != entry.Name ||
+            (ulong)attr.StartVcn != entry.StartVcn)
+        {
+            throw new IOException($"Corrupt $MFT: its attribute list names record {entry.BaseFileReference.MftIndex} that is not a record of $MFT with the listed identity");
+        }
+        return attr;
+    }
+
+    internal void ResolveBootstrapExtents(FileRecord root, AttributeList list)
+    {
+        var pending = list.Where(entry => entry.Type == AttributeType.Data && entry.Name == null).ToList();
+        if (pending.Count(entry => entry.StartVcn == 0) != 1 ||
+            root.Attributes.Any(attr => attr.AttributeType == AttributeType.Data && attr.Name == null &&
+                !pending.Any(entry => entry.BaseFileReference == root.Reference && entry.AttributeId == attr.AttributeId)))
+            throw new IOException("Missing or repeated primary $MFT DATA extent");
+
+        while (pending.Count != 0)
+        {
+            var count = pending.Count;
+            for (var i = pending.Count - 1; i >= 0; --i)
+            {
+                var entry = pending[i];
+                var slot = entry.BaseFileReference.MftIndex;
+                var carrier = slot == 0 ? root : GetRecord(slot, false);
+                if (carrier == null) continue;
+                if (ValidateListedRecord(root, carrier, entry) is not NonResidentAttributeRecord extent)
+                    throw new IOException("Resident $MFT DATA extent");
+                if (entry.StartVcn == 0)
+                {
+                    if (extent != _bootstrapPrimary) throw new IOException("Conflicting primary $MFT DATA extent");
+                }
+                else
+                {
+                    AddBootstrapExtent(extent);
+                }
+                pending.RemoveAt(i);
+            }
+            if (count == pending.Count) throw new IOException($"Corrupt $MFT: record {pending[0].BaseFileReference.MftIndex} cannot be read from its known extents");
         }
     }
 
     private FileRecord ReadBootstrapRecord(long index, bool ignoreMagic)
     {
+        if (index < 0 || index >= _bootstrapPrimary.InitializedDataLength / RecordSize || index > uint.MaxValue)
+            return null;
         var buffer = new byte[RecordSize];
         var start = index * RecordSize;
         var done = 0;
@@ -305,8 +389,11 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     public void Initialize(File file)
     {
+        if (_bootstrapPrimary == null || file.AllAttributes.Count(attribute => attribute.Type == AttributeType.Data && attribute.Name == null) != 1 ||
+            _bootstrapRuns.Sum(run => run.Count) != _bootstrapPrimary.AllocatedLength / BytesPerCluster)
+            throw new IOException("Incomplete $MFT DATA allocation coverage");
         _self = file;
-
+        _bootstrapPrimary = null;
         _recordStream?.Dispose();
 
         var bitmapStream = _self.GetStream(AttributeType.Bitmap, null).Value;
@@ -531,22 +618,16 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 return result;
             }
 
-            if ((index + 1) * RecordSize <= _recordStream.Length)
+            if (IsBootstrapping)
+            {
+                result = ReadBootstrapRecord(index, ignoreMagic);
+                if (result == null) return null;
+            }
+            else if (index >= 0 && index < _recordStream.Length / RecordSize && index <= uint.MaxValue)
             {
                 _recordStream.Position = index * RecordSize;
-
                 result = new FileRecord(_bytesPerSector, _state);
                 result.FromStream(_recordStream, RecordSize, ignoreMagic);
-            }
-            else if (_self == null)
-            {
-                // $MFT is not open yet and this record lies past its first records. It can be read if an extent
-                // of $MFT that was read before it describes where it lies.
-                result = ReadBootstrapRecord(index, ignoreMagic);
-                if (result == null)
-                {
-                    return null;
-                }
             }
             else
             {

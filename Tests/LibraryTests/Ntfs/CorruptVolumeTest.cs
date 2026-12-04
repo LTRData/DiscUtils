@@ -555,10 +555,11 @@ public class CorruptVolumeTest
     private static MemoryStream VolumeWithASplitMft(bool extentInSecondPiece, out string farFile) =>
         VolumeWithASplitMft(extentInSecondPiece, FileRecordFlags.InUse, out farFile);
 
-    private static MemoryStream VolumeWithASplitMft(bool extentInSecondPiece, FileRecordFlags carrierFlags, out string farFile)
+    private static MemoryStream VolumeWithASplitMft(bool extentInSecondPiece, FileRecordFlags carrierFlags, out string farFile, bool relocatedLowSlot = false)
     {
         var image = new MemoryStream();
         long hole;
+        long relocation = 0;
         long far;
         using (var fs = NtfsTestVolume.Format(image))
         {
@@ -572,9 +573,15 @@ public class CorruptVolumeTest
             farFile = "f39";
             far = IndexOf(fs, farFile);
             fs.DeleteFile("first");
+            if (relocatedLowSlot)
+            {
+                relocation = fs.TotalClusters - 2;
+                while (fs.IsClusterInUse(relocation)) --relocation;
+            }
         }
 
         Assert.True(hole >= 24);
+        if (relocatedLowSlot) hole = 16;
         var bpb = Bpb(image);
         var mft = ParseRecord(image, 0);
         var data = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Data, null);
@@ -614,6 +621,24 @@ public class CorruptVolumeTest
             return (firstRuns[0].RunOffset * bpb.BytesPerCluster) + (index * bpb.MftRecordSize);
         }
 
+        var carrierOffset = Offset(hole);
+        var baseOffset = Offset(0);
+        if (relocatedLowSlot)
+        {
+            // Relocate the cluster holding slot 16 and leave its original bytes untouched.
+            var sourceLcn = carrierOffset / bpb.BytesPerCluster;
+            var bytes = image.GetBuffer();
+            Array.Copy(bytes, sourceLcn * bpb.BytesPerCluster, bytes, relocation * bpb.BytesPerCluster, bpb.BytesPerCluster);
+            carrierOffset = relocation * bpb.BytesPerCluster + carrierOffset % bpb.BytesPerCluster;
+            Assert.Single(firstRuns);
+            firstRuns[0].RunLength--;
+            firstRuns.Add(new DataRun(relocation - firstRuns[0].RunOffset, 1, false));
+            var allocation = (NonResidentAttributeRecord)ParseRecord(image, 6).GetAttribute(AttributeType.Data);
+            var bits = allocation.DataRuns[0].RunOffset * bpb.BytesPerCluster;
+            bytes[bits + sourceLcn / 8] &= (byte)~(1 << (int)(sourceLcn % 8));
+            bytes[bits + relocation / 8] |= (byte)(1 << (int)(relocation % 8));
+        }
+
         var firstPiece = new NonResidentAttributeRecord(AttributeType.Data, null, data.AttributeId, data.Flags, 0, firstRuns)
         {
             AllocatedLength = data.AllocatedLength,
@@ -622,18 +647,23 @@ public class CorruptVolumeTest
         };
         var secondPiece = new NonResidentAttributeRecord(AttributeType.Data, null, 0, data.Flags, split, secondRuns);
 
-        var old = ParseRecord(image, hole);
-        Assert.Equal((FileRecordFlags)0, old.Flags & FileRecordFlags.InUse);
+        ushort sequence = 1;
+        if (!relocatedLowSlot)
+        {
+            var old = ParseRecord(image, hole);
+            Assert.Equal((FileRecordFlags)0, old.Flags & FileRecordFlags.InUse);
+            sequence = (ushort)(old.SequenceNumber + 1);
+        }
         var extension = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)hole)
         {
-            SequenceNumber = (ushort)(old.SequenceNumber + 1),
+            SequenceNumber = sequence,
             Flags = carrierFlags,
             BaseFile = mft.Reference,
         };
         extension.AddAttribute(secondPiece);
         var extensionBytes = new byte[bpb.MftRecordSize];
         extension.ToBytes(extensionBytes);
-        extensionBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)Offset(hole))));
+        extensionBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)carrierOffset)));
 
         mft.Attributes[mft.Attributes.IndexOf(data)] = firstPiece;
         var list = new AttributeList();
@@ -652,13 +682,125 @@ public class CorruptVolumeTest
 
         var mftBytes = new byte[bpb.MftRecordSize];
         mft.ToBytes(mftBytes);
-        mftBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)Offset(0))));
+        mftBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)baseOffset)));
         mftBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)(bpb.MftMirrorCluster * bpb.BytesPerCluster))));
 
         // The record that carries the second piece is in use.
         var bitmap = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Bitmap, null);
         image.GetBuffer()[checked((int)((bitmap.DataRuns[0].RunOffset * bpb.BytesPerCluster) + (hole / 8)))] |= (byte)(1 << (int)(hole % 8));
         return image;
+    }
+
+    [Fact]
+    public void BootstrapReadsLowCarrierThroughItsActualMapping()
+    {
+        using var image = VolumeWithASplitMft(false, FileRecordFlags.InUse, out var farFile, relocatedLowSlot: true);
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal([39], fs.ReadAllBytes(farFile));
+    }
+
+    [Theory]
+    [InlineData("overlap")]
+    [InlineData("volume")]
+    [InlineData("overflow")]
+    [InlineData("coverage")]
+    [InlineData("sparse")]
+    [InlineData("length")]
+    [InlineData("base")]
+    public void BootstrapRejectsContradictoryInitialMapping(string condition)
+    {
+        const int cluster = 512;
+        using var disk = new MemoryStream(new byte[16 * cluster]);
+        var bpb = new BiosParameterBlock { BytesPerSector = cluster, SectorsPerCluster = 1,
+            RawMftRecordSize = 2, MftCluster = 4, TotalSectors64 = 16 };
+        using var mft = new MasterFileTable(new NtfsContext { BiosParameterBlock = bpb, RawStream = disk });
+        var root = new FileRecord(cluster, 1024, 0) { SequenceNumber = 1, Flags = FileRecordFlags.InUse };
+        var data = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0,
+            [new DataRun(4, 2, false), new DataRun(4, 2, false)])
+        {
+            AllocatedLength = 2048, DataLength = 2048, InitializedDataLength = 2048,
+        };
+        root.AddAttribute(data);
+        switch (condition)
+        {
+            case "overlap": data.DataRuns[1].RunOffset = 1; break;
+            case "volume": data.DataRuns[1].RunOffset = 11; break;
+            case "overflow": data.DataRuns[1].RunOffset = long.MaxValue; break;
+            case "coverage": --data.LastVcn; break;
+            case "sparse": data.Flags = AttributeFlags.Sparse; break;
+            case "length": ++data.InitializedDataLength; break;
+            case "base": root.BaseFile = new FileRecordReference(0, 1); break;
+        }
+        Assert.Throws<IOException>(() => mft.StartBootstrap(root));
+        Assert.Equal(0, disk.Position);
+    }
+
+    [Fact]
+    public void BootstrapAssemblesAFileRecordAcrossDataExtents()
+    {
+        const int cluster = 512;
+        using var disk = new MemoryStream(new byte[16 * cluster]);
+        var bpb = new BiosParameterBlock { BytesPerSector = cluster, SectorsPerCluster = 1,
+            RawMftRecordSize = 2, MftCluster = 4, TotalSectors64 = 16 };
+        var context = new NtfsContext { BiosParameterBlock = bpb, RawStream = disk, Options = new NtfsOptions() };
+        using var mft = new MasterFileTable(context);
+        var root = new FileRecord(cluster, 1024, 0) { SequenceNumber = 1, Flags = FileRecordFlags.InUse };
+        var primary = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0, [new DataRun(4, 3, false)])
+        {
+            AllocatedLength = 2048, DataLength = 2048, InitializedDataLength = 2048,
+        };
+        var secondary = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 3, [new DataRun(10, 1, false)]);
+        root.AddAttribute(primary);
+        root.AddAttribute(secondary);
+        var list = new AttributeList();
+        list.Add(AttributeListRecord.FromAttribute(primary, root.Reference));
+        list.Add(AttributeListRecord.FromAttribute(secondary, root.Reference));
+
+        var next = new FileRecord(cluster, 1024, 1) { SequenceNumber = 29, Flags = FileRecordFlags.InUse };
+        var id = next.CreateAttribute(AttributeType.Data, null, false, AttributeFlags.None);
+        var value = Enumerable.Repeat((byte)0xBC, 700).ToArray();
+        ((ResidentAttributeRecord)next.GetAttribute(id)).DataBuffer.Write(0, value);
+        var bytes = new byte[1024];
+        next.ToBytes(bytes);
+        disk.Position = 6 * cluster;
+        disk.Write(bytes, 0, cluster);
+        disk.Position = 10 * cluster;
+        disk.Write(bytes, cluster, cluster);
+        mft.StartBootstrap(root);
+        Assert.Null(mft.GetRecord(1, false));
+        mft.ResolveBootstrapExtents(root, list);
+        var actual = mft.GetRecord(1, false);
+        Assert.Equal(29, actual.SequenceNumber);
+        var read = new byte[value.Length];
+        Assert.Equal(value.Length, ((ResidentAttributeRecord)actual.GetAttribute(id)).DataBuffer.Read(0, read));
+        Assert.Equal(value, read);
+    }
+
+    [Theory]
+    [InlineData("sequence")]
+    [InlineData("owner")]
+    [InlineData("type")]
+    [InlineData("name")]
+    [InlineData("id")]
+    [InlineData("vcn")]
+    public void ListedMftExtentMustMatchEveryPartOfItsIdentity(string mismatch)
+    {
+        var root = new FileRecord(512, 1024, 0) { SequenceNumber = 1, Flags = FileRecordFlags.InUse };
+        var carrier = new FileRecord(512, 1024, 16) { SequenceNumber = 2, Flags = FileRecordFlags.InUse, BaseFile = root.Reference };
+        var data = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 8, [new DataRun(32, 4, false)]);
+        carrier.AddAttribute(data);
+        var entry = AttributeListRecord.FromAttribute(data, carrier.Reference);
+        Assert.Same(data, MasterFileTable.ValidateListedRecord(root, carrier, entry));
+        switch (mismatch)
+        {
+            case "sequence": entry.BaseFileReference = new FileRecordReference(16, 1); break;
+            case "owner": carrier.BaseFile = default; break;
+            case "type": entry.Type = AttributeType.Bitmap; break;
+            case "name": entry.Name = "other"; break;
+            case "id": ++entry.AttributeId; break;
+            case "vcn": ++entry.StartVcn; break;
+        }
+        Assert.Throws<IOException>(() => MasterFileTable.ValidateListedRecord(root, carrier, entry));
     }
 
     [Fact]
