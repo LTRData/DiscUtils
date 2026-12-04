@@ -304,7 +304,7 @@ public class CorruptVolumeTest
             // Follow the last child pointer of each node down to a leaf.
             var node = rootNode;
             long vcn = -1;
-            byte[] block = null;
+            byte[]? block = null;
             while (true)
             {
                 var end = EndEntry(node);
