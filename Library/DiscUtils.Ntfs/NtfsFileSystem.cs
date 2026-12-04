@@ -952,7 +952,15 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             }
 
             UpdateStandardInformation(dirEntry, file,
-                delegate (StandardInformation si) { si.FileAttributes = FileNameRecord.SetAttributes(newValue, si.FileAttributes); });
+                delegate (StandardInformation si)
+                {
+                    // newValue was compared with the index copy of the attributes, which may be stale. Bits that
+                    // mirror another structure keep their value unless this call changed that structure.
+                    var keep = NtfsFileAttributes.ReparsePoint | NtfsFileAttributes.Encrypted |
+                        ((NtfsFileAttributes.SparseFile | NtfsFileAttributes.Compressed) & ~(NtfsFileAttributes)(uint)changedAttribs);
+                    var updated = FileNameRecord.SetAttributes(newValue, si.FileAttributes);
+                    si.FileAttributes = (updated & ~keep) | (si.FileAttributes & keep);
+                });
         }
     }
 

@@ -26,6 +26,9 @@ public class OnDiskInvariantTest
         return (NonResidentAttributeRecord)file.GetAttribute(AttributeType.Data, null).PrimaryRecord;
     }
 
+    private static NtfsFileAttributes StoredAttributes(NtfsFileSystem fs, string path)
+        => fs.GetFile(fs.GetDirectoryEntry(path)!.Value.Reference).StandardInformation.FileAttributes;
+
     [Theory]
     [InlineData(FileAttributes.SparseFile)]
     [InlineData(FileAttributes.Compressed)]
@@ -67,5 +70,54 @@ public class OnDiskInvariantTest
             // because a partly stored unit denotes compressed data.
             Assert.Equal((flag == FileAttributes.SparseFile ? 21 : 32) * cluster, record.CompressedDataSize);
         }
+    }
+
+    [Fact]
+    public void StandardInformationCannotSetOrClearStructuralAttributes()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("link", [1]);
+            fs.WriteAllBytes("plain", [2]);
+            fs.SetReparsePoint("link", new ReparsePoint(1234, [7, 9]));
+
+            var info = fs.GetFileStandardInformation("link");
+            info.FileAttributes = FileAttributes.ReadOnly;
+            fs.SetFileStandardInformation("link", info);
+
+            info = fs.GetFileStandardInformation("plain");
+            info.FileAttributes = FileAttributes.Hidden | FileAttributes.ReparsePoint | FileAttributes.SparseFile |
+                FileAttributes.Compressed | FileAttributes.Encrypted;
+            fs.SetFileStandardInformation("plain", info);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(NtfsFileAttributes.ReadOnly | NtfsFileAttributes.ReparsePoint, StoredAttributes(reopened, "link"));
+        Assert.NotNull(reopened.GetReparsePoint("link"));
+        Assert.Equal(NtfsFileAttributes.Hidden, StoredAttributes(reopened, "plain"));
+    }
+
+    [Fact]
+    public void AttributesSetThroughAStaleHardLinkKeepTheReparseBit()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("first", [1]);
+            fs.CreateHardLink("first", "second");
+            fs.SetReparsePoint("first", new ReparsePoint(1234, [7, 9]));
+
+            // Only the name used to set the reparse point has current duplicated information.
+            var stale = fs.GetDirectoryEntry("second")!.Value.Details.FileAttributes;
+            Assert.False(stale.HasFlag(FileAttributes.ReparsePoint));
+            fs.SetAttributes("second", stale | FileAttributes.Hidden);
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        var stored = StoredAttributes(reopened, "first");
+        Assert.True(stored.HasFlag(NtfsFileAttributes.ReparsePoint));
+        Assert.True(stored.HasFlag(NtfsFileAttributes.Hidden));
+        Assert.NotNull(reopened.GetReparsePoint("first"));
     }
 }
