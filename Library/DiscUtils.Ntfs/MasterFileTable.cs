@@ -160,7 +160,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                     }
 
                     var record = new FileRecord(_bytesPerSector, _state);
-                    record.FromBytes(recordData);
+                    record.FromBytes(recordData.AsSpan(0, RecordSize));
                     record.LoadedIndex = index;
 
                     yield return record;

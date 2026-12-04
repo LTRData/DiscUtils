@@ -148,6 +148,12 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
         _type = (AttributeType)EndianUtilities.ToUInt32LittleEndian(buffer[..]);
         length = EndianUtilities.ToInt32LittleEndian(buffer[0x04..]);
 
+        // A length of zero would keep a walk over the record on this attribute for ever.
+        if (length < 0x18 || length > buffer.Length)
+        {
+            throw new IOException("Corrupt attribute, invalid record length");
+        }
+
         _nonResidentFlag = buffer[0x08];
         var nameLength = buffer[0x09];
         var nameOffset = EndianUtilities.ToUInt16LittleEndian(buffer[0x0A..]);
@@ -156,7 +162,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
 
         if (nameLength != 0x00)
         {
-            if (nameLength + nameOffset > length)
+            if (nameOffset + nameLength * 2 > length)
             {
                 throw new IOException("Corrupt attribute, name outside of attribute");
             }

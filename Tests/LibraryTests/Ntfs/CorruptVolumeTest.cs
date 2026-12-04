@@ -1,0 +1,217 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Linq;
+using DiscUtils;
+using DiscUtils.Ntfs;
+using Xunit;
+using File = DiscUtils.Ntfs.File;
+
+namespace LibraryTests.Ntfs;
+
+/// <summary>
+/// Damaged volumes, and valid states only another driver produces. The reader reports damage as an error of the
+/// file system instead of looping, overflowing the stack, or carrying on with the wrong record.
+/// </summary>
+public class CorruptVolumeTest
+{
+    private const int Sector = 512;
+
+    private static BiosParameterBlock Bpb(MemoryStream image) =>
+        BiosParameterBlock.FromBytes(image.GetBuffer().AsSpan(0, Sector));
+
+    // Valid for the records of the first extent of $MFT, which holds every record these small volumes use.
+    private static Span<byte> RecordBytes(MemoryStream image, long index)
+    {
+        var bpb = Bpb(image);
+        return image.GetBuffer().AsSpan(
+            checked((int)(bpb.MftCluster * bpb.BytesPerCluster + index * bpb.MftRecordSize)), bpb.MftRecordSize);
+    }
+
+    private static FileRecord ParseRecord(MemoryStream image, long index)
+    {
+        var record = new FileRecord(Bpb(image).BytesPerSector);
+        record.FromBytes(RecordBytes(image, index).ToArray());
+        return record;
+    }
+
+    private static void EditRecord(MemoryStream image, long index, Action<FileRecord> edit)
+    {
+        var record = ParseRecord(image, index);
+        edit(record);
+        var bytes = new byte[Bpb(image).MftRecordSize];
+        record.ToBytes(bytes);
+        bytes.CopyTo(RecordBytes(image, index));
+    }
+
+    private static long IndexOf(NtfsFileSystem fs, string path) => fs.GetFileId(path) & 0x0000ffffffffffffL;
+
+    private static byte[] ReadAll(Stream stream)
+    {
+        var data = new byte[stream.Length];
+        var done = 0;
+        while (done < data.Length)
+        {
+            var read = stream.Read(data, done, data.Length - done);
+            Assert.NotEqual(0, read);
+            done += read;
+        }
+
+        return data;
+    }
+
+    private static byte[] Read(NtfsFileSystem fs, string path)
+    {
+        using var stream = fs.OpenFile(path, FileMode.Open, FileAccess.Read);
+        return ReadAll(stream);
+    }
+
+    private static MemoryStream VolumeWith(string path, byte[] content, out long index)
+    {
+        var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        fs.WriteAllBytes(path, content);
+        index = IndexOf(fs, path);
+        return image;
+    }
+
+    private static NtfsFileSystem Remount(MemoryStream image)
+    {
+        image.Position = 0;
+        return new NtfsFileSystem(image);
+    }
+
+    [Theory]
+    [InlineData("no-length")]
+    [InlineData("zeroed")]
+    [InlineData("past-record")]
+    public void ADamagedAttributeAreaIsRefused(string damage)
+    {
+        using var image = VolumeWith("a", new byte[10], out var index);
+        var record = RecordBytes(image, index);
+        int first = BinaryPrimitives.ReadUInt16LittleEndian(record[0x14..]);
+        switch (damage)
+        {
+            case "no-length":
+                BinaryPrimitives.WriteUInt32LittleEndian(record[(first + 4)..], 0);
+                break;
+            case "zeroed":
+                record[first..(Sector - 2)].Clear();
+                break;
+            case "past-record":
+                BinaryPrimitives.WriteUInt32LittleEndian(record[(first + 4)..], 0x10000);
+                break;
+        }
+
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.ThrowsAny<IOException>(() => fs.OpenFile("a", FileMode.Open, FileAccess.Read).Dispose());
+    }
+
+    [Fact]
+    public void AFreeRecordWithLeftoverDamageIsReused()
+    {
+        using var image = new MemoryStream();
+        long index;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("a", new byte[10]);
+            index = IndexOf(fs, "a");
+            fs.DeleteFile("a");
+        }
+
+        var record = RecordBytes(image, index);
+        Assert.Equal(0, record[0x16] & 1);
+        int first = BinaryPrimitives.ReadUInt16LittleEndian(record[0x14..]);
+        record[first..(Sector - 2)].Clear();
+
+        using (var fs = Remount(image))
+        {
+            fs.WriteAllBytes("b", [1, 2, 3]);
+            Assert.Equal(index, IndexOf(fs, "b"));
+        }
+
+        using var check = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal([1, 2, 3], Read(check, "b"));
+    }
+
+    [Theory]
+    [InlineData((byte)2)] // The second sector would go unverified, its last two bytes still the sequence number.
+    [InlineData((byte)0)]
+    [InlineData((byte)4)]
+    public void AnUpdateSequenceArrayOfTheWrongSizeIsRefused(byte count)
+    {
+        using var image = VolumeWith("a", new byte[10], out var index);
+        Assert.Equal(1024, Bpb(image).MftRecordSize);
+        Assert.Equal(3, RecordBytes(image, index)[6]);
+        RecordBytes(image, index)[6] = count;
+
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.ThrowsAny<IOException>(() => fs.OpenFile("a", FileMode.Open, FileAccess.Read).Dispose());
+    }
+
+    [Theory]
+    [InlineData("oversized")]
+    [InlineData("negative")]
+    [InlineData("unterminated")]
+    public void DamagedMappingPairsAreRefused(string damage)
+    {
+        using var image = VolumeWith("a", new byte[16 * 4096], out var index);
+        var parsed = ParseRecord(image, index);
+        var data = (NonResidentAttributeRecord)parsed.GetAttribute(AttributeType.Data);
+        var attribute = checked((int)parsed.GetAttributeOffset(data.AttributeId));
+
+        var record = RecordBytes(image, index);
+        var pairs = attribute + BinaryPrimitives.ReadUInt16LittleEndian(record[(attribute + 0x20)..]);
+        var end = attribute + BinaryPrimitives.ReadInt32LittleEndian(record[(attribute + 4)..]);
+        Assert.True(end < Sector - 2);
+        var lengthBytes = record[pairs] & 0x0F;
+        switch (damage)
+        {
+            case "oversized":
+                record[pairs] = (byte)(0x90 | lengthBytes);
+                break;
+            case "negative":
+                record[pairs + lengthBytes] |= 0x80;
+                break;
+            case "unterminated":
+                var terminator = pairs;
+                while (record[terminator] != 0)
+                {
+                    terminator += 1 + (record[terminator] & 0x0F) + (record[terminator] >> 4);
+                }
+
+                // A hole whose cluster count takes every byte up to the end of the attribute.
+                var room = end - terminator;
+                Assert.InRange(room, 2, 9);
+                record[terminator] = (byte)(room - 1);
+                record[terminator + 1] = 1;
+                break;
+        }
+
+        using var fs = NtfsTestVolume.RemountReadOnly(image);
+        Assert.ThrowsAny<IOException>(() => fs.OpenFile("a", FileMode.Open, FileAccess.Read).Dispose());
+    }
+
+    [Fact]
+    public void MappingPairsAreDecodedWithinTheirBounds()
+    {
+        var run = new DataRun();
+        Assert.Equal(4, run.Read([0x21, 0x10, 0x00, 0x01, 0x00]));
+        Assert.Equal(16, run.RunLength);
+        Assert.Equal(0x100, run.RunOffset);
+
+        Assert.Throws<IOException>(() => new DataRun().Read([0x91, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        Assert.Throws<IOException>(() => new DataRun().Read([0x11, 0x80, 0x10]));
+        Assert.Throws<IOException>(() => new DataRun().Read([0x21, 0x10]));
+    }
+
+    [Fact]
+    public void TheCheckerReadsARecordWhateverTheSectorSize()
+    {
+        using var image = VolumeWith("a", new byte[10], out _);
+        var bytes = RecordBytes(image, 0).ToArray();
+        var record = new GenericFixupRecord(4096);
+        record.FromBytes(bytes);
+        Assert.Equal(bytes.Length, record.Content.Length);
+    }
+}

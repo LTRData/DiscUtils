@@ -341,10 +341,39 @@ internal class FileRecord : FixupRecordBase
         }
 
         Attributes = [];
+        try
+        {
+            ReadAttributes(buffer);
+        }
+        catch (IOException) when ((Flags & FileRecordFlags.InUse) == 0)
+        {
+            // A free record keeps whatever its last owner left. Its attributes are replaced before it is used.
+            Attributes.Clear();
+        }
+    }
+
+    private void ReadAttributes(ReadOnlySpan<byte> buffer)
+    {
         int focus = _firstAttributeOffset;
         while (true)
         {
-            var attr = AttributeRecord.FromBytes(buffer[focus..], out var length, _state);
+            // Every attribute, and the end marker after the last one, lies inside the record.
+            if (focus > buffer.Length - 4)
+            {
+                throw new IOException("Corrupt file record, attributes are not terminated");
+            }
+
+            AttributeRecord attr;
+            int length;
+            try
+            {
+                attr = AttributeRecord.FromBytes(buffer[focus..], out length, _state);
+            }
+            catch (ArgumentOutOfRangeException e)
+            {
+                throw new IOException("Corrupt file record, attribute outside of record", e);
+            }
+
             if (attr == null)
             {
                 break;

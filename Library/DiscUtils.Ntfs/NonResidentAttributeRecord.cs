@@ -363,6 +363,13 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         DataRuns = null;
 
         base.Read(buffer, out length);
+        if (length < 0x40)
+        {
+            throw new IOException("Corrupt attribute, nonresident header outside of attribute");
+        }
+
+        // Nothing below may read past this attribute into the next one.
+        buffer = buffer[..length];
 
         _startingVCN = EndianUtilities.ToUInt64LittleEndian(buffer[0x10..]);
         _lastVCN = EndianUtilities.ToUInt64LittleEndian(buffer[0x18..]);
@@ -377,21 +384,32 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
             _compressedSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x40..]);
         }
 
+        var headerLength = (Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0 && _dataRunsOffset > 0x40
+            ? 0x48 : 0x40;
+        if (_dataRunsOffset < headerLength || _dataRunsOffset >= length)
+        {
+            throw new IOException("Corrupt attribute, mapping pairs outside of attribute");
+        }
+
+        // The pairs end with a zero header byte, which must lie inside this attribute too.
+        var pairs = buffer;
         DataRuns = [];
         int pos = _dataRunsOffset;
-        while (pos < length)
+        while (true)
         {
-            var run = new DataRun();
-            var len = run.Read(buffer[pos..]);
+            if (pos >= pairs.Length)
+            {
+                throw new IOException("Corrupt attribute, mapping pairs are not terminated");
+            }
 
-            // Length 1 means there was only a header byte (i.e. terminator)
-            if (len == 1)
+            if (pairs[pos] == 0)
             {
                 break;
             }
 
+            var run = new DataRun();
+            pos += run.Read(pairs[pos..]);
             DataRuns.Add(run);
-            pos += len;
         }
     }
 }
