@@ -68,7 +68,10 @@ internal class NonResidentDataBuffer : Buffer, IMappedBuffer, IFlushGuard
     protected void CheckRepresentation()
     {
         _context.State.ThrowIfFaulted();
-        if (!IsCurrent) throw new IOException("Attribute representation has been replaced");
+        if (!IsCurrent)
+        {
+            throw new IOException("Attribute representation has been replaced");
+        }
     }
 
     public long VirtualClusterCount

@@ -257,7 +257,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         _bootstrapPrimary = data;
         AddBootstrapExtent(data);
         if (_bootstrapRuns.Count == 0 || _bootstrapRuns[0].Lcn != _mftStart)
+        {
             throw new IOException("The first $MFT run disagrees with the boot sector");
+        }
         _recordCache[MftIndex] = root;
         return root;
     }
@@ -275,27 +277,40 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         foreach (var run in extent.DataRuns)
         {
             if (run.IsSparse || run.RunLength <= 0 || run.RunOffset < -lcn || run.RunOffset > long.MaxValue - lcn)
+            {
                 throw new IOException("Invalid physical $MFT run");
+            }
             lcn += run.RunOffset;
             if (lcn > _volumeClusters - run.RunLength ||
                 vcn > _bootstrapPrimary.AllocatedLength / BytesPerCluster - run.RunLength)
+            {
                 throw new IOException("$MFT run exceeds volume or allocation bounds");
+            }
 
             _bootstrapRuns.Add((vcn, lcn, run.RunLength));
             vcn += run.RunLength;
         }
-        if (extent.LastVcn != vcn - 1) throw new IOException("Incorrect $MFT extent coverage");
+        if (extent.LastVcn != vcn - 1)
+        {
+            throw new IOException("Incorrect $MFT extent coverage");
+        }
 
         long virtualEnd = 0, physicalEnd = 0;
         foreach (var run in _bootstrapRuns.OrderBy(run => run.Lcn))
         {
-            if (run.Lcn < physicalEnd) throw new IOException("Overlapping physical $MFT runs");
+            if (run.Lcn < physicalEnd)
+            {
+                throw new IOException("Overlapping physical $MFT runs");
+            }
             physicalEnd = run.Lcn + run.Count;
         }
         _bootstrapRuns.Sort(static (a, b) => a.Vcn.CompareTo(b.Vcn));
         foreach (var run in _bootstrapRuns)
         {
-            if (run.Vcn < virtualEnd) throw new IOException("Overlapping virtual $MFT runs");
+            if (run.Vcn < virtualEnd)
+            {
+                throw new IOException("Overlapping virtual $MFT runs");
+            }
             virtualEnd = run.Vcn + run.Count;
         }
     }
@@ -320,7 +335,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         if (pending.Count(entry => entry.StartVcn == 0) != 1 ||
             root.Attributes.Any(attr => attr.AttributeType == AttributeType.Data && attr.Name == null &&
                 !pending.Any(entry => entry.BaseFileReference == root.Reference && entry.AttributeId == attr.AttributeId)))
+        {
             throw new IOException("Missing or repeated primary $MFT DATA extent");
+        }
 
         while (pending.Count != 0)
         {
@@ -330,12 +347,20 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 var entry = pending[i];
                 var slot = entry.BaseFileReference.MftIndex;
                 var carrier = slot == 0 ? root : GetRecord(slot, false);
-                if (carrier == null) continue;
+                if (carrier == null)
+                {
+                    continue;
+                }
                 if (ValidateListedRecord(root, carrier, entry) is not NonResidentAttributeRecord extent)
+                {
                     throw new IOException("Resident $MFT DATA extent");
+                }
                 if (entry.StartVcn == 0)
                 {
-                    if (extent != _bootstrapPrimary) throw new IOException("Conflicting primary $MFT DATA extent");
+                    if (extent != _bootstrapPrimary)
+                    {
+                        throw new IOException("Conflicting primary $MFT DATA extent");
+                    }
                 }
                 else
                 {
@@ -343,14 +368,19 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 }
                 pending.RemoveAt(i);
             }
-            if (count == pending.Count) throw new IOException($"Corrupt $MFT: record {pending[0].BaseFileReference.MftIndex} cannot be read from its known extents");
+            if (count == pending.Count)
+            {
+                throw new IOException($"Corrupt $MFT: record {pending[0].BaseFileReference.MftIndex} cannot be read from its known extents");
+            }
         }
     }
 
     private FileRecord ReadBootstrapRecord(long index, bool ignoreMagic)
     {
         if (index < 0 || index >= _bootstrapPrimary.InitializedDataLength / RecordSize || index > uint.MaxValue)
+        {
             return null;
+        }
         var buffer = new byte[RecordSize];
         var start = index * RecordSize;
         var done = 0;
@@ -391,7 +421,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
     {
         if (_bootstrapPrimary == null || file.AllAttributes.Count(attribute => attribute.Type == AttributeType.Data && attribute.Name == null) != 1 ||
             _bootstrapRuns.Sum(run => run.Count) != _bootstrapPrimary.AllocatedLength / BytesPerCluster)
+        {
             throw new IOException("Incomplete $MFT DATA allocation coverage");
+        }
         _self = file;
         _bootstrapPrimary = null;
         _recordStream?.Dispose();
@@ -621,7 +653,10 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             if (IsBootstrapping)
             {
                 result = ReadBootstrapRecord(index, ignoreMagic);
-                if (result == null) return null;
+                if (result == null)
+                {
+                    return null;
+                }
             }
             else if (index >= 0 && index < _recordStream.Length / RecordSize && index <= uint.MaxValue)
             {

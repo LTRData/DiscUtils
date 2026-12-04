@@ -40,7 +40,10 @@ public sealed class MasterFileTableEntry
         get
         {
             _context.State.ThrowIfFaulted();
-            if (_fileRecord.Reference != _reference) throw new IOException("The inspected FILE record has changed identity");
+            if (_fileRecord.Reference != _reference)
+            {
+                throw new IOException("The inspected FILE record has changed identity");
+            }
             return _fileRecord;
         }
     }
@@ -178,7 +181,10 @@ public sealed class MasterFileTableEntry
     {
         if (IsDetached)
         {
-            if (access != FileAccess.Read) throw new IOException("Detached MFT record streams are read-only");
+            if (access != FileAccess.Read)
+            {
+                throw new IOException("Detached MFT record streams are read-only");
+            }
             return new BufferStream(GetRawBuffer(attr), FileAccess.Read);
         }
         var directoryEntry = File.DirectoryEntry;
@@ -209,9 +215,15 @@ public sealed class MasterFileTableEntry
     /// After deletion or slot reuse, acquire a new entry and verify its identity first.</remarks>
     public IBuffer GetRawBuffer(IAttributeLocator attr)
     {
-        if (!IsDetached) return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+        if (!IsDetached)
+        {
+            return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+        }
         var record = Record.GetAttribute(attr.Identifier);
-        if (record == null || record.AttributeType != attr.AttributeType) throw new FileNotFoundException();
+        if (record == null || record.AttributeType != attr.AttributeType)
+        {
+            throw new FileNotFoundException();
+        }
         return record.GetInspectionBuffer(_context, detached: true);
     }
 

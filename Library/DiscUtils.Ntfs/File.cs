@@ -336,12 +336,18 @@ internal class File
     // attribute must not still own a cluster taken back from the held list after that detach.
     internal void CheckPhysicalOwnership()
     {
-        if (_physicalOwnershipChecked) return;
+        if (_physicalOwnershipChecked)
+        {
+            return;
+        }
         var owned = new HeldClusters(State);
         var limit = _context.ClusterBitmap.TotalClusters;
         foreach (var attribute in _attributes)
         {
-            if (!attribute.IsNonResident) continue;
+            if (!attribute.IsNonResident)
+            {
+                continue;
+            }
             foreach (var range in attribute.GetClusters())
             {
                 if (range.Offset < 0 || range.Count <= 0 || range.Offset > limit - range.Count)
@@ -985,7 +991,9 @@ internal class File
             _attributes.Add(attrListAttr);
 
             if (isMft && _mft.IsBootstrapping)
+            {
                 _mft.ResolveBootstrapExtents(_records[0], attrList);
+            }
             IEnumerable<AttributeListRecord> entries = isMft
                 ? attrList.OrderBy(r => r.Type).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.StartVcn)
                 : attrList;
@@ -1372,7 +1380,10 @@ internal class File
         if (slot < 0) throw new IOException("Missing primary attribute in its containing MFT record");
 
         var oldExtents = attr.Extents.ToArray();
-        if (attr.IsNonResident) CheckPhysicalOwnership();
+        if (attr.IsNonResident)
+        {
+            CheckPhysicalOwnership();
+        }
         var retired = attr.GetClusters().ToArray();
         var source = attr.GetDataBuffer();
         var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));

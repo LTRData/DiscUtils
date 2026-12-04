@@ -127,7 +127,10 @@ internal sealed class IndexEntry
             else
             {
                 DataBuffer = StreamUtilities.GetUninitializedArray<byte>(dataLength);
-                if (dataLength != 0) buffer.Slice(dataOffset, dataLength).CopyTo(DataBuffer);
+                if (dataLength != 0)
+                {
+                    buffer.Slice(dataOffset, dataLength).CopyTo(DataBuffer);
+                }
             }
         }
 

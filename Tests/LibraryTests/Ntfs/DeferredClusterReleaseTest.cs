@@ -516,7 +516,10 @@ public class DeferredClusterReleaseTest
     {
         var held = new HeldClusters();
         held.Add(10, 4);
-        for (var i = 0; i <= late; ++i) held.Add(1000 - 10 * i, 2);
+        for (var i = 0; i <= late; ++i)
+        {
+            held.Add(1000 - 10 * i, 2);
+        }
         held.Add(start, count);
         Assert.Throws<IOException>(() => held.TryTake(1, start, out _));
         Assert.Throws<IOException>(() => held.Next);

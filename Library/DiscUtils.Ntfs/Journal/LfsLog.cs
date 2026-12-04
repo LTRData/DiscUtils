@@ -668,7 +668,10 @@ internal sealed class LfsLog
         }
 
         var record = ReadRecord(next);
-        if (record != null) return record;
+        if (record != null)
+        {
+            return record;
+        }
 
         var offset = LsnToOffset(next);
         var pageOffset = offset & ~(long)(PageSize - 1);

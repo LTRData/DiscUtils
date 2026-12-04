@@ -131,7 +131,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     /// <inheritdoc/>
     public override int Read(Span<byte> buffer)
     {
-        if (buffer.IsEmpty || _position >= Length) return 0;
+        if (buffer.IsEmpty || _position >= Length)
+        {
+            return 0;
+        }
         if (_position % _blockSize == 0 && buffer.Length % _blockSize == 0)
         {
             WrappedStream.Position = _position;
@@ -153,7 +156,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
         finally
         {
-            if (scratch != _alignmentBuffer) ArrayPool<byte>.Shared.Return(scratch);
+            if (scratch != _alignmentBuffer)
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
         }
     }
 
@@ -175,7 +181,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (buffer.IsEmpty || _position >= Length) return 0;
+        if (buffer.IsEmpty || _position >= Length)
+        {
+            return 0;
+        }
         if (_position % _blockSize == 0 && buffer.Length % _blockSize == 0)
         {
             WrappedStream.Position = _position;
@@ -197,7 +206,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
         finally
         {
-            if (scratch != _alignmentBuffer) ArrayPool<byte>.Shared.Return(scratch);
+            if (scratch != _alignmentBuffer)
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
         }
     }
 
@@ -260,7 +272,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     /// <inheritdoc/>
     public override void Clear(int count)
     {
-        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
         WriteCore(default, count, clear: true);
     }
 
@@ -276,7 +291,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
 
     private void WriteCore(ReadOnlySpan<byte> buffer, int count, bool clear)
     {
-        if (count == 0) return;
+        if (count == 0)
+        {
+            return;
+        }
         var layout = new WriteLayout(_position, count, _blockSize, Length);
         var end = checked(_position + count);
         var middle = count - layout.First - layout.Last;
@@ -291,7 +309,14 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
             if (layout.First != 0)
             {
                 var target = _alignmentBuffer.AsSpan(layout.Skip, layout.First);
-                if (clear) target.Clear(); else buffer[..layout.First].CopyTo(target);
+                if (clear)
+                {
+                    target.Clear();
+                }
+                else
+                {
+                    buffer[..layout.First].CopyTo(target);
+                }
                 WrappedStream.Position = _position - layout.Skip;
                 WrappedStream.Write(_alignmentBuffer, 0, firstSize);
                 _position += layout.First;
@@ -299,13 +324,27 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
             if (middle != 0)
             {
                 WrappedStream.Position = _position;
-                if (clear) WrappedStream.Clear(middle); else WrappedStream.Write(buffer.Slice(layout.First, middle));
+                if (clear)
+                {
+                    WrappedStream.Clear(middle);
+                }
+                else
+                {
+                    WrappedStream.Write(buffer.Slice(layout.First, middle));
+                }
                 _position += middle;
             }
             if (layout.Last != 0)
             {
                 var target = tail.AsSpan(0, layout.Last);
-                if (clear) target.Clear(); else buffer[(count - layout.Last)..].CopyTo(target);
+                if (clear)
+                {
+                    target.Clear();
+                }
+                else
+                {
+                    buffer[(count - layout.Last)..].CopyTo(target);
+                }
                 WrappedStream.Position = _position;
                 WrappedStream.Write(tail, 0, lastSize);
                 _position += layout.Last;
@@ -313,7 +352,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
         finally
         {
-            if (tail != _alignmentBuffer) ArrayPool<byte>.Shared.Return(tail);
+            if (tail != _alignmentBuffer)
+            {
+                ArrayPool<byte>.Shared.Return(tail);
+            }
         }
     }
 
@@ -321,7 +363,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (buffer.IsEmpty) return;
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
         var layout = new WriteLayout(_position, buffer.Length, _blockSize, Length);
         var end = checked(_position + buffer.Length);
         var middle = buffer.Length - layout.First - layout.Last;
@@ -356,7 +401,10 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
         finally
         {
-            if (tail != _alignmentBuffer) ArrayPool<byte>.Shared.Return(tail);
+            if (tail != _alignmentBuffer)
+            {
+                ArrayPool<byte>.Shared.Return(tail);
+            }
         }
     }
 }

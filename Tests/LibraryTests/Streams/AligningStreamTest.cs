@@ -170,8 +170,14 @@ public class AligningStreamTest
             Assert.Equal(0, backing.Reads);
             Assert.Equal(3, stream.Position);
             byte[] data = [111, 101, 102, 103, 104];
-            if (asyncIo) await stream.WriteAsync(data, 1, 4);
-            else stream.Write(data.AsSpan(1));
+            if (asyncIo)
+            {
+                await stream.WriteAsync(data, 1, 4);
+            }
+            else
+            {
+                stream.Write(data.AsSpan(1));
+            }
             Array.Copy(data, 1, expected, 3, 4);
             Assert.Equal(7, stream.Position);
             Assert.Equal(expected, storage.ToArray());
@@ -190,8 +196,14 @@ public class AligningStreamTest
             Assert.Equal(expected.Skip(3), dest.ToArray());
             Assert.Equal(0, await stream.ReadAsync(read, 0, 2));
             stream.Position = 21;
-            if (asyncIo) await stream.WriteAsync(data, 0, 1);
-            else stream.Write(data, 0, 1);
+            if (asyncIo)
+            {
+                await stream.WriteAsync(data, 0, 1);
+            }
+            else
+            {
+                stream.Write(data, 0, 1);
+            }
             Assert.Equal(22, stream.Length);
             Assert.Equal(expected.Concat(new byte[] { 0, 0, 111 }), storage.ToArray());
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>

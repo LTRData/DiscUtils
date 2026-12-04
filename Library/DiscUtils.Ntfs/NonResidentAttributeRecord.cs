@@ -415,7 +415,10 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         DataRuns = [];
         int pos = _dataRunsOffset;
         long vcn = StartVcn, lcn = 0;
-        if (vcn < 0) throw new IOException("Invalid lowest VCN");
+        if (vcn < 0)
+        {
+            throw new IOException("Invalid lowest VCN");
+        }
         while (true)
         {
             if (pos >= pairs.Length)
@@ -438,10 +441,14 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
             if (!run.IsSparse)
             {
                 if (run.RunOffset < -lcn || run.RunOffset > long.MaxValue - lcn)
+                {
                     throw new IOException("Invalid relative physical cluster address");
+                }
                 lcn += run.RunOffset;
                 if (run.RunLength > long.MaxValue - lcn)
+                {
                     throw new IOException("Physical run exceeds the addressable cluster range");
+                }
             }
             DataRuns.Add(run);
         }

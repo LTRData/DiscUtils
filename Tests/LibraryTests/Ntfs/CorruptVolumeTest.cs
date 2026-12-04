@@ -641,12 +641,18 @@ public class CorruptVolumeTest
             if (relocatedLowSlot)
             {
                 relocation = fs.TotalClusters - 2;
-                while (fs.IsClusterInUse(relocation)) --relocation;
+                while (fs.IsClusterInUse(relocation))
+                {
+                    --relocation;
+                }
             }
         }
 
         Assert.True(hole >= 24);
-        if (relocatedLowSlot) hole = 16;
+        if (relocatedLowSlot)
+        {
+            hole = 16;
+        }
         var bpb = Bpb(image);
         var mft = ParseRecord(image, 0);
         var data = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Data, null);
@@ -788,13 +794,27 @@ public class CorruptVolumeTest
         root.AddAttribute(data);
         switch (condition)
         {
-            case "overlap": data.DataRuns[1].RunOffset = 1; break;
-            case "volume": data.DataRuns[1].RunOffset = 11; break;
-            case "overflow": data.DataRuns[1].RunOffset = long.MaxValue; break;
-            case "coverage": --data.LastVcn; break;
-            case "sparse": data.Flags = AttributeFlags.Sparse; break;
-            case "length": ++data.InitializedDataLength; break;
-            case "base": root.BaseFile = new FileRecordReference(0, 1); break;
+            case "overlap":
+                data.DataRuns[1].RunOffset = 1;
+                break;
+            case "volume":
+                data.DataRuns[1].RunOffset = 11;
+                break;
+            case "overflow":
+                data.DataRuns[1].RunOffset = long.MaxValue;
+                break;
+            case "coverage":
+                --data.LastVcn;
+                break;
+            case "sparse":
+                data.Flags = AttributeFlags.Sparse;
+                break;
+            case "length":
+                ++data.InitializedDataLength;
+                break;
+            case "base":
+                root.BaseFile = new FileRecordReference(0, 1);
+                break;
         }
         Assert.Throws<IOException>(() => mft.StartBootstrap(root));
         Assert.Equal(0, disk.Position);
@@ -858,12 +878,24 @@ public class CorruptVolumeTest
         Assert.Same(data, MasterFileTable.ValidateListedRecord(root, carrier, entry));
         switch (mismatch)
         {
-            case "sequence": entry.BaseFileReference = new FileRecordReference(16, 1); break;
-            case "owner": carrier.BaseFile = default; break;
-            case "type": entry.Type = AttributeType.Bitmap; break;
-            case "name": entry.Name = "other"; break;
-            case "id": ++entry.AttributeId; break;
-            case "vcn": ++entry.StartVcn; break;
+            case "sequence":
+                entry.BaseFileReference = new FileRecordReference(16, 1);
+                break;
+            case "owner":
+                carrier.BaseFile = default;
+                break;
+            case "type":
+                entry.Type = AttributeType.Bitmap;
+                break;
+            case "name":
+                entry.Name = "other";
+                break;
+            case "id":
+                ++entry.AttributeId;
+                break;
+            case "vcn":
+                ++entry.StartVcn;
+                break;
         }
         Assert.Throws<IOException>(() => MasterFileTable.ValidateListedRecord(root, carrier, entry));
     }
