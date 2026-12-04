@@ -447,4 +447,59 @@ public class CorruptVolumeTest
         Assert.True(fs.FileExists(Name));
         Assert.True(fs.FileExists("A"));
     }
+
+    [Fact]
+    public void ARecordThatNamesAnotherSlotIsRefused()
+    {
+        using var image = new MemoryStream();
+        long a, b;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("a", [1]);
+            fs.WriteAllBytes("b", [2]);
+            a = IndexOf(fs, "a");
+            b = IndexOf(fs, "b");
+        }
+
+        RecordBytes(image, a).CopyTo(RecordBytes(image, b));
+
+        using var damaged = NtfsTestVolume.RemountReadOnly(image);
+        var error = Assert.Throws<IOException>(() => damaged.OpenFile("b", FileMode.Open, FileAccess.Read).Dispose());
+        Assert.Contains($"record {b}: it identifies itself as record {a}", error.Message);
+        Assert.Equal([1], Read(damaged, "a"));
+    }
+
+    [Fact]
+    public void NoRecordExistsPastTheEndOfTheMft()
+    {
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        Assert.Null(fs.GetMasterFileTable()[1_000_000]);
+        Assert.Null(fs.GetFile(1_000_000));
+    }
+
+    [Fact]
+    public void ARecordInUseIsNotAllocatedAgain()
+    {
+        using var image = VolumeWith("a", [1, 2, 3], out var index);
+
+        // Clear the record's bit in $MFT:$BITMAP, as a bitmap that lags behind the records has it.
+        var bitmap = (NonResidentAttributeRecord)ParseRecord(image, 0).GetAttribute(AttributeType.Bitmap);
+        var position = bitmap.DataRuns[0].RunOffset * Bpb(image).BytesPerCluster + index / 8;
+        image.GetBuffer()[position] &= (byte)~(1 << (int)(index % 8));
+
+        using (var fs = Remount(image))
+        {
+            var error = Assert.Throws<IOException>(() => fs.WriteAllBytes("b", [4]));
+            Assert.Contains($"MFT record {index} is marked free", error.Message);
+
+            fs.WriteAllBytes("c", [5]);
+            Assert.NotEqual(index, IndexOf(fs, "c"));
+            Assert.Equal([1, 2, 3], Read(fs, "a"));
+        }
+
+        using var check = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal([1, 2, 3], Read(check, "a"));
+        Assert.Equal([5], Read(check, "c"));
+    }
 }

@@ -154,6 +154,8 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 {
                     mftStream.ReadExactly(recordData, 0, RecordSize);
 
+                    // Every slot has a number, also one that holds no FILE record.
+                    var slot = index++;
                     if (EndianUtilities.ToInt32LittleEndian(recordData, 0) != FILE_MAGIC)
                     {
                         continue;
@@ -161,11 +163,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
                     var record = new FileRecord(_bytesPerSector, _state);
                     record.FromBytes(recordData.AsSpan(0, RecordSize));
-                    record.LoadedIndex = index;
+                    record.LoadedIndex = slot;
 
                     yield return record;
-
-                    index++;
                 }
             }
             finally
@@ -335,7 +335,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         index = _bitmap.AllocateFirstAvailable(FirstAvailableMftIndex);
 
-        if (index * RecordSize >= _recordStream.Length)
+        if ((index + 1) * RecordSize > _recordStream.Length)
         {
             long newEndIndex;
             try
@@ -370,6 +370,13 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         }
 
         var newRecord = GetRecord(index, true);
+        if ((newRecord.Flags & FileRecordFlags.InUse) != 0)
+        {
+            // The bitmap lags behind the records. The bit just set stays set, which is what the record says, so
+            // the next allocation takes another record and this file is not overwritten.
+            throw new IOException($"MFT record {index} is marked free in the MFT bitmap but is still in use");
+        }
+
         newRecord.ReInitialize(_bytesPerSector, RecordSize, (uint)index);
 
         _recordCache[index] = newRecord;
@@ -456,10 +463,22 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 result = new FileRecord(_bytesPerSector, _state);
                 result.FromStream(_recordStream, RecordSize, ignoreMagic);
                 result.LoadedIndex = (uint)index;
+                if (result.MasterFileTableIndex != (uint)index)
+                {
+                    // The number in the header decides where the record is written back.
+                    if ((result.Flags & FileRecordFlags.InUse) != 0)
+                    {
+                        throw new IOException(
+                            $"Corrupt MFT record {index}: it identifies itself as record {result.MasterFileTableIndex}");
+                    }
+
+                    result.CorrectStoredIndex((uint)index);
+                }
             }
             else
             {
-                result = new FileRecord(_bytesPerSector, RecordSize, (uint)index, _state);
+                // No record exists past the end of $MFT.
+                return null;
             }
 
             _recordCache[index] = result;

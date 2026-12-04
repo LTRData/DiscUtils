@@ -66,6 +66,17 @@ internal class FileRecord : FixupRecordBase
 
     public uint MasterFileTableIndex => _haveIndex ? _index : LoadedIndex;
 
+    /// <summary>
+    /// Replaces the record number a free record's header stores with the number of the slot it was read from.
+    /// </summary>
+    internal void CorrectStoredIndex(uint index)
+    {
+        if (_haveIndex)
+        {
+            _index = index;
+        }
+    }
+
     public ushort NextAttributeId { get; private set; }
 
     public uint RealSize { get; private set; }
