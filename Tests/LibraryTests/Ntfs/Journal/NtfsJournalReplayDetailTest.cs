@@ -395,6 +395,45 @@ public class NtfsJournalReplayDetailTest
     }
 
     [Fact]
+    public void AReusedAttributeHandle_DropsThePreviousOwnersDirtyPages()
+    {
+        foreach (var version in new uint[] { 0, 1 })
+        {
+            var data = (ushort)(version == 0 ? 0x18 + 0x2C : Data);
+            using var volume = Volume(files: 5);
+            var lcn = FreeCluster(volume);
+            var before = ReadRaw(volume, lcn * 4096, 4096);
+            var logged = Enumerable.Repeat((byte)0x5C, 4096).ToArray();
+
+            // The checkpoint lists a page of the attribute that then had this handle as dirty.
+            var writer = new TestJournalWriter(volume);
+            var change = writer.Append(RawWrite(lcn, logged, before, attribute: data));
+            var restart = writer.Checkpoint(
+                [(Mft, 0x80, 0x0001000000000000UL, 0, ""), (data, 0x80, 0x0001000000000006UL, 0, "$X")],
+                [(data, lcn, change, [lcn])],
+                ntfsVersion: version);
+
+            // The handle is given to another attribute. NTFS frees every dirty page of the handle here, so the
+            // older record is not redone: it would otherwise be matched by the new owner's records and clusters.
+            writer.Append(new TestLogRecord
+            {
+                Redo = NtfsLogOperation.OpenNonresidentAttribute,
+                Undo = NtfsLogOperation.Noop,
+                TransactionId = Tx,
+                RedoData = TestJournalWriter.OpenAttributeEntryBytes(0x80, 0x0001000000000007UL, 0, version),
+                UndoData = Encoding.Unicode.GetBytes("$Y"),
+                TargetAttribute = data,
+            });
+            writer.Append(Forget());
+            writer.Finish(restart, oldestLsn: change);
+
+            var info = NtfsJournal.ReplayInMemory(volume, out var overlay);
+            using var recovered = overlay;
+            Assert.True(before.AsSpan().SequenceEqual(ReadRaw((Stream)recovered ?? volume, lcn * 4096, 4096)), $"v{version}: {info}");
+        }
+    }
+
+    [Fact]
     public void BitmapOperations_SetAndClearRanges_AndAnEmptyRangeChangesNothing()
     {
         using var volume = Volume(files: 5);

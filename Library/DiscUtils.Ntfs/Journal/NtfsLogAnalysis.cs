@@ -431,5 +431,9 @@ internal sealed class NtfsLogAnalysis
         }
 
         OpenAttributes[record.TargetAttribute] = entry;
+
+        // The handle now names another attribute. Dirty pages of its previous owner would otherwise
+        // be matched by the new owner's records and redone onto the new owner's clusters.
+        DirtyPages.RemoveAll(page => page.TargetAttribute == record.TargetAttribute);
     }
 }
