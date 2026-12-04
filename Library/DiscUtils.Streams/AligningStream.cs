@@ -135,6 +135,20 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         }
     }
 
+    // The array overloads of the base class pass the call straight to the wrapped stream, unaligned and at its own position. They are what
+    // Stream.CopyToAsync calls on .NET Framework, and what BeginRead/BeginWrite and direct array calls use on every framework.
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        StreamUtilities.AssertBufferParameters(buffer, offset, count);
+        return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         var startOffset = (int)(_position % _blockSize);
