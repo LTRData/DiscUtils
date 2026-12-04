@@ -164,14 +164,22 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         _context.Mft.Initialize(mftFile);
 
         // Get volume information (includes version number)
-        var volumeInfoFile = GetFile(MasterFileTable.VolumeIndex);
+        var volumeInfoFile = GetSystemFile(MasterFileTable.VolumeIndex, "$Volume");
         VolumeInfo =
-            volumeInfoFile.GetStream(AttributeType.VolumeInformation, null)?.GetContent<VolumeInformation>();
+            volumeInfoFile.GetStream(AttributeType.VolumeInformation, null)?.GetContent<VolumeInformation>()
+            ?? throw new InvalidFileSystemException("$Volume has no $VOLUME_INFORMATION attribute");
+
+        // Versions 1.x and 3.x exist, and Windows mounts major versions 1 to 3 only.
+        if (VolumeInfo.Version >> 8 is < 1 or > 3)
+        {
+            throw new InvalidFileSystemException(
+                $"NTFS version {VolumeInfo.Version >> 8}.{VolumeInfo.Version & 0xFF} is not supported");
+        }
 
         // Initialize access to the other well-known metadata files
-        _context.ClusterBitmap = new ClusterBitmap(GetFile(MasterFileTable.BitmapIndex));
-        _context.AttributeDefinitions = new AttributeDefinitions(GetFile(MasterFileTable.AttrDefIndex));
-        _context.UpperCase = new UpperCase(GetFile(MasterFileTable.UpCaseIndex));
+        _context.ClusterBitmap = new ClusterBitmap(GetSystemFile(MasterFileTable.BitmapIndex, "$Bitmap"));
+        _context.AttributeDefinitions = new AttributeDefinitions(GetSystemFile(MasterFileTable.AttrDefIndex, "$AttrDef"));
+        _context.UpperCase = new UpperCase(GetSystemFile(MasterFileTable.UpCaseIndex, "$UpCase"));
 
         if (VolumeInfo.Version >= VolumeInformation.VersionW2k)
         {
@@ -194,6 +202,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
     }
+
+    private File GetSystemFile(long index, string name) =>
+        GetFile(index) ?? throw new InvalidFileSystemException($"The NTFS system file {name} is missing");
 
     /// <summary>
     /// Gets what was found in the journal when the volume was opened, and whether it was replayed;

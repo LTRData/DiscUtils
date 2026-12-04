@@ -383,4 +383,68 @@ public class CorruptVolumeTest
         using var fs = NtfsTestVolume.RemountReadOnly(image);
         Assert.Throws<InvalidDataException>(() => fs.GetFiles("d").Count());
     }
+
+    [Theory]
+    [InlineData(0x0D, (byte)0)] // No sectors in a cluster.
+    [InlineData(0x0D, (byte)3)] // Not a power of two.
+    [InlineData(0x0D, (byte)0x81)] // Two to the power 127.
+    [InlineData(0x0D, (byte)0xF0)] // 32 MiB clusters.
+    [InlineData(0x0C, (byte)3)] // 768-byte sectors.
+    [InlineData(0x40, (byte)0x81)]
+    [InlineData(0x40, (byte)3)]
+    [InlineData(0x44, (byte)0)]
+    [InlineData(0x44, (byte)3)]
+    [InlineData(0x44, (byte)0x90)]
+    public void ABootSectorWithImpossibleGeometryIsNotNtfs(int offset, byte value)
+    {
+        using var image = VolumeWith("a", new byte[10], out _);
+        Assert.True(NtfsFileSystem.Detect(image));
+        image.GetBuffer()[offset] = value;
+
+        Assert.False(NtfsFileSystem.Detect(image));
+        image.Position = 0;
+        Assert.Throws<InvalidFileSystemException>(() => new NtfsFileSystem(image, NtfsJournalMode.Ignore));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("version")]
+    public void AVolumeWithoutASupportedVersionIsRefused(string damage)
+    {
+        using var image = VolumeWith("a", new byte[10], out _);
+        EditRecord(image, 3, record =>
+        {
+            var information = (ResidentAttributeRecord)record.GetAttribute(AttributeType.VolumeInformation);
+            if (damage == "missing")
+            {
+                record.RemoveAttribute(information.AttributeId);
+            }
+            else
+            {
+                information.DataBuffer.Write(8, [4], 0, 1);
+            }
+        });
+
+        image.Position = 0;
+        Assert.Throws<InvalidFileSystemException>(() => new NtfsFileSystem(image, NtfsJournalMode.Ignore));
+    }
+
+    [Fact]
+    public void AShortUpperCaseTableStillComparesEveryCharacter()
+    {
+        using var image = VolumeWith("a", new byte[10], out _);
+        EditRecord(image, 10, record =>
+        {
+            var data = (NonResidentAttributeRecord)record.GetAttribute(AttributeType.Data);
+            data.InitializedDataLength = 1000;
+            data.DataLength = 1000;
+        });
+
+        const string Name = "中文";
+        using var fs = Remount(image);
+        Assert.False(fs.FileExists(Name));
+        fs.WriteAllBytes(Name, [1]);
+        Assert.True(fs.FileExists(Name));
+        Assert.True(fs.FileExists("A"));
+    }
 }

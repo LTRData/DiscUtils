@@ -38,18 +38,25 @@ internal readonly struct UpperCase : IComparer<string>
     {
         using var s = file.OpenStream(AttributeType.Data, null, FileAccess.Read);
 
-        _table = new char[s.Length / 2];
+        // Names index the table with any UTF-16 code unit. One that a short table lacks maps to itself.
+        _table = new char[0x10000];
+        var stored = (int)Math.Min(s.Length / 2, _table.Length);
 
-        var bytes = MemoryMarshal.AsBytes(_table.AsSpan());
+        var bytes = MemoryMarshal.AsBytes(_table.AsSpan(0, stored));
 
         s.ReadExactly(bytes);
 
         if (!BitConverter.IsLittleEndian)
         {
-            for (var i = 0; i < _table.Length; ++i)
+            for (var i = 0; i < stored; ++i)
             {
                 _table[i] = (char)EndianUtilities.ToUInt16LittleEndian(bytes[(i * 2)..]);
             }
+        }
+
+        for (var i = stored; i < _table.Length; ++i)
+        {
+            _table[i] = (char)i;
         }
     }
 
