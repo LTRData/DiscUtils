@@ -379,7 +379,16 @@ internal class ClusterBitmap : IDisposable
         return edit;
     }
 
-    internal Bitmap.Edit PrepareRelease(long start, int count) => Prepare(start, count, false);
+    internal Bitmap.Edit PrepareRelease(long start, int count)
+    {
+        if (start < 0 || count <= 0 || start > TotalClusters - count)
+        {
+            var error = new IOException("Released range lies outside the volume");
+            _file.State.SetFault("mapped cluster ownership", error);
+            throw error;
+        }
+        return Prepare(start, count, false);
+    }
 
     internal void CommitRelease(Bitmap.Edit edit, Exception recoveryCause = null)
     {

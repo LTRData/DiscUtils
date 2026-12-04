@@ -502,6 +502,7 @@ internal sealed class RawClusterStream : ClusterStream
             }
             else
             {
+                _file.CheckPhysicalOwnership();
                 run = IsolateSegment(ref runIdx, focus, end, true);
                 // Verifies that the bitmap has the clusters allocated. Nothing is submitted.
                 using var edit = _context.ClusterBitmap.PrepareRelease(run.StartLcn, checked((int)run.Length));

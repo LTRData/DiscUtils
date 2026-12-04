@@ -508,6 +508,96 @@ public class DeferredClusterReleaseTest
         Assert.False(held.TryTake(1, -1, out _));
     }
 
+    [Theory]
+    [InlineData(0, 10, 4)]
+    [InlineData(2, 12, 4)]
+    [InlineData(12, 11, 1)]
+    public void ConflictingHeldRangesCannotBeTakenOrReleased(int late, long start, long count)
+    {
+        var held = new HeldClusters();
+        held.Add(10, 4);
+        for (var i = 0; i <= late; ++i) held.Add(1000 - 10 * i, 2);
+        held.Add(start, count);
+        Assert.Throws<IOException>(() => held.TryTake(1, start, out _));
+        Assert.Throws<IOException>(() => held.Next);
+    }
+
+    [Theory]
+    [InlineData(-1, 1)]
+    [InlineData(1, 0)]
+    [InlineData(long.MaxValue, 1)]
+    public void HeldRangeEndsMustBeRepresentable(long start, long count)
+    {
+        var held = new HeldClusters();
+        Assert.Throws<IOException>(() => held.Add(start, count));
+    }
+
+    [Fact]
+    public void FailurePublishingAnExtensionLeavesHeldBitsAvailableForRetry()
+    {
+        using var v = new Volume();
+        v.Fs.WriteAllBytes("a", Pattern(8, 41));
+        for (var i = 0; i < 32; ++i)
+        {
+            v.Fs.WriteAllBytes($"a:extra-{i}", [1, 2]);
+        }
+
+        using var stream = v.Fs.OpenFile("a", FileMode.Open, FileAccess.ReadWrite);
+        var owner = v.Fs.GetFile(v.Fs.GetDirectoryEntry("a")!.Value.Reference);
+        var extension = owner.AllAttributes.SelectMany(a => a.Extents.Keys)
+            .Select(reference => reference.File).First(reference => reference != owner.MftReference);
+        var mft = owner.Context.Mft;
+        var pos = mft.DataAttribute.OffsetToAbsolutePos(mft.GetRecordOffset(extension));
+        var basePos = (int)mft.DataAttribute.OffsetToAbsolutePos(mft.GetRecordOffset(owner.MftReference));
+        var before = v.Image.ToArray();
+        var original = Mapped(v.Fs, "a");
+        stream.SetLength(2 * Cluster);
+        v.Disk.BeforeWrite = (start, bytes) =>
+        {
+            var low = (int)Math.Max(pos, start);
+            var high = (int)Math.Min(pos + mft.RecordSize, start + bytes.Length);
+            if (low < high && !bytes.Slice((int)(low - start), high - low).SequenceEqual(before.AsSpan(low, high - low)))
+            {
+                throw new IOException("extension publication");
+            }
+        };
+        Assert.Contains("extension publication", Assert.Throws<IOException>(() => stream.Flush()).Message);
+        v.Disk.BeforeWrite = null;
+        Assert.False(before.AsSpan(basePos, mft.RecordSize).SequenceEqual(v.Image.GetBuffer().AsSpan(basePos, mft.RecordSize)));
+        using (var snapshot = v.Snapshot())
+        {
+            Assert.All(original, lcn => Assert.True(snapshot.IsClusterInUse(lcn)));
+        }
+
+        stream.Flush();
+        using var reopened = v.Snapshot();
+        Assert.Equal(2, original.Count(reopened.IsClusterInUse));
+        Assert.Equal(2 * Cluster, reopened.GetFileLength("a"));
+        Assert.Equal([1, 2], reopened.ReadAllBytes("a:extra-31"));
+    }
+
+    [Fact]
+    public void ContradictoryHeldOwnershipFaultsPublicationBeforeBitmapRelease()
+    {
+        using var v = new Volume();
+        var content = Pattern(4, 17);
+        v.Fs.WriteAllBytes("a", content);
+        var owner = v.Fs.GetFile(v.Fs.GetDirectoryEntry("a")!.Value.Reference);
+        var lcn = Mapped(v.Fs, "a")[0];
+        owner.HeldClusters.Add(lcn, 1);
+        owner.HeldClusters.Add(lcn, 1);
+        owner.MarkMftRecordDirty();
+        v.CountBitmapWrites();
+
+        Assert.Throws<IOException>(() => owner.UpdateRecordInMft());
+        Assert.True(owner.State.IsFaulted);
+        Assert.Throws<IOException>(() => owner.HeldClusters.TryTake(1, lcn, out _));
+        Assert.Equal(0, v.BitmapWrites);
+        using var disk = v.Snapshot();
+        Assert.True(disk.IsClusterInUse(lcn));
+        Assert.Equal(content, disk.ReadAllBytes("a"));
+    }
+
     [Fact]
     public void ADroppedShrinkLeavesTheBitmapInAgreementWithTheRecords()
     {

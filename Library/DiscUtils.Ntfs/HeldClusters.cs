@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
@@ -7,7 +8,7 @@ namespace DiscUtils.Ntfs;
 // Clusters a file has detached from its mapping while a file record on disk may still map them.
 // Their volume bitmap bits stay set, so the allocator gives them to no other file. The owner
 // frees them once its records are written, or takes them back for its own allocations.
-internal sealed class HeldClusters
+internal sealed class HeldClusters(NtfsMountState state = null)
 {
     private const int SmallTail = 8;
 
@@ -16,15 +17,23 @@ internal sealed class HeldClusters
     // file costs one sort and not one insertion per run.
     private readonly List<Range<long, long>> _ranges = [];
     private int _ordered;
+    private IOException _error;
+
+    private IOException Reject()
+    {
+        _error ??= new IOException("Overlapping or invalid physical cluster ownership");
+        state?.SetFault("held cluster ownership", _error);
+        return _error;
+    }
+
+    internal void Validate() => Order();
 
     internal bool IsEmpty => _ranges.Count == 0;
 
     internal void Add(long start, long count)
     {
-        if (count <= 0)
-        {
-            return;
-        }
+        if (_error != null) throw _error;
+        if (start < 0 || count <= 0 || start > long.MaxValue - count) throw Reject();
 
         if (_ordered == _ranges.Count && _ordered != 0)
         {
@@ -52,6 +61,7 @@ internal sealed class HeldClusters
     internal bool TryTake(long maximum, long preferredStart, out Range<long, long> taken)
     {
         taken = default;
+        if (_error != null) throw _error;
         if (_ranges.Count == 0 || maximum <= 0)
         {
             return false;
@@ -88,6 +98,10 @@ internal sealed class HeldClusters
     private void RemovePrefix(int index, long count)
     {
         var range = _ranges[index];
+        if (count <= 0 || count > range.Count)
+        {
+            throw Reject();
+        }
         if (count == range.Count)
         {
             _ranges.RemoveAt(index);
@@ -102,6 +116,7 @@ internal sealed class HeldClusters
 
     private void Order()
     {
+        if (_error != null) throw _error;
         var tail = _ranges.Count - _ordered;
         if (tail == 0)
         {
@@ -129,6 +144,7 @@ internal sealed class HeldClusters
             for (var i = 1; i < _ranges.Count; ++i)
             {
                 var previous = _ranges[kept];
+                if (previous.Offset + previous.Count > _ranges[i].Offset) throw Reject();
                 if (previous.Offset + previous.Count == _ranges[i].Offset)
                 {
                     _ranges[kept] = new Range<long, long>(previous.Offset, previous.Count + _ranges[i].Count);
@@ -168,6 +184,9 @@ internal sealed class HeldClusters
     private void Insert(Range<long, long> range)
     {
         var index = FirstAfter(range.Offset);
+        if ((index > 0 && _ranges[index - 1].Offset + _ranges[index - 1].Count > range.Offset) ||
+            (index < _ranges.Count && range.Offset + range.Count > _ranges[index].Offset))
+            throw Reject();
         if (index > 0 && _ranges[index - 1].Offset + _ranges[index - 1].Count == range.Offset)
         {
             --index;

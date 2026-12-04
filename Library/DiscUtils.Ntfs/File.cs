@@ -51,6 +51,7 @@ internal class File
     {
         _context = context;
         State = context.State;
+        HeldClusters = new HeldClusters(State);
         _mft = _context.Mft;
         _records = [baseRecord];
         _indexCache = new ObjectCache<string, Index>();
@@ -327,7 +328,34 @@ internal class File
     /// another file take storage that record still describes. The bits are cleared once this file's records have
     /// been written. Until then only this file may allocate the clusters again.
     /// </remarks>
-    internal HeldClusters HeldClusters { get; } = new();
+    internal HeldClusters HeldClusters { get; }
+
+    private bool _physicalOwnershipChecked;
+
+    // Check the file's loaded physical ownership once, before the first detach. A second live
+    // attribute must not still own a cluster taken back from the held list after that detach.
+    internal void CheckPhysicalOwnership()
+    {
+        if (_physicalOwnershipChecked) return;
+        var owned = new HeldClusters(State);
+        var limit = _context.ClusterBitmap.TotalClusters;
+        foreach (var attribute in _attributes)
+        {
+            if (!attribute.IsNonResident) continue;
+            foreach (var range in attribute.GetClusters())
+            {
+                if (range.Offset < 0 || range.Count <= 0 || range.Offset > limit - range.Count)
+                {
+                    var error = new IOException("File maps clusters outside the volume");
+                    State.SetFault("file cluster ownership", error);
+                    throw error;
+                }
+                owned.Add(range.Offset, range.Count);
+            }
+        }
+        owned.Validate();
+        _physicalOwnershipChecked = true;
+    }
 
     // Verifies that the volume bitmap has the clusters allocated, then keeps them for this file.
     internal void HoldClusters(long start, long count)
@@ -1338,6 +1366,7 @@ internal class File
         if (slot < 0) throw new IOException("Missing primary attribute in its containing MFT record");
 
         var oldExtents = attr.Extents.ToArray();
+        if (attr.IsNonResident) CheckPhysicalOwnership();
         var retired = attr.GetClusters().ToArray();
         var source = attr.GetDataBuffer();
         var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));
