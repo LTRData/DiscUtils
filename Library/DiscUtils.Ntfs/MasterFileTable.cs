@@ -462,8 +462,8 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         var bitmap = bitmapStream.Open(FileAccess.ReadWrite);
         Wipe(bitmap);
-        bitmap.SetLength(8);
         _bitmap = new Bitmap(bitmap, long.MaxValue, _state);
+        _bitmap.SetTotalEntries(_recordStream.Length / bpb.MftRecordSize);
 
         RecordSize = context.BiosParameterBlock.MftRecordSize;
         _bytesPerSector = context.BiosParameterBlock.BytesPerSector;
@@ -537,6 +537,11 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 var currentRecordCount = _recordStream.Length / RecordSize;
                 var requiredRecordCount = Math.Max(index + 1, currentRecordCount + GetMftGrowthRecords());
                 newEndIndex = MathUtilities.RoundUp(requiredRecordCount, MinimumMftGrowthRecords);
+                // Every initialized FILE slot needs a bit, including free slots at the end of the batch.
+                if (newEndIndex / 8 > _bitmap.Size)
+                {
+                    _bitmap.MarkAbsentRange(newEndIndex - 1, 1);
+                }
                 _recordStream.SetLength(newEndIndex * RecordSize);
             }
             catch (Exception error) when (!_state.IsFaulted)

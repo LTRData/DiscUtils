@@ -129,6 +129,31 @@ public class MftAttributeTest
         Assert.True(new NtfsFileSystemChecker(image).Check(report, ReportLevels.Errors), report.ToString());
     }
 
+    [Fact]
+    public void FirstMftGrowthPersistsBitsForEveryInitializedRecord()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            for (var index = 29; index <= 32; ++index)
+            {
+                var name = $"file{index}";
+                fs.OpenFile(name, FileMode.CreateNew).Dispose();
+                Assert.Equal((long)index, fs.GetDirectoryEntry(name)!.Value.Reference.MftIndex);
+            }
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        var mft = reopened.GetFile(0);
+        Assert.Equal(128L * 1024, mft.Context.Mft.DataAttribute.PrimaryRecord.InitializedDataLength);
+        var bitmap = mft.GetAttribute(AttributeType.Bitmap, null).PrimaryRecord;
+        Assert.Equal(4096, bitmap.AllocatedLength);
+        Assert.Equal(16, bitmap.InitializedDataLength);
+        // System records 0–15 and files 24–32 are in use. Every remaining slot is free.
+        byte[] expected = [0xFF, 0xFF, 0, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        Assert.Equal(expected, reopened.ReadAllBytes("$MFT::$BITMAP"));
+    }
+
     [Theory]
     [InlineData(6, false, 64)]  // The volume-based limit is below the minimum batch.
     [InlineData(8, false, 64)]
