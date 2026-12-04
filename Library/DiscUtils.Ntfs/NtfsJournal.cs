@@ -273,8 +273,13 @@ public static class NtfsJournal
         {
             if (log.NtfsClient is { RestartLsn: 0 })
             {
-                // No restart record to read on from. Windows does no analysis without one either.
-                info.Detail = "the journal is marked cleanly closed and has no checkpoint";
+                if (log.Restart.CurrentLsn != 0)
+                {
+                    info.Status = NtfsJournalStatus.Unsupported;
+                    info.Detail = "the active NTFS client has no checkpoint for the recorded history";
+                    return info;
+                }
+                info.Detail = "the journal is marked cleanly closed and has no recorded history";
                 return info;
             }
 

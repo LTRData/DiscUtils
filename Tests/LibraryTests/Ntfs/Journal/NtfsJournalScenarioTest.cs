@@ -223,7 +223,7 @@ public class NtfsJournalScenarioTest
     }
 
     [Fact]
-    public void ACommitThatNeverReachedTheDisk_IsRolledBack()
+    public void ATornPageWithAnUnknownCommitOutcomeIsRefused()
     {
         // The pages of the transaction are on disk, but the page holding its last records (and the commit) is torn.
         var scenario = JournalScenario.Create(ChangeFiles, setup: CreateFiles);
@@ -235,14 +235,12 @@ public class NtfsJournalScenarioTest
         page[0x1FE] ^= 0xFF;
         writer.Storage.Write(lastPage, page, 0, page.Length);
 
+        var before = volume.ToArray();
         var analysis = NtfsJournal.Analyze(volume);
-        Assert.Equal(1, analysis.TransactionsToUndo);
+        Assert.Equal(NtfsJournalStatus.Unsupported, analysis.Status);
         Assert.False(analysis.CanReplayPersistently);
-
-        using var readOnly = new MemoryStream(volume.ToArray(), writable: false);
-        using var ntfs = new NtfsFileSystem(readOnly);
-        Assert.True(ntfs.FileExists(@"dir\file002.txt"));
-        Assert.False(ntfs.DirectoryExists(@"dir\new"));
+        Assert.Throws<IOException>(() => NtfsJournal.Replay(volume));
+        Assert.True(before.AsSpan().SequenceEqual(volume.ToArray()));
     }
 
     [Fact]

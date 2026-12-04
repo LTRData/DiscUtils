@@ -53,7 +53,7 @@ public partial class NtfsJournalEdgeCaseTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ACleanFlag_IsBelievedWithoutACheckpointButNotWithRecordsAfterIt(bool noCheckpoint)
+    public void ACleanFlagWithRecordedHistoryRequiresACheckpoint(bool noCheckpoint)
     {
         using var volume = Volume();
         var w = new TestJournalWriter(volume);
@@ -61,9 +61,16 @@ public partial class NtfsJournalEdgeCaseTest
         w.Append(Noop());
         w.Finish(noCheckpoint ? 0 : restart, clean: true);
 
-        // Without a restart record there is nothing to read on from, and that log stays clean as it was before.
+        if (noCheckpoint)
+        {
+            var original = volume.ToArray();
+            Assert.Equal(NtfsJournalStatus.Unsupported, NtfsJournal.Analyze(volume).Status);
+            Assert.Throws<IOException>(() => NtfsJournal.Replay(volume));
+            Assert.Equal(original, volume.ToArray());
+            return;
+        }
         var info = NtfsJournal.Analyze(volume);
-        var expected = noCheckpoint ? NtfsJournalStatus.Clean : NtfsJournalStatus.NothingToReplay;
+        var expected = NtfsJournalStatus.NothingToReplay;
         Assert.True(info.Status == expected, info.ToString());
     }
 
