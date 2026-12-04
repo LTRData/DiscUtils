@@ -34,6 +34,51 @@ public partial class NtfsJournalEdgeCaseTest
         Assert.Contains("cleanly", info.Detail);
     }
 
+    [Fact]
+    public void ACleanFlagWithRecordsAfterTheCheckpoint_IsNotBelieved()
+    {
+        using var volume = Volume();
+        var target = FreeCluster(volume);
+        var w = new TestJournalWriter(volume);
+        var restart = w.Checkpoint(Attributes);
+        w.Append(Raw(target, Pattern));
+        w.Append(Forget());
+        w.Finish(restart, clean: true);
+
+        // Windows reads on from the checkpoint whatever the flag says, and so the committed update is still owed.
+        var info = NtfsJournal.Analyze(volume);
+        Assert.True(info.Status == NtfsJournalStatus.NeedsReplay, info.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACleanFlag_IsBelievedWithoutACheckpointButNotWithRecordsAfterIt(bool noCheckpoint)
+    {
+        using var volume = Volume();
+        var w = new TestJournalWriter(volume);
+        var restart = w.Checkpoint(Attributes);
+        w.Append(Noop());
+        w.Finish(noCheckpoint ? 0 : restart, clean: true);
+
+        // Without a restart record there is nothing to read on from, and that log stays clean as it was before.
+        var info = NtfsJournal.Analyze(volume);
+        var expected = noCheckpoint ? NtfsJournalStatus.Clean : NtfsJournalStatus.NothingToReplay;
+        Assert.True(info.Status == expected, info.ToString());
+    }
+
+    [Fact]
+    public void ACleanFlagOnALogThatEndsWithItsCheckpoint_IsClean()
+    {
+        using var volume = Volume();
+        var w = new TestJournalWriter(volume);
+        w.Finish(w.Checkpoint(Attributes), clean: true);
+
+        var info = NtfsJournal.Analyze(volume);
+        Assert.Equal(NtfsJournalStatus.Clean, info.Status);
+        Assert.Contains("ends with its checkpoint", info.Detail);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

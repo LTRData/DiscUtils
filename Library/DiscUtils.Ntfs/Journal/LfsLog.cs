@@ -433,11 +433,12 @@ internal sealed class LfsLog
         }
 
         var ntfsClientIndex = LfsRestartPage.NoClient;
-        if (restart.RequiresRecovery)
+        if (restart.InUseClientList != LfsRestartPage.NoClient)
         {
+            // A page flagged clean needs its client too: the flag is only believed after a look at the log's end.
             ntfsClientIndex = restart.FindNtfsClientIndex();
             var other = restart == first ? second : first;
-            if (other?.RequiresRecovery == true && restart.CurrentLsn == other.CurrentLsn)
+            if (restart.RequiresRecovery && other?.RequiresRecovery == true && restart.CurrentLsn == other.CurrentLsn)
             {
                 var otherIndex = other.FindNtfsClientIndex();
                 var client = restart.Clients[ntfsClientIndex];
@@ -453,6 +454,34 @@ internal sealed class LfsLog
 
         kind = Kind.Log;
         return new LfsLog(storage, restart, publishedReset, ntfsClientIndex);
+    }
+
+    /// <summary>
+    /// Whether the clean flag can be believed: it is set, the NTFS client's restart record is the newest record,
+    /// and nothing follows it. The flag alone does not stop Windows from reading on: records after the checkpoint
+    /// are analysed and replayed whatever the flag says.
+    /// </summary>
+    public bool EndsWithCleanCheckpoint() => Restart.IsClean && EndsWithCheckpoint();
+
+    /// <summary>
+    /// Whether the NTFS client's restart record is the newest record in the log and nothing follows it.
+    /// </summary>
+    public bool EndsWithCheckpoint()
+    {
+        var client = NtfsClient;
+        if (client == null || client.RestartLsn == 0 || client.RestartLsn != Restart.CurrentLsn)
+        {
+            return false;
+        }
+
+        var checkpoint = ReadRecord(client.RestartLsn);
+        if (checkpoint == null || checkpoint.RecordType != LfsRecord.TypeClientRestart || !IsForNtfsClient(checkpoint))
+        {
+            return false;
+        }
+
+        var next = NextLsn(checkpoint);
+        return next <= checkpoint.Lsn || ReadRecord(next) == null;
     }
 
     public bool IsForNtfsClient(LfsRecord record)
