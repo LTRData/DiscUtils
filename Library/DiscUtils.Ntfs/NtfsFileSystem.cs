@@ -904,12 +904,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new ArgumentException("Attempt to mark compressed file as sparse", nameof(newValue));
                 }
 
-                ntfsAttr.Flags |= AttributeFlags.Sparse;
-                if (ntfsAttr.IsNonResident)
+                // The index copy the change was computed from may be stale: an attribute that is already
+                // sparse keeps its mapping and physical size.
+                if ((ntfsAttr.Flags & AttributeFlags.Sparse) == 0)
                 {
-                    ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
-                    ntfsAttr.CompressionUnitSize = 16;
-                    ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    ntfsAttr.Flags |= AttributeFlags.Sparse;
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
+                        ntfsAttr.CompressionUnitSize = 16;
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    }
                 }
             }
 
@@ -926,12 +931,23 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new ArgumentException("Attempt to mark sparse file as compressed", nameof(newValue));
                 }
 
-                ntfsAttr.Flags |= AttributeFlags.Compressed;
-                if (ntfsAttr.IsNonResident)
+                // The index copy the change was computed from may be stale: an attribute that is already
+                // compressed keeps its mapping and physical size.
+                if ((ntfsAttr.Flags & AttributeFlags.Compressed) == 0)
                 {
-                    ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
-                    ntfsAttr.CompressionUnitSize = 16;
-                    ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        // Must precede the flag: it can fail for lack of space, and leaves a valid uncompressed attribute.
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).CompleteFinalCompressionUnit(16);
+                    }
+
+                    ntfsAttr.Flags |= AttributeFlags.Compressed;
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
+                        ntfsAttr.CompressionUnitSize = 16;
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    }
                 }
             }
 
