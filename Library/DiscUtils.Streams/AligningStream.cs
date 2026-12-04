@@ -50,7 +50,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     /// <param name="ownership">The lifetime of the backing stream.</param>
     /// <param name="blockSize">The alignment in bytes.</param>
     /// <param name="allowUnalignedReadContinuation">True if the backing stream accepts byte-granular
-    /// continuation reads after returning a partial block. Leave false for block devices.</param>
+    /// continuation reads and writes ending in a partial final block. Leave false for block devices.</param>
     public AligningStream(SparseStream toWrap, Ownership ownership, int blockSize, bool allowUnalignedReadContinuation)
         : base(toWrap, ownership, extents: null)
     {
@@ -232,6 +232,12 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
     {
         var existing = (int)Math.Min(_blockSize, Math.Max(0, length - start));
         var end = skip + count;
+        var size = Math.Max(existing, end);
+        if (!_allowUnalignedReadContinuation && size != _blockSize)
+        {
+            throw new IOException("The final write cannot satisfy the backing block alignment");
+        }
+
         var required = existing > end ? existing : Math.Min(skip, existing);
         if (required != 0)
         {
@@ -241,7 +247,7 @@ public sealed class AligningStream : WrappingMappedStream<SparseStream>
         {
             Array.Clear(scratch, existing, skip - existing);
         }
-        return Math.Max(existing, end);
+        return size;
     }
 
     /// <inheritdoc/>

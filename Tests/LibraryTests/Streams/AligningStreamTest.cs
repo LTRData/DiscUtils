@@ -149,6 +149,18 @@ public class AligningStreamTest
     }
 
     [Fact]
+    public void StrictDeviceRefusesAnUnalignedFinalSubmissionBeforeWritingTheMiddle()
+    {
+        using var device = new SparseMemoryStream();
+        device.SetLength(10);
+        using var stream = new AligningStream(device, Ownership.None, 8);
+        Assert.Throws<IOException>(() => stream.Write(new byte[9], 0, 9));
+        Assert.Equal(10, device.Length);
+        Assert.Equal(0, stream.Position);
+        Assert.Empty(device.Extents);
+    }
+
+    [Fact]
     public async Task StrictShortReadRefusesBeforeWritingAnyBlock()
     {
         var original = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
