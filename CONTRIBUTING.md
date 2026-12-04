@@ -20,4 +20,8 @@ For failure-handling fixes, preserve a focused regression that checks the remain
 
 When maintainers and contributors update an existing PR, preserve its attribution and review history; integrate the current base deliberately, inspect semantic interactions beyond textual conflicts, and avoid rewriting published history or overwriting independent contributor changes. Keep corrections independently reviewable.
 
+The shared correctness, compatibility, testing and review expectations in [AGENTS.md](AGENTS.md) and [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) apply to incremental fixes as well as new formats. For protocol/transport work, follow [the protocol implementation guidelines](docs/protocol-implementation-guidelines.md).
+
+For affected operations, report which equivalent code paths were inspected (sync/async, overloads, framework variants, wrappers or fallbacks), how their logical behavior was compared, and any intentional differences or unresolved findings. Describe relevant boundary, repeated-state and failure cases exercised, including negative controls where practical. For substantial standardized changes, map applicable specification requirements to implementation locations and regression/interoperability evidence. Review the finished patch separately against the requirements; successful execution against one reference implementation is not proof of protocol or format conformance. Keep this evidence proportionate to the change.
+
 Maintainers decide acceptance, merging and release/publishing changes; a passing CI run does not by itself establish correctness.

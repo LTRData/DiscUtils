@@ -30,7 +30,7 @@ dotnet test Tests/RegistrationTests/RegistrationTests.csproj -c Release -f net10
 dotnet test DiscUtils.slnx -c Release -f net11.0
 ```
 
-Use a test filter for focused regression work and then run affected broader suites. See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
+Use a test filter for focused regression work and then run affected broader suites. Exercise equivalent sync/async and other affected implementation paths, including relevant boundary and repeated-state cases; record the actual cases executed and any negative-control results. See [test design](IMPLEMENTATION_GUIDELINES.md#82-test-dimensions-and-state-transitions) and [protocol test guidelines](docs/protocol-implementation-guidelines.md#5-deterministic-protocol-tests). See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
 
 ### GitHub Actions
 

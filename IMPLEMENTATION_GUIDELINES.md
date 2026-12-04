@@ -2,6 +2,8 @@
 
 This guide is for contributors, including AI coding agents, adding or substantially extending a storage format in LTRData.DiscUtils. Its purpose is to avoid rediscovering the architecture and to make implementations usable by existing DiscUtils consumers, not merely by a format-specific example application.
 
+The shared requirements for streams, transformations, correctness, untrusted input, compatibility, testing and review (sections 5–10 as applicable) also govern changes to existing implementations, including incremental bug fixes, optimizations and refactoring in all libraries. For network protocols and transports, use the additional [protocol implementation guidelines](docs/protocol-implementation-guidelines.md). The format-specific checklists in sections 3–4 apply only where relevant.
+
 Use the current checkout of this fork as the authority for API signatures and behavior. Older versions of DiscUtils, external examples and existing legacy implementations may not reflect the preferred design. Use the references below as starting points, not as code to copy indiscriminately.
 
 **Required** items are integration and correctness expectations for the capabilities undertaken. **Recommended** items should be implemented when applicable or explicitly accounted for in the proposal. A useful read-only implementation is welcome; creation, modification, recovery and optional interfaces can be separate contributions. Do not claim unsupported capabilities.
@@ -164,6 +166,8 @@ Honor Stream semantics: offset/count, Position, Length, seek origin, short reads
 
 Implement real asynchronous content reads/writes where backing storage supports them, especially for virtual disk and file content hot paths. Support Memory-based async overloads, CancellationToken propagation, and equivalent observable sync/async semantics. Validate operation entry and honor pre-cancellation before storage preparation; valid empty operations should not cause allocation or representation changes. Test actual suspension and token forwarding, not merely an already-completed Task. Advance public cursors according to successful completion and document any completed internal progress that can survive failure or cancellation. Do not abandon dependent cleanup or metadata publication after a protected step has completed merely because cancellation arrived late. Do not use Task.Run or synchronous I/O disguised as async merely to satisfy a signature; document unavoidable synchronous fallback paths.
 
+When changing an operation, inspect its equivalent synchronous/asynchronous implementations, overloads, framework-specific branches, optimized/fallback paths and wrappers/facades. Compare their validation, state transitions, counters and resets, loop progress, offsets, returned counts, error classification, retries, cleanup, ownership and durability. I/O scheduling and cancellation may differ intentionally; the logical contract and supported behavior should not. Prefer shared deterministic calculations, validators and state-transition helpers where practical, while keeping genuine synchronous and asynchronous I/O. Avoid introducing sync-over-async, async-over-sync or unrelated large refactoring just to remove duplication. Test equivalent scenarios through each affected entry point, including failures and forwarding. For defects, check whether a counterpart contains the same or a related defect; explain any intentional difference or out-of-scope finding.
+
 Never advertise IsThreadSafe unless shared stream position, metadata, caches and enumeration/stream lifetime are protected across all relevant operations. Independent handles must not corrupt each other's state. Review SparseStream.Synchronized and VirtualDisk.AsSynchronized; wrapping one shared cursor does not make a larger multi-step filesystem operation atomic. Design for safe positioned I/O or coordinated access without excessive locking. Document the concurrency contract.
 
 Writable streams and wrappers must propagate Flush(), FlushAsync and [SparseStream.Flush(bool flushToDisk)](Library/DiscUtils.Streams/SparseStream.cs) through all relevant layers, using existing helpers such as FlushWrappedStream. Distinguish ordinary buffer flush from a stronger durability request; the backing storage must actually support the latter to make a durable-write guarantee. Test propagation and any metadata/data ordering that the format relies upon.
@@ -224,6 +228,30 @@ Keep checked-in test fixtures compact and legally distributable. Where external 
 - For changes to published assemblies, compare public/protected metadata on applicable target frameworks and exercise representative consumers compiled against the old assemblies without recompilation. Include virtual dispatch and intentional observable behavior changes; a successful source rebuild alone does not establish binary compatibility.
 - For performance-sensitive changes, compare representative Release workloads under equivalent conditions. Record allocations and backing I/O/flush counts as well as timing, and distinguish added required work from unintended overhead. Serial async latency is not a universal throughput measurement.
 
+### 8.2 Test dimensions and state transitions
+
+Design tests from the contract, specification and invariants rather than the implementation under test. Select relevant dimensions proportionate to the change; a full Cartesian product is not required, but cover important interactions and explain material omissions.
+
+| Dimension | Examples to consider |
+| --- | --- |
+| Quantity and repetition | Zero, one, multiple, maximum; successive operations; repeated inner and outer sequences. |
+| Boundaries and units | Below, at and above limits; aligned/unaligned; crossing sectors, allocation units, chunks or protocol boundaries; large offsets and checked conversions. |
+| Optional information and capability | Present, absent, normative default, explicit non-default, invalid, unsupported and conflicting values. |
+| State and representation | New, existing, partially completed, reopened; sparse/inherited/initialized data; representation transitions and cached views. |
+| Completion and failure | Normal and alternative legal completions, short transfers, errors at intermediate steps, cancellation, disconnection, retry and fault containment. |
+| Equivalent execution paths | Sync/async, overloads, facade/wrapper forwarding, optimized/fallback and applicable legacy/modern framework paths. |
+| Independent evidence | Specification-derived expectations, independent fixtures or reference tools, raw metadata/wire assertions; self-generated round trips as supplementary evidence. |
+
+Examples:
+
+- A protocol transfer with several PDUs in one sequence does not test several sequences. Exercise one and multiple sequences with one and multiple PDUs each, including counter resets and continued command usability.
+- A filesystem allocation test that fills one extent does not exercise transitions across several extents, reuse after freeing, or persisted state after failure and reopen.
+- A compression round trip alone can hide a matching encoder/decoder mistake. Check independent encoded vectors, truncated data, partial final chunks, exact output bounds and multiple chunks.
+- A virtual disk test that writes zeros into an unallocated child block must also distinguish explicit zero overrides from inherited parent data and verify neighboring data and reopened state.
+- A wrapper test that calls an async method must verify actual async dispatch, cancellation propagation and the same logical result as sync; an already completed task is not sufficient evidence.
+
+Check initialization and reset of state, loop termination and forward progress, exact output and returned counts, positions and subsequent operations. Assert the required failure behavior and resulting state, not just that some exception occurred. Use parameterized tests and reusable peers/fixtures where practical. Demonstrate the regression against the faulty revision where feasible; report limitations honestly. Never weaken or remove meaningful coverage to obtain a passing run.
+
 ## 9. Pull request checklist
 
 The PR description should summarize the intended scope, specification sources, design references and deviations from this guide. Include a small capability matrix (implemented, unsupported, not applicable or deferred) for read/create/modify, variants, relevant interfaces, sparse/allocation mapping, async I/O, concurrency and recovery. State how unsupported features are handled, not merely that they are missing.
@@ -234,6 +262,25 @@ The PR description should summarize the intended scope, specification sources, d
 - [ ] Generic discovery and explicit format registration work.
 - [ ] Package, aggregate references, solution and documentation updated as applicable.
 - [ ] Independent fixtures and regression tests cover the claimed scope; actual test results reported.
+- [ ] Equivalent implementation paths were compared and relevant boundary, repeated-state and failure scenarios exercised.
+- [ ] Finished changes were reviewed independently against applicable contracts and specifications; assumptions, deviations and remaining gaps are recorded.
 - [ ] No unrelated API/architecture changes or unsupported capability claims.
 
 An incomplete but correct, explicitly scoped contribution is preferable to a broad implementation with placeholders, silently incorrect results or untested promises. For changes to common contracts, or designs that cannot fit existing abstractions, describe the issue and obtain maintainer agreement before making large cross-cutting changes.
+
+## 10. Specification-driven implementation and review
+
+For externally defined behavior, identify the normative specification, revision, relevant sections, errata and supported feature subset before making changes. Identify required versus optional behavior, defaults, valid ranges, units, ordering, state transitions and the applicability of each requirement to the actual version, variant, transport or operating mode. Do not conflate an implementation policy with a normative limit.
+
+Distinguish these sources of evidence:
+
+- A normative specification defines required/permitted behavior.
+- An independent native/reference implementation demonstrates actual interoperability, including intentional compatibility deviations.
+- Existing DiscUtils behavior defines historical compatibility constraints, not necessarily correct standards interpretation.
+- A reproduction demonstrates the observed failure; a passing test establishes only its exercised scenario; a benchmark measures the specified workload.
+
+Where these sources disagree, document the discrepancy, reference and chosen behavior. Honor the existing compatibility policy, including section 5.4 for Windows-compatible transformations. Do not silently generalize one implementation's behavior into a standard. If normative sources are unavailable or ambiguous, state that explicitly; do not invent citations or claim unverified conformance.
+
+After implementing, review the actual completed code/diff against the authoritative requirements independently of the implementation reasoning. Inspect counterpart methods, assumptions and whether they are enforced, interaction with unchanged code, alternate legal paths, malformed inputs, state transitions and test oracles. Resolve relevant findings and report any deferred issues; a separate reviewer or agent can help, but a separate session is not mandatory.
+
+For substantial standardized changes, include a compact traceability table in the implementation report or PR (requirement, specification revision/section, implementation location, test/evidence and any gap). Smaller changes can state the applicable requirements and regression evidence in prose. Distinguish implemented, unsupported, deferred and unverified behavior.

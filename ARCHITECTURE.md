@@ -30,4 +30,10 @@ Keep reusable compression, checksum, hash and cryptographic algorithm implementa
 
 Separate logical data, initialized data, physical allocation and metadata publication. Writable operations need explicit ownership transfer and failure boundaries, including retained and cached views. Ordinary flush is not a universal durability barrier, and an error does not imply complete rollback. The NTFS-specific notes in [docs](docs/) illustrate mount-local operation context, fault containment, allocation compensation, representation changes and async forwarding; other formats should establish their own equivalent contracts where applicable.
 
+## Protocol and transport boundaries
+
+Protocol implementations should separate transport framing and directional limits, connection/session state and negotiation, command semantics, and the logical storage/stream contract. A transport's maximum payload or burst size does not automatically define a device's maximum command size. Keep units, scope and ownership explicit and advertise only implemented capabilities. Distinguish normative behavior from intentional interoperability accommodations. See [protocol implementation guidelines](docs/protocol-implementation-guidelines.md) for state machines, failure handling and test-peer design.
+
+Where operations have parallel synchronous/asynchronous, framework-specific or optimized/fallback paths, prefer shared deterministic validation and state-transition logic, with I/O appropriate to each path. Preserve equivalent logical results and failure semantics rather than conflating I/O mechanisms. See [the implementation guidelines](IMPLEMENTATION_GUIDELINES.md#53-async-concurrency-and-flushing-required-where-applicable).
+
 Use the current source for API signatures and [registration notes](docs/native-aot-format-registration.md) for discovery changes. The implementation guide is the normative repository-specific checklist; this map is intentionally shorter.
