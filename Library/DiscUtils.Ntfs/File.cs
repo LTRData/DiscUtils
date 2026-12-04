@@ -319,6 +319,56 @@ internal class File
         MftRecordIsDirty = true;
     }
 
+    /// <summary>
+    /// Gets the clusters this file no longer maps but whose volume bitmap bits are still set.
+    /// </summary>
+    /// <remarks>
+    /// A file record on disk can map a cluster after the attribute has let go of it. Clearing its bit then would let
+    /// another file take storage that record still describes. The bits are cleared once this file's records have
+    /// been written. Until then only this file may allocate the clusters again.
+    /// </remarks>
+    internal HeldClusters HeldClusters { get; } = new();
+
+    // Verifies that the volume bitmap has the clusters allocated, then keeps them for this file.
+    internal void HoldClusters(long start, long count)
+    {
+        for (long offset = 0; offset < count;)
+        {
+            using var edit = _context.ClusterBitmap.PrepareRelease(start + offset, (int)Math.Min(int.MaxValue, count - offset));
+            HeldClusters.Add(start + offset, edit.Count);
+            offset += edit.Count;
+        }
+
+        MftRecordIsDirty = true;
+    }
+
+    // A cancelled reservation gives back what it took. The next publication frees it.
+    internal void ReturnHeldClusters(Range<long, long> range)
+    {
+        HeldClusters.Add(range.Offset, range.Count);
+        MftRecordIsDirty = true;
+    }
+
+    // Call only when no record of this file on disk maps the held clusters any more.
+    private void ReleaseHeldClusters()
+    {
+        if (HeldClusters.IsEmpty)
+        {
+            return;
+        }
+
+        try
+        {
+            _context.ClusterBitmap.ReleaseHeld(HeldClusters);
+        }
+        catch when (!_context.State.IsFaulted)
+        {
+            // Nothing was submitted for the remainder. The next publication tries again.
+            MftRecordIsDirty = true;
+            throw;
+        }
+    }
+
 #if DEBUG
     private int maxRecordSizeSeen;
 #endif
@@ -436,6 +486,8 @@ internal class File
                 MftRecordIsDirty = true;
                 throw;
             }
+
+            ReleaseHeldClusters();
         }
     }
 
@@ -532,6 +584,9 @@ internal class File
         {
             _context.Mft.RemoveRecord(mftRecord.Reference);
         }
+
+        // Only now does no record on disk map the clusters the truncation above let go of.
+        _context.ClusterBitmap.ReleaseHeld(HeldClusters);
 
         _attributes.Clear();
         _records.Clear();
@@ -1322,13 +1377,7 @@ internal class File
             UpdateAttributeList();
             foreach (var run in retired)
             {
-                for (long offset = 0; offset < run.Count;)
-                {
-                    using var edit = _context.ClusterBitmap.PrepareRelease(run.Offset + offset,
-                        (int)Math.Min(int.MaxValue, run.Count - offset));
-                    _context.ClusterBitmap.CommitRelease(edit);
-                    offset += edit.Count;
-                }
+                HoldClusters(run.Offset, run.Count);
             }
         }
         catch (Exception error)
@@ -1382,7 +1431,7 @@ internal class File
         if (physical != 0)
         {
             token.ThrowIfCancellationRequested();
-            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0);
+            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0, this);
         }
         long previous = 0;
         var cursor = new ClusterReservation.Cursor(receipt);

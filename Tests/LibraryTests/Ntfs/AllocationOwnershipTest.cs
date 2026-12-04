@@ -165,10 +165,18 @@ public class AllocationOwnershipTest
     public async Task AcceptedMappedReleaseRetiresMount(bool asyncIo, int failOnRelease, bool publicIo = false)
     {
         using var v = new Volume(publicIo: publicIo);
-        foreach (int i in new[] { 0, 2, 4 }) await v.Write(asyncIo, i * Cluster, Block);
+        // A cluster of another file after each write keeps the three runs apart, so each has its own bitmap edit.
+        using var spacer = v.Fs.OpenFile("spacer", FileMode.Create);
+        foreach (int i in new[] { 0, 2, 4 })
+        {
+            await v.Write(asyncIo, i * Cluster, Block);
+            spacer.Write(Block, 0, Block.Length);
+        }
+        spacer.Flush();
         await v.Handle.FlushAsync();
         var mapped = v.Attr.GetClusters().SelectMany(r => Enumerable.Range((int)r.Offset, (int)r.Count)).ToArray();
         Assert.Equal(3, mapped.Length);
+        Assert.Equal(3, v.Attr.GetClusters().Count());
         var used = v.Fs.UsedSpace;
         int releases = 0;
         v.Disk.BeforeWrite = (pos, bytes) =>
@@ -186,14 +194,27 @@ public class AllocationOwnershipTest
             else if (asyncIo) await v.Attr.RawBuffer.ClearAsync(0, 5 * Cluster, default);
             else v.Attr.RawBuffer.Clear(0, 5 * Cluster);
         }
-        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(Release));
+        // Detaching submits nothing. The clusters stay allocated while the record on disk still maps them.
+        await Release();
+        Assert.Equal(0, releases);
+        Assert.Equal(used, v.Fs.UsedSpace);
+        using (var detached = v.Snapshot())
+        {
+            Assert.Equal(used, detached.UsedSpace);
+            Assert.Equal(3, Data(detached).GetClusters().Sum(r => r.Count));
+        }
+
+        // Publication writes the record, then clears the bits one edit at a time.
+        Assert.Same(v.Disk.Error, Assert.Throws<IOException>(v.Handle.Flush));
         v.AssertRetired(v.Disk.Error);
         using var snapshot = v.Snapshot();
         Assert.Equal(used - failOnRelease * Cluster, snapshot.UsedSpace);
-        for (int i = 0; i < mapped.Length; ++i)
-            Assert.Equal(i >= failOnRelease, snapshot.IsClusterInUse(mapped[i]));
-        // The last published file record can still point at independently observed free space.
-        Assert.Equal(3, Data(snapshot).GetClusters().Sum(r => r.Count));
+        // Held ranges are freed from the highest cluster down.
+        var ordered = mapped.OrderBy(lcn => lcn).ToArray();
+        for (int i = 0; i < ordered.Length; ++i)
+            Assert.Equal(i < ordered.Length - failOnRelease, snapshot.IsClusterInUse(ordered[i]));
+        // The published record maps none of them, so the unfinished release leaks clusters and frees nothing in use.
+        Assert.Equal(0, Data(snapshot).GetClusters().Sum(r => r.Count));
     }
 
     [Theory]
@@ -211,18 +232,33 @@ public class AllocationOwnershipTest
         int edits = 0;
         v.Disk.BeforeWrite = (pos, bytes) =>
         {
-            if (v.IsBitmap(pos, bytes.Length) && ++edits == 1) source.Cancel();
+            if (v.IsBitmap(pos, bytes.Length)) ++edits;
         };
-        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => v.Attr.RawBuffer.ClearAsync(0, 3 * Cluster, source.Token).AsTask());
-        Assert.Equal(source.Token, cancelled.CancellationToken);
-        Assert.Equal(cancelBefore ? 0 : 1, edits);
+        // Detaching submits nothing, so cancellation can only arrive before the first run. The bits are
+        // cleared at publication, which is not cancellable.
+        if (cancelBefore)
+        {
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => v.Attr.RawBuffer.ClearAsync(0, 3 * Cluster, source.Token).AsTask());
+            Assert.Equal(source.Token, cancelled.CancellationToken);
+        }
+        else
+        {
+            await v.Attr.RawBuffer.ClearAsync(0, 3 * Cluster, source.Token);
+        }
+        Assert.Equal(0, edits);
+        Assert.Equal(used, v.Fs.UsedSpace);
         v.Handle.Flush();
+        Assert.Equal(cancelBefore, edits == 0);
+        int released = cancelBefore ? 0 : 2;
         using var snapshot = v.Snapshot();
         var expected = new byte[Length];
-        if (cancelBefore) Block.CopyTo(expected, 0);
-        Block.CopyTo(expected, 2 * Cluster);
-        CheckSparse(snapshot, used - edits * Cluster, 2 - edits, 3 * Cluster, expected);
+        if (cancelBefore)
+        {
+            Block.CopyTo(expected, 0);
+            Block.CopyTo(expected, 2 * Cluster);
+        }
+        CheckSparse(snapshot, used - released * Cluster, 2 - released, 3 * Cluster, expected);
     }
 
     [Theory]
@@ -345,7 +381,7 @@ public class AllocationOwnershipTest
     }
 
     [Fact]
-    public async Task PartialOrdinaryTruncationPublishesCompleteRetainedPrefix()
+    public async Task OrdinaryTruncationPublishesRetainedPrefixBeforeFreeingClusters()
     {
         using var v = new Volume();
         using var file = v.Fs.OpenFile("ordinary", FileMode.Create);
@@ -359,25 +395,34 @@ public class AllocationOwnershipTest
         var data = v.Fs.GetFile(v.Fs.GetDirectoryEntry("ordinary")!.Value.Reference).GetAttribute(AttributeType.Data, null);
         Assert.True(data.GetClusters().Count() >= 2);
         var used = v.Fs.UsedSpace;
-        using var source = new CancellationTokenSource();
-        int submitted = 0;
+        int submitted = 0, records = 0, recordsBeforeFirstEdit = 0;
         v.Disk.BeforeWrite = (pos, bytes) =>
         {
-            if (v.IsBitmap(pos, bytes.Length) && ++submitted == 1) source.Cancel();
+            if (!v.IsBitmap(pos, bytes.Length)) ++records;
+            else if (++submitted == 1) recordsBeforeFirstEdit = records;
         };
-        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => ((NonResidentAttributeBuffer)data.RawBuffer).SetCapacityAsync(Cluster, source.Token).AsTask());
-        Assert.Equal(source.Token, cancelled.CancellationToken);
+        // Truncation submits no bitmap edit, so it has no point at which it can stop half way.
+        await ((NonResidentAttributeBuffer)data.RawBuffer).SetCapacityAsync(Cluster, default);
         long retained = data.PrimaryRecord.DataLength;
-        Assert.InRange(retained, Cluster + 1L, 512L * Cluster - 1);
+        Assert.Equal(Cluster, retained);
         Assert.Equal(retained, data.PrimaryRecord.AllocatedLength);
+        Assert.Equal(0, submitted);
+        Assert.Equal(used, v.Fs.UsedSpace);
+        using (var before = v.Snapshot())
+        {
+            Assert.Equal(512L * Cluster, before.GetFileLength("ordinary"));
+            Assert.Equal(used, before.UsedSpace);
+        }
+
         file.Flush();
+        // The file record reached the device before the first cluster was freed.
+        Assert.True(submitted > 0);
+        Assert.True(recordsBeforeFirstEdit > 0);
         using var copy = v.Snapshot();
         Assert.Equal(retained, copy.GetFileLength("ordinary"));
         Assert.Equal(retained / Cluster, copy.GetAllocatedClustersCount("ordinary"));
         Assert.Equal(v.Fs.UsedSpace, copy.UsedSpace);
-        Assert.True(copy.UsedSpace < used);
-        Assert.Equal(1, submitted);
+        Assert.Equal(used - 511L * Cluster, copy.UsedSpace);
         var expected = new byte[512 * Cluster];
         for (int pos = 0; pos < retained; pos++)
             expected[pos] = original[pos % original.Length];
@@ -463,7 +508,9 @@ public class AllocationOwnershipTest
         {
             if (v.IsBitmap(pos, bytes.Length)) v.Disk.FailAfter(bytes, bytes.Length);
         };
-        Assert.Same(v.Disk.Error, Assert.Throws<IOException>(() => v.Handle.SetLength(17)));
+        // The retired cluster stays allocated until the resident record is on disk. Its release then fails.
+        v.Handle.SetLength(17);
+        Assert.Same(v.Disk.Error, Assert.Throws<IOException>(v.Handle.Flush));
         v.AssertRetired(v.Disk.Error);
     }
 
@@ -848,12 +895,16 @@ public class AllocationOwnershipTest
                 Assert.Equal(0, v.Fs.AvailableSpace);
                 await v.Handle.FlushAsync();
                 using (var unchanged = v.Snapshot()) Assert.Equal(oldCount, CheckUnit(unchanged, before));
+                // Another file can take the space once the filler's record no longer maps it on disk.
                 filler.SetLength(filler.Length - (targetCount - oldCount) * Cluster);
+                filler.Flush();
             }
             await v.Write(asyncIo, 0, after);
             Assert.Equal(targetCount, CheckUnit(v.Fs, after));
-            Assert.Equal(Math.Max(0, oldCount - targetCount) * Cluster, v.Fs.AvailableSpace);
+            // The surplus of a smaller encoding stays allocated until publication.
+            Assert.Equal(0, v.Fs.AvailableSpace);
             await v.Handle.FlushAsync();
+            Assert.Equal(Math.Max(0, oldCount - targetCount) * Cluster, v.Fs.AvailableSpace);
             using var copy = v.Snapshot();
             Assert.Equal(targetCount, CheckUnit(copy, after));
         }
@@ -1009,8 +1060,17 @@ public class AllocationOwnershipTest
             if (growing ? pos == first : v.IsBitmap(pos, bytes.Length))
                 v.Disk.FailAfter(bytes, Math.Min(bytes.Length, 17));
         };
-        Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(
-            () => v.Write(asyncIo, 0, UnitPayload(growing ? 16 : 2, 97))));
+        if (growing)
+        {
+            Assert.Same(v.Disk.Error, await Assert.ThrowsAsync<IOException>(
+                () => v.Write(asyncIo, 0, UnitPayload(16, 97))));
+        }
+        else
+        {
+            // The surplus is detached without a bitmap edit. Its release fails once the record is published.
+            await v.Write(asyncIo, 0, UnitPayload(2, 97));
+            Assert.Same(v.Disk.Error, Assert.Throws<IOException>(v.Handle.Flush));
+        }
         v.AssertRetired(v.Disk.Error);
     }
 

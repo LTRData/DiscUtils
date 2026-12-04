@@ -187,7 +187,9 @@ public class MftAttributeTest
             }
 
             // Make room for the extension and the namespace entry, then retry on this mount.
+            // The space is available to other files once the filler's record no longer maps it on disk.
             filler.SetLength(0);
+            filler.Flush();
             fs.WriteAllBytes("trigger", new byte[] { 42 });
             Assert.Equal(576L, fs.GetDirectoryEntry("trigger")!.Value.Reference.MftIndex);
         }
@@ -220,6 +222,7 @@ public class MftAttributeTest
                 Assert.Equal(before, CheckAllocation(published, 576, 15));
 
             filler.SetLength(filler.Length - fs.ClusterSize);
+            filler.Flush();
             before = CheckAllocation(fs, 576, 16);
         }
 

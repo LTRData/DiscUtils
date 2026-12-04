@@ -19,6 +19,34 @@ internal sealed class ClusterReservation
     internal Ownership State { get; set; }
     internal int Count => _ranges.Count;
 
+    // The leading ranges were taken from this file's held clusters, not from the volume bitmap.
+    // Their bits were set before the request and a file record on disk may still map them.
+    private File _heldOwner;
+    internal int HeldRanges { get; private set; }
+
+    internal void AddHeld(File owner, Range<long, long> range)
+    {
+        if (_ranges.Count != HeldRanges)
+            throw new InvalidOperationException("Held clusters precede bitmap reservations");
+        _heldOwner = owner;
+        _ranges.Add(range);
+        ++HeldRanges;
+        State = Ownership.Confirmed;
+    }
+
+    // Compensation hands a held range back to its file. Clearing its bit could free storage a record still maps.
+    internal bool ReturnHeld(int i)
+    {
+        if (i >= HeldRanges) return false;
+        var range = _ranges[i];
+        if (range.Count != 0)
+        {
+            _heldOwner.ReturnHeldClusters(range);
+            _ranges[i] = new Range<long, long>(range.Offset + range.Count, 0);
+        }
+        return true;
+    }
+
     // A logical hole can span extent boundaries, even within one compression unit.
     internal struct Cursor(ClusterReservation receipt)
     {

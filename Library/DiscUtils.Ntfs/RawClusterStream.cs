@@ -291,7 +291,7 @@ internal sealed class RawClusterStream : ClusterStream
             {
                 run = IsolateSegment(ref runIdx, focus, end, false);
                 var alloced = _context.ClusterBitmap.AllocateClusters(run.Length, ProposedStart(runIdx), _isMft,
-                                                          AllocatedClusterCount);
+                                                          AllocatedClusterCount, _file);
 
                 try
                 {
@@ -342,7 +342,7 @@ internal sealed class RawClusterStream : ClusterStream
     internal void WritePrivateClusters(long start, int count, ReadOnlySpan<byte> payload)
     {
         var index = _cookedRuns.FindDataRun(start, 0);
-        var receipt = _context.ClusterBitmap.AllocateClusters(count, ProposedStart(index), _isMft, AllocatedClusterCount);
+        var receipt = _context.ClusterBitmap.AllocateClusters(count, ProposedStart(index), _isMft, AllocatedClusterCount, _file);
         try
         {
             receipt.Populate(_context, payload);
@@ -359,7 +359,7 @@ internal sealed class RawClusterStream : ClusterStream
     {
         var index = _cookedRuns.FindDataRun(start, 0);
         var receipt = await _context.ClusterBitmap.AllocateClustersAsync(count, ProposedStart(index), _isMft,
-            AllocatedClusterCount, token).ConfigureAwait(false);
+            AllocatedClusterCount, token, _file).ConfigureAwait(false);
         try
         {
             await receipt.PopulateAsync(_context, payload, token).ConfigureAwait(false);
@@ -435,7 +435,7 @@ internal sealed class RawClusterStream : ClusterStream
             {
                 run = IsolateSegment(ref runIdx, focus, end, false);
                 var alloced = await _context.ClusterBitmap.AllocateClustersAsync(run.Length, ProposedStart(runIdx), _isMft,
-                                                          AllocatedClusterCount, cancellationToken).ConfigureAwait(false);
+                                                          AllocatedClusterCount, cancellationToken, _file).ConfigureAwait(false);
 
                 try
                 {
@@ -459,49 +459,28 @@ internal sealed class RawClusterStream : ClusterStream
         return totalAllocated;
     }
 
-    public int ReleaseClusters(long startVcn, int count)
+    public int ReleaseClusters(long startVcn, int count) => ReleaseClusters(startVcn, count, CancellationToken.None);
+
+    // Detaching submits nothing: the clusters stay allocated and are held by the file, so there is no asynchronous work.
+    public ValueTask<int> ReleaseClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
     {
-        _context.State.ThrowIfFaulted();
-        var runIdx = 0;
-
-        var end = checked(startVcn + count);
-        var totalReleased = 0;
-
-        var focus = startVcn;
-        while (focus < end)
+        try
         {
-            runIdx = _cookedRuns.FindDataRun(focus, runIdx);
-            var run = _cookedRuns[runIdx];
-
-            if (run.IsSparse)
-            {
-                focus = run.StartVcn + run.Length;
-            }
-            else
-            {
-                run = IsolateSegment(ref runIdx, focus, end, true);
-                using var edit = _context.ClusterBitmap.PrepareRelease(run.StartLcn, checked((int)run.Length));
-                try
-                {
-                    _cookedRuns.MakeSparse(runIdx);
-                    MappingChanged(run.StartVcn, -run.Length);
-                    _context.ClusterBitmap.CommitRelease(edit);
-                }
-                catch (Exception error)
-                {
-                    _context.State.SetFault($"detaching VCN {run.StartVcn} from LCN {run.StartLcn}", error);
-                    throw;
-                }
-                totalReleased += (int)run.Length;
-
-                focus += run.Length;
-            }
+            return new ValueTask<int>(ReleaseClusters(startVcn, count, cancellationToken));
         }
-
-        return totalReleased;
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new ValueTask<int>(Task.FromCanceled<int>(cancellationToken));
+        }
+        catch (Exception error)
+        {
+            return new ValueTask<int>(Task.FromException<int>(error));
+        }
     }
 
-    public async ValueTask<int> ReleaseClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
+    // The file record on disk may still map the clusters. They keep their bitmap bits and move to the
+    // file's held clusters, which are freed once the file's records have been written.
+    private int ReleaseClusters(long startVcn, int count, CancellationToken cancellationToken)
     {
         _context.State.ThrowIfFaulted();
         cancellationToken.ThrowIfCancellationRequested();
@@ -524,13 +503,14 @@ internal sealed class RawClusterStream : ClusterStream
             else
             {
                 run = IsolateSegment(ref runIdx, focus, end, true);
+                // Verifies that the bitmap has the clusters allocated. Nothing is submitted.
                 using var edit = _context.ClusterBitmap.PrepareRelease(run.StartLcn, checked((int)run.Length));
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     _cookedRuns.MakeSparse(runIdx);
                     MappingChanged(run.StartVcn, -run.Length);
-                    await _context.ClusterBitmap.CommitReleaseAsync(edit).ConfigureAwait(false);
+                    _file.HeldClusters.Add(run.StartLcn, run.Length);
                 }
                 catch (Exception error)
                 {
