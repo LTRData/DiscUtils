@@ -1058,8 +1058,9 @@ internal class File
                 }
 
                 var newFileRecord = _mft.AllocateRecord(FileRecordFlags.None, record.IsMftRecord);
-                
-                newFileRecord.BaseFile = record.Reference;
+
+                // The overflowing record may itself be an extension record.
+                newFileRecord.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
                 
                 _records.Add(newFileRecord);
                 
