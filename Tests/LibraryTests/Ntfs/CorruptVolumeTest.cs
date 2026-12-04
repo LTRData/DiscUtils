@@ -502,4 +502,51 @@ public class CorruptVolumeTest
         Assert.Equal([1, 2, 3], Read(check, "a"));
         Assert.Equal([5], Read(check, "c"));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ANameWithAnImpossibleTimeCanStillBeRemoved(bool rename)
+    {
+        const string Old = @"d\a";
+        const string New = @"d\b";
+        using var image = new MemoryStream();
+        long directory;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.CreateDirectory("d");
+            fs.WriteAllBytes(Old, [1]);
+            directory = IndexOf(fs, "d");
+        }
+
+        // The creation time in the copy of the name that the directory index holds as its key.
+        EditRecord(image, directory, record =>
+        {
+            var root = (ResidentAttributeRecord)record.GetAttribute(AttributeType.IndexRoot, "$I30");
+            var header = new byte[4];
+            root.DataBuffer.Read(IndexRoot.HeaderOffset, header, 0, header.Length);
+            var key = IndexRoot.HeaderOffset + BinaryPrimitives.ReadInt32LittleEndian(header) + 0x10;
+            var time = new byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(time, long.MaxValue);
+            root.DataBuffer.Write(key + 0x08, time, 0, time.Length);
+        });
+
+        using (var fs = Remount(image))
+        {
+            if (rename)
+            {
+                fs.MoveFile(Old, New);
+            }
+            else
+            {
+                fs.DeleteFile(Old);
+            }
+
+            Assert.False(fs.FileExists(Old));
+        }
+
+        using var check = NtfsTestVolume.RemountReadOnly(image);
+        Assert.False(check.FileExists(Old));
+        Assert.Equal(rename, check.FileExists(New));
+    }
 }

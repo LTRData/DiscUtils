@@ -43,6 +43,13 @@ internal class FileNameRecord : IByteArraySerializable, IDiagnosticTraceable, IE
     public FileRecordReference ParentDirectory;
     public ulong RealSize;
 
+    // What the disk holds for a time that is no valid FILETIME. Such a time reads as DateTime.MinValue and
+    // is written back unchanged, so that an index key built from this record can still be serialised.
+    private long _rawCreationTime;
+    private long _rawModificationTime;
+    private long _rawMftChangedTime;
+    private long _rawLastAccessTime;
+
     public FileNameRecord() { }
 
     public FileNameRecord(FileNameRecord toCopy)
@@ -58,6 +65,10 @@ internal class FileNameRecord : IByteArraySerializable, IDiagnosticTraceable, IE
         EASizeOrReparsePointTag = toCopy.EASizeOrReparsePointTag;
         FileNameNamespace = toCopy.FileNameNamespace;
         FileName = toCopy.FileName;
+        _rawCreationTime = toCopy._rawCreationTime;
+        _rawModificationTime = toCopy._rawModificationTime;
+        _rawMftChangedTime = toCopy._rawMftChangedTime;
+        _rawLastAccessTime = toCopy._rawLastAccessTime;
     }
 
     public FileAttributes FileAttributes => ConvertFlags(Flags);
@@ -81,10 +92,10 @@ internal class FileNameRecord : IByteArraySerializable, IDiagnosticTraceable, IE
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
         ParentDirectory = new FileRecordReference(EndianUtilities.ToUInt64LittleEndian(buffer));
-        CreationTime = ReadDateTime(buffer[0x08..]);
-        ModificationTime = ReadDateTime(buffer[0x10..]);
-        MftChangedTime = ReadDateTime(buffer[0x18..]);
-        LastAccessTime = ReadDateTime(buffer[0x20..]);
+        CreationTime = ReadDateTime(buffer[0x08..], out _rawCreationTime);
+        ModificationTime = ReadDateTime(buffer[0x10..], out _rawModificationTime);
+        MftChangedTime = ReadDateTime(buffer[0x18..], out _rawMftChangedTime);
+        LastAccessTime = ReadDateTime(buffer[0x20..], out _rawLastAccessTime);
         AllocatedSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x28..]);
         RealSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x30..]);
         Flags = (NtfsFileAttributes)EndianUtilities.ToUInt32LittleEndian(buffer[0x38..]);
@@ -99,10 +110,10 @@ internal class FileNameRecord : IByteArraySerializable, IDiagnosticTraceable, IE
     public void WriteTo(Span<byte> buffer)
     {
         EndianUtilities.WriteBytesLittleEndian(ParentDirectory.Value, buffer);
-        EndianUtilities.WriteBytesLittleEndian((ulong)CreationTime.ToFileTimeUtc(), buffer[0x08..]);
-        EndianUtilities.WriteBytesLittleEndian((ulong)ModificationTime.ToFileTimeUtc(), buffer[0x10..]);
-        EndianUtilities.WriteBytesLittleEndian((ulong)MftChangedTime.ToFileTimeUtc(), buffer[0x18..]);
-        EndianUtilities.WriteBytesLittleEndian((ulong)LastAccessTime.ToFileTimeUtc(), buffer[0x20..]);
+        EndianUtilities.WriteBytesLittleEndian(ToFileTime(CreationTime, _rawCreationTime), buffer[0x08..]);
+        EndianUtilities.WriteBytesLittleEndian(ToFileTime(ModificationTime, _rawModificationTime), buffer[0x10..]);
+        EndianUtilities.WriteBytesLittleEndian(ToFileTime(MftChangedTime, _rawMftChangedTime), buffer[0x18..]);
+        EndianUtilities.WriteBytesLittleEndian(ToFileTime(LastAccessTime, _rawLastAccessTime), buffer[0x20..]);
         EndianUtilities.WriteBytesLittleEndian(AllocatedSize, buffer[0x28..]);
         EndianUtilities.WriteBytesLittleEndian(RealSize, buffer[0x30..]);
         EndianUtilities.WriteBytesLittleEndian((uint)Flags, buffer[0x38..]);
@@ -177,15 +188,21 @@ internal class FileNameRecord : IByteArraySerializable, IDiagnosticTraceable, IE
         return result;
     }
 
-    private static DateTime ReadDateTime(ReadOnlySpan<byte> buffer)
+    private static DateTime ReadDateTime(ReadOnlySpan<byte> buffer, out long raw)
     {
+        raw = 0;
+        var fileTime = EndianUtilities.ToInt64LittleEndian(buffer);
         try
         {
-            return DateTime.FromFileTimeUtc(EndianUtilities.ToInt64LittleEndian(buffer));
+            return DateTime.FromFileTimeUtc(fileTime);
         }
         catch (ArgumentException)
         {
+            raw = fileTime;
             return DateTime.MinValue;
         }
     }
+
+    private static ulong ToFileTime(DateTime time, long raw) =>
+        (ulong)(time == DateTime.MinValue ? raw : time.ToFileTimeUtc());
 }
