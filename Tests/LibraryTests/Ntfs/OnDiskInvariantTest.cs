@@ -73,6 +73,28 @@ public class OnDiskInvariantTest
     }
 
     [Fact]
+    public void CopyOfReparsePointDoesNotClaimAReparseAttribute()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("source", [1, 2, 3]);
+            fs.SetReparsePoint("source", new ReparsePoint(1234, [7, 9]));
+            fs.SetAttributes("source", fs.GetAttributes("source") | FileAttributes.Hidden);
+            fs.CopyFile("source", "copy");
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        var copy = reopened.GetFile(reopened.GetDirectoryEntry("copy")!.Value.Reference);
+        Assert.Null(copy.GetStream(AttributeType.ReparsePoint, null));
+        Assert.False(StoredAttributes(reopened, "copy").HasFlag(NtfsFileAttributes.ReparsePoint));
+        Assert.False(reopened.GetAttributes("copy").HasFlag(FileAttributes.ReparsePoint));
+        Assert.True(reopened.GetAttributes("copy").HasFlag(FileAttributes.Hidden));
+        Assert.Equal(new byte[] { 1, 2, 3 }, reopened.ReadAllBytes("copy"));
+        Assert.True(StoredAttributes(reopened, "source").HasFlag(NtfsFileAttributes.ReparsePoint));
+    }
+
+    [Fact]
     public void StandardInformationCannotSetOrClearStructuralAttributes()
     {
         using var image = new SparseMemoryStream();

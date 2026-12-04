@@ -398,8 +398,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                         break;
 
                     case AttributeType.StandardInformation:
-                        var newSi = origStream.GetContent<StandardInformation>();
-                        newStream?.SetContent(newSi);
+                        if (newStream.HasValue)
+                        {
+                            // Reparse, encryption, sparse and compression state belong to attributes of
+                            // the source that are not copied; the new file keeps its own.
+                            var newSi = origStream.GetContent<StandardInformation>();
+                            var own = newStream.Value.GetContent<StandardInformation>().FileAttributes;
+                            newSi.FileAttributes =
+                                (newSi.FileAttributes & ~StandardInformation.StructuralAttributes) |
+                                (own & StandardInformation.StructuralAttributes);
+                            newStream.Value.SetContent(newSi);
+                        }
+
                         break;
                 }
             }
