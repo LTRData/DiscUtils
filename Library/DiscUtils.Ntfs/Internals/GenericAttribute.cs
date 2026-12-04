@@ -35,6 +35,8 @@ public abstract class GenericAttribute : IAttributeLocator
     private readonly INtfsContext _context;
     private readonly AttributeRecord _record;
 
+    private bool _detached;
+
     private AttributeRecord Record
     {
         get
@@ -56,13 +58,13 @@ public abstract class GenericAttribute : IAttributeLocator
     public AttributeType AttributeType => Record.AttributeType;
 
     /// <summary>
-    /// Gets a buffer that can access the content of the attribute.
+    /// Gets the record content. Attributes inspected on extension or unused records expose read-only content.
     /// </summary>
     public IBuffer Content
     {
         get
         {
-            var rawBuffer = Record.GetReadOnlyDataBuffer(_context);
+            var rawBuffer = Record.GetInspectionBuffer(_context, _detached);
             return new NtfsGuardedBuffer(_context.State, new SubBuffer(rawBuffer, 0, _record.DataLength));
         }
     }
@@ -94,14 +96,16 @@ public abstract class GenericAttribute : IAttributeLocator
 
     public long FirstFileCluster => Record.StartVcn;
 
-    internal static GenericAttribute FromAttributeRecord(INtfsContext context, AttributeRecord record)
+    internal static GenericAttribute FromAttributeRecord(INtfsContext context, AttributeRecord record, bool detached = false)
     {
-        return record.AttributeType switch
+        GenericAttribute attribute = record.AttributeType switch
         {
             AttributeType.AttributeList => new AttributeListAttribute(context, record),
             AttributeType.FileName => new FileNameAttribute(context, record),
             AttributeType.StandardInformation => new StandardInformationAttribute(context, record),
             _ => new UnknownAttribute(context, record),
         };
+        attribute._detached = detached;
+        return attribute;
     }
 }

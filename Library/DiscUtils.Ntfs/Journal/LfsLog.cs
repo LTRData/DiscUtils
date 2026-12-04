@@ -306,6 +306,7 @@ internal sealed class LfsLog
     private readonly LogFileStorage _storage;
     private readonly ushort _ntfsClientIndex;
     private readonly Dictionary<long, byte[]> _pages = [];
+    private readonly HashSet<long> _damagedPages = [];
     private readonly Dictionary<long, List<byte[]>> _tailCopies = [];
 
     private LfsLog(LogFileStorage storage, LfsRestartPage restart, LfsRestartPage publishedReset, ushort ntfsClientIndex)
@@ -432,12 +433,20 @@ internal sealed class LfsLog
             throw new JournalException("$LogFile has an implausible restart area");
         }
 
-        var ntfsClientIndex = LfsRestartPage.NoClient;
-        if (restart.RequiresRecovery)
+        var sibling = restart == first ? second : first;
+        if (publishedReset == null && sibling != null && sibling.CurrentLsn == restart.CurrentLsn &&
+            (sibling.InUseClientList != restart.InUseClientList || sibling.IsClean != restart.IsClean))
         {
+            throw new JournalException("The $LogFile restart pages disagree about recovery at the same LSN");
+        }
+
+        var ntfsClientIndex = LfsRestartPage.NoClient;
+        if (restart.InUseClientList != LfsRestartPage.NoClient)
+        {
+            // A page flagged clean needs its client too: the flag is only believed after a look at the log's end.
             ntfsClientIndex = restart.FindNtfsClientIndex();
             var other = restart == first ? second : first;
-            if (other?.RequiresRecovery == true && restart.CurrentLsn == other.CurrentLsn)
+            if (publishedReset == null && other != null && restart.CurrentLsn == other.CurrentLsn)
             {
                 var otherIndex = other.FindNtfsClientIndex();
                 var client = restart.Clients[ntfsClientIndex];
@@ -453,6 +462,33 @@ internal sealed class LfsLog
 
         kind = Kind.Log;
         return new LfsLog(storage, restart, publishedReset, ntfsClientIndex);
+    }
+
+    /// <summary>
+    /// Whether the clean flag can be believed: it is set, the NTFS client's restart record is the newest record,
+    /// and nothing follows it. The flag alone does not stop Windows from reading on: records after the checkpoint
+    /// are analysed and replayed whatever the flag says.
+    /// </summary>
+    public bool EndsWithCleanCheckpoint() => Restart.IsClean && EndsWithCheckpoint();
+
+    /// <summary>
+    /// Whether the NTFS client's restart record is the newest record in the log and nothing follows it.
+    /// </summary>
+    public bool EndsWithCheckpoint()
+    {
+        var client = NtfsClient;
+        if (client == null || client.RestartLsn == 0 || client.RestartLsn != Restart.CurrentLsn)
+        {
+            return false;
+        }
+
+        var checkpoint = ReadRecord(client.RestartLsn);
+        if (checkpoint == null || checkpoint.RecordType != LfsRecord.TypeClientRestart || !IsForNtfsClient(checkpoint))
+        {
+            return false;
+        }
+
+        return ReadSuccessor(checkpoint) == null;
     }
 
     public bool IsForNtfsClient(LfsRecord record)
@@ -545,7 +581,7 @@ internal sealed class LfsLog
             var next = GetPage(current, lsn);
             if (next == null)
             {
-                return null;
+                throw new JournalException($"Log record {lsn:X} is missing a continuation page");
             }
 
             var chunk = Math.Min(record.ClientData.Length - copied, PageSize - DataOffset);
@@ -617,14 +653,34 @@ internal sealed class LfsLog
         while (record != null)
         {
             yield return record;
-            var next = NextLsn(record);
-            if (next <= record.Lsn)
-            {
-                throw new JournalException($"The next LSN after {record.Lsn:X} overflows the log sequence");
-            }
-
-            record = ReadRecord(next);
+            record = ReadSuccessor(record);
         }
+    }
+
+    // A verified stale or unused page may end the retained history. A page that advertises
+    // this LSN must supply its complete record, or recovery has an indeterminate outcome.
+    private LfsRecord ReadSuccessor(LfsRecord previous)
+    {
+        var next = NextLsn(previous);
+        if (next <= previous.Lsn)
+        {
+            throw new JournalException($"The next LSN after {previous.Lsn:X} overflows the log sequence");
+        }
+
+        var record = ReadRecord(next);
+        if (record != null)
+        {
+            return record;
+        }
+
+        var offset = LsnToOffset(next);
+        var pageOffset = offset & ~(long)(PageSize - 1);
+        if (pageOffset < FirstPageOffset || offset >= FileSize ||
+            next <= Restart.CurrentLsn || GetPage(pageOffset, next) != null || _damagedPages.Contains(pageOffset))
+        {
+            throw new JournalException($"The next log record at {next:X} cannot be established");
+        }
+        return null;
     }
 
     private long NextPageOffset(long pageOffset, out bool wrapped)
@@ -684,6 +740,11 @@ internal sealed class LfsLog
         _storage.Read(pageOffset, page, 0, page.Length);
         if (U32(page, 0) != SignatureRcrd || !RemoveFixups(page, 0, page.Length))
         {
+            if (pageOffset >= FirstPageOffset &&
+                !Array.TrueForAll(page, b => b == 0) && !Array.TrueForAll(page, b => b == 0xFF))
+            {
+                _damagedPages.Add(pageOffset);
+            }
             return null;
         }
 

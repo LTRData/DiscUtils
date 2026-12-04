@@ -34,6 +34,58 @@ public partial class NtfsJournalEdgeCaseTest
         Assert.Contains("cleanly", info.Detail);
     }
 
+    [Fact]
+    public void ACleanFlagWithRecordsAfterTheCheckpoint_IsNotBelieved()
+    {
+        using var volume = Volume();
+        var target = FreeCluster(volume);
+        var w = new TestJournalWriter(volume);
+        var restart = w.Checkpoint(Attributes);
+        w.Append(Raw(target, Pattern));
+        w.Append(Forget());
+        w.Finish(restart, clean: true);
+
+        // Windows reads on from the checkpoint whatever the flag says, and so the committed update is still owed.
+        var info = NtfsJournal.Analyze(volume);
+        Assert.True(info.Status == NtfsJournalStatus.NeedsReplay, info.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACleanFlagWithRecordedHistoryRequiresACheckpoint(bool noCheckpoint)
+    {
+        using var volume = Volume();
+        var w = new TestJournalWriter(volume);
+        var restart = w.Checkpoint(Attributes);
+        w.Append(Noop());
+        w.Finish(noCheckpoint ? 0 : restart, clean: true);
+
+        if (noCheckpoint)
+        {
+            var original = volume.ToArray();
+            Assert.Equal(NtfsJournalStatus.Unsupported, NtfsJournal.Analyze(volume).Status);
+            Assert.Throws<IOException>(() => NtfsJournal.Replay(volume));
+            Assert.Equal(original, volume.ToArray());
+            return;
+        }
+        var info = NtfsJournal.Analyze(volume);
+        var expected = NtfsJournalStatus.NothingToReplay;
+        Assert.True(info.Status == expected, info.ToString());
+    }
+
+    [Fact]
+    public void ACleanFlagOnALogThatEndsWithItsCheckpoint_IsClean()
+    {
+        using var volume = Volume();
+        var w = new TestJournalWriter(volume);
+        w.Finish(w.Checkpoint(Attributes), clean: true);
+
+        var info = NtfsJournal.Analyze(volume);
+        Assert.Equal(NtfsJournalStatus.Clean, info.Status);
+        Assert.Contains("ends with its checkpoint", info.Detail);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

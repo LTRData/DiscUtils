@@ -164,14 +164,22 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         _context.Mft.Initialize(mftFile);
 
         // Get volume information (includes version number)
-        var volumeInfoFile = GetFile(MasterFileTable.VolumeIndex);
+        var volumeInfoFile = GetSystemFile(MasterFileTable.VolumeIndex, "$Volume");
         VolumeInfo =
-            volumeInfoFile.GetStream(AttributeType.VolumeInformation, null)?.GetContent<VolumeInformation>();
+            volumeInfoFile.GetStream(AttributeType.VolumeInformation, null)?.GetContent<VolumeInformation>()
+            ?? throw new InvalidFileSystemException("$Volume has no $VOLUME_INFORMATION attribute");
+
+        // Versions 1.x and 3.x exist, and Windows mounts major versions 1 to 3 only.
+        if (VolumeInfo.Version >> 8 is < 1 or > 3)
+        {
+            throw new InvalidFileSystemException(
+                $"NTFS version {VolumeInfo.Version >> 8}.{VolumeInfo.Version & 0xFF} is not supported");
+        }
 
         // Initialize access to the other well-known metadata files
-        _context.ClusterBitmap = new ClusterBitmap(GetFile(MasterFileTable.BitmapIndex));
-        _context.AttributeDefinitions = new AttributeDefinitions(GetFile(MasterFileTable.AttrDefIndex));
-        _context.UpperCase = new UpperCase(GetFile(MasterFileTable.UpCaseIndex));
+        _context.ClusterBitmap = new ClusterBitmap(GetSystemFile(MasterFileTable.BitmapIndex, "$Bitmap"));
+        _context.AttributeDefinitions = new AttributeDefinitions(GetSystemFile(MasterFileTable.AttrDefIndex, "$AttrDef"));
+        _context.UpperCase = new UpperCase(GetSystemFile(MasterFileTable.UpCaseIndex, "$UpCase"));
 
         if (VolumeInfo.Version >= VolumeInformation.VersionW2k)
         {
@@ -194,6 +202,9 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
 
     }
+
+    private File GetSystemFile(long index, string name) =>
+        GetFile(index) ?? throw new InvalidFileSystemException($"The NTFS system file {name} is missing");
 
     /// <summary>
     /// Gets what was found in the journal when the volume was opened, and whether it was replayed;
@@ -398,8 +409,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                         break;
 
                     case AttributeType.StandardInformation:
-                        var newSi = origStream.GetContent<StandardInformation>();
-                        newStream?.SetContent(newSi);
+                        if (newStream.HasValue)
+                        {
+                            // Reparse, encryption, sparse and compression state belong to attributes of
+                            // the source that are not copied; the new file keeps its own.
+                            var newSi = origStream.GetContent<StandardInformation>();
+                            var own = newStream.Value.GetContent<StandardInformation>().FileAttributes;
+                            newSi.FileAttributes =
+                                (newSi.FileAttributes & ~StandardInformation.StructuralAttributes) |
+                                (own & StandardInformation.StructuralAttributes);
+                            newStream.Value.SetContent(newSi);
+                        }
+
                         break;
                 }
             }
@@ -904,12 +925,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new ArgumentException("Attempt to mark compressed file as sparse", nameof(newValue));
                 }
 
-                ntfsAttr.Flags |= AttributeFlags.Sparse;
-                if (ntfsAttr.IsNonResident)
+                // The index copy the change was computed from may be stale: an attribute that is already
+                // sparse keeps its mapping and physical size.
+                if ((ntfsAttr.Flags & AttributeFlags.Sparse) == 0)
                 {
-                    ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
-                    ntfsAttr.CompressionUnitSize = 16;
-                    ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    ntfsAttr.Flags |= AttributeFlags.Sparse;
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
+                        ntfsAttr.CompressionUnitSize = 16;
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    }
                 }
             }
 
@@ -926,17 +952,36 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                     throw new ArgumentException("Attempt to mark sparse file as compressed", nameof(newValue));
                 }
 
-                ntfsAttr.Flags |= AttributeFlags.Compressed;
-                if (ntfsAttr.IsNonResident)
+                // The index copy the change was computed from may be stale: an attribute that is already
+                // compressed keeps its mapping and physical size.
+                if ((ntfsAttr.Flags & AttributeFlags.Compressed) == 0)
                 {
-                    ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
-                    ntfsAttr.CompressionUnitSize = 16;
-                    ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        // Must precede the flag: it can fail for lack of space, and leaves a valid uncompressed attribute.
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).CompleteFinalCompressionUnit(16);
+                    }
+
+                    ntfsAttr.Flags |= AttributeFlags.Compressed;
+                    if (ntfsAttr.IsNonResident)
+                    {
+                        ntfsAttr.CompressedDataSize = ntfsAttr.PrimaryRecord.AllocatedLength;
+                        ntfsAttr.CompressionUnitSize = 16;
+                        ((NonResidentAttributeBuffer)ntfsAttr.RawBuffer).AlignVirtualClusterCount();
+                    }
                 }
             }
 
             UpdateStandardInformation(dirEntry, file,
-                delegate (StandardInformation si) { si.FileAttributes = FileNameRecord.SetAttributes(newValue, si.FileAttributes); });
+                delegate (StandardInformation si)
+                {
+                    // newValue was compared with the index copy of the attributes, which may be stale. Bits that
+                    // mirror another structure keep their value unless this call changed that structure.
+                    var keep = NtfsFileAttributes.ReparsePoint | NtfsFileAttributes.Encrypted |
+                        ((NtfsFileAttributes.SparseFile | NtfsFileAttributes.Compressed) & ~(NtfsFileAttributes)(uint)changedAttribs);
+                    var updated = FileNameRecord.SetAttributes(newValue, si.FileAttributes);
+                    si.FileAttributes = (updated & ~keep) | (si.FileAttributes & keep);
+                });
         }
     }
 
@@ -1610,8 +1655,39 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new InvalidOperationException("Cannot set a short name on hard links");
             }
 
+            if (givenNamespace == FileNameNamespace.Win32AndDos &&
+                dir.GetEntryByName(shortName) is { } existing && existing.Reference == givenEntry.Reference &&
+                existing.Details.FileNameNamespace == givenNamespace &&
+                existing.Details.FileName == givenEntry.Details.FileName)
+            {
+                return;
+            }
+
+            // The new name may only take the place of this file's own DOS name in this directory
+            if (dir.GetEntryByName(shortName) is { } clash &&
+                !(clash.Reference == givenEntry.Reference && clash.Details.FileNameNamespace == FileNameNamespace.Dos))
+            {
+                throw new IOException($"A file with this name already exists: {shortName}");
+            }
+
+            // A DOS name given as the path already has its Win32 partner; it is replaced below
+            var hasWin32Partner = false;
+            if (givenNamespace == FileNameNamespace.Dos)
+            {
+                foreach (var stream in file.GetStreams(AttributeType.FileName, null))
+                {
+                    var fnr = stream.GetContent<FileNameRecord>();
+                    if (fnr.ParentDirectory.Equals(givenEntry.Details.ParentDirectory)
+                        && fnr.FileNameNamespace == FileNameNamespace.Win32)
+                    {
+                        hasWin32Partner = true;
+                        break;
+                    }
+                }
+            }
+
             // Convert Posix/Win32AndDos to just Win32
-            if (givenEntry.Details.FileNameNamespace != FileNameNamespace.Win32)
+            if (givenNamespace != FileNameNamespace.Win32 && !hasWin32Partner)
             {
                 dir.RemoveEntry(givenEntry);
                 dir.AddEntry(file, givenEntry.Details.FileName, FileNameNamespace.Win32);

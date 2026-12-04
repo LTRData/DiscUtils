@@ -21,24 +21,23 @@
 //
 
 using System;
+using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
 
 internal sealed class GenericFixupRecord : FixupRecordBase
 {
-    private readonly int _bytesPerSector;
-
     public GenericFixupRecord(int bytesPerSector)
         : base(null, bytesPerSector)
     {
-        _bytesPerSector = bytesPerSector;
     }
 
     public byte[] Content { get; private set; }
 
     protected override void Read(ReadOnlySpan<byte> buffer)
     {
-        var newContent = buffer[..((UpdateSequenceCount - 1) * _bytesPerSector)].ToArray();
+        // The protected stride is 512 bytes on every volume, also one with 4096-byte sectors.
+        var newContent = buffer[..((UpdateSequenceCount - 1) * Sizes.Sector)].ToArray();
         Content = newContent;
     }
 

@@ -151,6 +151,7 @@ internal sealed class NtfsLogReplayer
                 var target = NtfsLogOperations.TargetOf(record.UndoOperation);
                 if (target != NtfsLogTarget.None)
                 {
+                    _analysis.RequireUndoBinding(record);
                     if (record.Lcns.Length == 0)
                     {
                         throw new JournalException($"Record {lsn:X} needs metadata undo without a cluster mapping");

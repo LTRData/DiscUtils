@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
 
@@ -38,18 +39,43 @@ internal readonly struct UpperCase : IComparer<string>
     {
         using var s = file.OpenStream(AttributeType.Data, null, FileAccess.Read);
 
-        _table = new char[s.Length / 2];
+        if (s.Length < 2 * 0x7F || s.Length > 2 * 0x10000 || (s.Length & 1) != 0)
+        {
+            throw new InvalidDataException("Invalid length of $UpCase");
+        }
+        if (!file.Context.ReadOnly && s.Length != 2 * 0x10000)
+        {
+            throw new InvalidDataException("A short $UpCase table supports read-only inspection");
+        }
 
-        var bytes = MemoryMarshal.AsBytes(_table.AsSpan());
+        // A missing UTF-16 code unit compares by identity during read-only inspection.
+        _table = new char[0x10000];
+        var stored = (int)(s.Length / 2);
+
+        var bytes = MemoryMarshal.AsBytes(_table.AsSpan(0, stored));
 
         s.ReadExactly(bytes);
 
         if (!BitConverter.IsLittleEndian)
         {
-            for (var i = 0; i < _table.Length; ++i)
+            for (var i = 0; i < stored; ++i)
             {
                 _table[i] = (char)EndianUtilities.ToUInt16LittleEndian(bytes[(i * 2)..]);
             }
+        }
+
+        for (var i = 0x20; i < 0x7F; ++i)
+        {
+            var expected = i >= 'a' && i <= 'z' ? i - ('a' - 'A') : i;
+            if (_table[i] != expected)
+            {
+                throw new InvalidDataException("Invalid basic Latin mapping in $UpCase");
+            }
+        }
+
+        for (var i = stored; i < _table.Length; ++i)
+        {
+            _table[i] = (char)i;
         }
     }
 
@@ -149,9 +175,19 @@ internal readonly struct UpperCase : IComparer<string>
     {
         var table = (char[])Table.Clone();
 
+        var bytes = MemoryMarshal.AsBytes(table.AsSpan());
         using (var s = file.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite))
         {
-            s.Write(MemoryMarshal.AsBytes(table.AsSpan()));
+            s.Write(bytes);
+        }
+
+        // Windows stores the structure size and a CRC-64/NVME of the unnamed DATA in $Info.
+        var info = new byte[32];
+        EndianUtilities.WriteBytesLittleEndian(info.Length, info);
+        EndianUtilities.WriteBytesLittleEndian(Crc64LittleEndian.Compute(Crc64Algorithm.Nvme, bytes), info.AsSpan(8));
+        using (var stream = file.CreateStream(AttributeType.Data, "$Info").Open(FileAccess.Write))
+        {
+            stream.Write(info, 0, info.Length);
         }
 
         return new UpperCase(table);

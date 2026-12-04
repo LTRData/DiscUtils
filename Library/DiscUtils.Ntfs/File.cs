@@ -51,6 +51,7 @@ internal class File
     {
         _context = context;
         State = context.State;
+        HeldClusters = new HeldClusters(State);
         _mft = _context.Mft;
         _records = [baseRecord];
         _indexCache = new ObjectCache<string, Index>();
@@ -319,6 +320,89 @@ internal class File
         MftRecordIsDirty = true;
     }
 
+    /// <summary>
+    /// Gets the clusters this file no longer maps but whose volume bitmap bits are still set.
+    /// </summary>
+    /// <remarks>
+    /// A file record on disk can map a cluster after the attribute has let go of it. Clearing its bit then would let
+    /// another file take storage that record still describes. The bits are cleared once this file's records have
+    /// been written. Until then only this file may allocate the clusters again.
+    /// </remarks>
+    internal HeldClusters HeldClusters { get; }
+
+    private bool _physicalOwnershipChecked;
+
+    // Check the file's loaded physical ownership once, before the first detach. A second live
+    // attribute must not still own a cluster taken back from the held list after that detach.
+    internal void CheckPhysicalOwnership()
+    {
+        if (_physicalOwnershipChecked)
+        {
+            return;
+        }
+        var owned = new HeldClusters(State);
+        var limit = _context.ClusterBitmap.TotalClusters;
+        foreach (var attribute in _attributes)
+        {
+            if (!attribute.IsNonResident)
+            {
+                continue;
+            }
+            foreach (var range in attribute.GetClusters())
+            {
+                if (range.Offset < 0 || range.Count <= 0 || range.Offset > limit - range.Count)
+                {
+                    var error = new IOException("File maps clusters outside the volume");
+                    State.SetFault("file cluster ownership", error);
+                    throw error;
+                }
+                owned.Add(range.Offset, range.Count);
+            }
+        }
+        owned.Validate();
+        _physicalOwnershipChecked = true;
+    }
+
+    // Verifies that the volume bitmap has the clusters allocated, then keeps them for this file.
+    internal void HoldClusters(long start, long count)
+    {
+        for (long offset = 0; offset < count;)
+        {
+            using var edit = _context.ClusterBitmap.PrepareRelease(start + offset, (int)Math.Min(int.MaxValue, count - offset));
+            HeldClusters.Add(start + offset, edit.Count);
+            offset += edit.Count;
+        }
+
+        MftRecordIsDirty = true;
+    }
+
+    // A cancelled reservation gives back what it took. The next publication frees it.
+    internal void ReturnHeldClusters(Range<long, long> range)
+    {
+        HeldClusters.Add(range.Offset, range.Count);
+        MftRecordIsDirty = true;
+    }
+
+    // Call only when no record of this file on disk maps the held clusters any more.
+    private void ReleaseHeldClusters()
+    {
+        if (HeldClusters.IsEmpty)
+        {
+            return;
+        }
+
+        try
+        {
+            _context.ClusterBitmap.ReleaseHeld(HeldClusters);
+        }
+        catch when (!_context.State.IsFaulted)
+        {
+            // Nothing was submitted for the remainder. The next publication tries again.
+            MftRecordIsDirty = true;
+            throw;
+        }
+    }
+
 #if DEBUG
     private int maxRecordSizeSeen;
 #endif
@@ -436,6 +520,8 @@ internal class File
                 MftRecordIsDirty = true;
                 throw;
             }
+
+            ReleaseHeldClusters();
         }
     }
 
@@ -520,18 +606,26 @@ internal class File
         foreach (var attr in truncateAttrs)
         {
             attr.GetDataBuffer().SetCapacity(0);
+            attr.PrimaryRecord.Retired = true;
         }
 
         // If the attribute list record remains, free any possible clusters it owns.  We've now freed
         // all clusters.
         var attrList = GetAttribute(AttributeType.AttributeList, null);
-        attrList?.GetDataBuffer().SetCapacity(0);
+        if (attrList != null)
+        {
+            attrList.GetDataBuffer().SetCapacity(0);
+            attrList.PrimaryRecord.Retired = true;
+        }
 
         // Now go through the MFT records, freeing them up
         foreach (var mftRecord in _records)
         {
             _context.Mft.RemoveRecord(mftRecord.Reference);
         }
+
+        // Only now does no record on disk map the clusters the truncation above let go of.
+        _context.ClusterBitmap.ReleaseHeld(HeldClusters);
 
         _attributes.Clear();
         _records.Clear();
@@ -705,9 +799,10 @@ internal class File
     {
         attr.GetDataBuffer().SetCapacity(0);
 
-        foreach (var extentRef in attr.Extents.Keys)
+        foreach (var extent in attr.Extents)
         {
-            RemoveAttributeExtent(extentRef);
+            extent.Value.Retired = true;
+            RemoveAttributeExtent(extent.Key);
         }
     }
 
@@ -882,6 +977,9 @@ internal class File
     {
         var extraFileRecords = new Dictionary<long, FileRecord>();
 
+        // A piece of $MFT that is left out cuts the table short, so for $MFT nothing listed may be missing.
+        var isMft = _records[0].MasterFileTableIndex == MasterFileTable.MftIndex;
+
         var attrListRec = _records[0].GetAttribute(AttributeType.AttributeList);
         if (attrListRec != null)
         {
@@ -892,7 +990,14 @@ internal class File
             var attrList = attrListAttr.Content;
             _attributes.Add(attrListAttr);
 
-            foreach (var record in attrList)
+            if (isMft && _mft.IsBootstrapping)
+            {
+                _mft.ResolveBootstrapExtents(_records[0], attrList);
+            }
+            IEnumerable<AttributeListRecord> entries = isMft
+                ? attrList.OrderBy(r => r.Type).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.StartVcn)
+                : attrList;
+            foreach (var record in entries)
             {
                 var attrFileRecord = _records[0];
                 if (record.BaseFileReference.MftIndex != _records[0].MasterFileTableIndex)
@@ -909,7 +1014,8 @@ internal class File
 
                 if (attrFileRecord != null)
                 {
-                    var attrRec = attrFileRecord.GetAttribute(record.AttributeId);
+                    var attrRec = isMft ? MasterFileTable.ValidateListedRecord(_records[0], attrFileRecord, record)
+                        : attrFileRecord.GetAttribute(record.AttributeId);
 
                     if (attrRec != null)
                     {
@@ -918,7 +1024,7 @@ internal class File
                             lastAttr = NtfsAttribute.FromRecord(this, record.BaseFileReference, attrRec);
                             _attributes.Add(lastAttr);
                         }
-                        else if (lastAttr != null)
+                        else if (lastAttr != null && (!isMft || (lastAttr.Type == record.Type && lastAttr.Name == record.Name)))
                         {
                             lastAttr.AddExtent(record.BaseFileReference, attrRec);
                         }
@@ -926,7 +1032,18 @@ internal class File
                         {
                             throw new InvalidDataException("Attribute listed in AttributeList not found");
                         }
+
                     }
+                    else if (isMft)
+                    {
+                        throw new IOException(
+                            $"Corrupt $MFT: its attribute list names attribute {record.AttributeId} in record {record.BaseFileReference.MftIndex}, which has no such attribute");
+                    }
+                }
+                else if (isMft)
+                {
+                    throw new IOException(
+                        $"Corrupt $MFT: its attribute list names record {record.BaseFileReference.MftIndex}, which cannot be read");
                 }
             }
 
@@ -940,6 +1057,14 @@ internal class File
             foreach (var record in _records[0].Attributes)
             {
                 _attributes.Add(NtfsAttribute.FromRecord(this, MftReference, record));
+            }
+        }
+
+        foreach (var attribute in _attributes)
+        {
+            if (attribute.PrimaryRecord is NonResidentAttributeRecord { HasImplicitHighestVcn: true } primary)
+            {
+                primary.ValidateImplicitCoverage(_context.BiosParameterBlock.BytesPerCluster, attribute.Extents.Count);
             }
         }
     }
@@ -1058,8 +1183,9 @@ internal class File
                 }
 
                 var newFileRecord = _mft.AllocateRecord(FileRecordFlags.None, record.IsMftRecord);
-                
-                newFileRecord.BaseFile = record.Reference;
+
+                // The overflowing record may itself be an extension record.
+                newFileRecord.BaseFile = record.BaseFile.IsNull ? record.Reference : record.BaseFile;
                 
                 _records.Add(newFileRecord);
                 
@@ -1254,6 +1380,10 @@ internal class File
         if (slot < 0) throw new IOException("Missing primary attribute in its containing MFT record");
 
         var oldExtents = attr.Extents.ToArray();
+        if (attr.IsNonResident)
+        {
+            CheckPhysicalOwnership();
+        }
         var retired = attr.GetClusters().ToArray();
         var source = attr.GetDataBuffer();
         var data = source.ReadExactly(0, (int)Math.Min(maxData, source.Capacity));
@@ -1293,13 +1423,7 @@ internal class File
             UpdateAttributeList();
             foreach (var run in retired)
             {
-                for (long offset = 0; offset < run.Count;)
-                {
-                    using var edit = _context.ClusterBitmap.PrepareRelease(run.Offset + offset,
-                        (int)Math.Min(int.MaxValue, run.Count - offset));
-                    _context.ClusterBitmap.CommitRelease(edit);
-                    offset += edit.Count;
-                }
+                HoldClusters(run.Offset, run.Count);
             }
         }
         catch (Exception error)
@@ -1353,7 +1477,7 @@ internal class File
         if (physical != 0)
         {
             token.ThrowIfCancellationRequested();
-            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0);
+            receipt = _context.ClusterBitmap.AllocateClusters(physical, -1, IndexInMft == MasterFileTable.MftIndex, 0, this);
         }
         long previous = 0;
         var cursor = new ClusterReservation.Cursor(receipt);

@@ -174,8 +174,8 @@ public class PublicAsyncIoTest
         tokens.Clear();
         file.Position = Cluster;
         await file.ClearAsync(Cluster, caller.Token);
-        Assert.NotEmpty(tokens);
-        Assert.All(tokens, token => Assert.Equal(CancellationToken.None, token));
+        // Detaching a whole cluster submits nothing. Its bitmap bit is cleared when the file record is published.
+        Assert.Empty(tokens);
         disk.Submit = null;
     }
 

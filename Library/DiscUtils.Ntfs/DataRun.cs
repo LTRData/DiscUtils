@@ -21,7 +21,7 @@
 //
 
 using System;
-using System.Runtime.InteropServices.ComTypes;
+using System.IO;
 
 namespace DiscUtils.Ntfs;
 
@@ -52,12 +52,35 @@ public class DataRun
         }
     }
 
+    /// <summary>
+    /// Decodes one mapping pair into this run.
+    /// </summary>
+    /// <param name="buffer">The mapping pairs, starting at the header byte of this pair.</param>
+    /// <returns>The number of bytes the pair occupies.</returns>
+    /// <remarks><see cref="RunOffset"/> is the signed distance from the previous run's start cluster. A pair without an
+    /// offset field describes a sparse run.</remarks>
+    /// <exception cref="IOException">A field is longer than eight bytes, the pair does not fit in
+    /// <paramref name="buffer"/>, or the cluster count is not positive.</exception>
     public int Read(ReadOnlySpan<byte> buffer)
     {
+        if (buffer.IsEmpty)
+        {
+            throw new IOException("Incomplete mapping pair");
+        }
         var runOffsetSize = (buffer[0] >> 4) & 0x0F;
         var runLengthSize = buffer[0] & 0x0F;
 
+        if (runOffsetSize > 8 || runLengthSize > 8 || 1 + runLengthSize + runOffsetSize > buffer.Length)
+        {
+            throw new IOException("Corrupt attribute, invalid mapping pair");
+        }
+
         RunLength = ReadVarLong(buffer.Slice(1, runLengthSize));
+        if (RunLength <= 0)
+        {
+            throw new IOException("Corrupt attribute, mapping pair with a nonpositive cluster count");
+        }
+
         RunOffset = ReadVarLong(buffer.Slice(1 + runLengthSize, runOffsetSize));
         IsSparse = runOffsetSize == 0;
 

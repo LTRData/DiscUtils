@@ -66,6 +66,17 @@ internal class FileRecord : FixupRecordBase
 
     public uint MasterFileTableIndex => _haveIndex ? _index : LoadedIndex;
 
+    /// <summary>
+    /// Replaces the record number a free record's header stores with the number of the slot it was read from.
+    /// </summary>
+    internal void CorrectStoredIndex(uint index)
+    {
+        if (_haveIndex)
+        {
+            _index = index;
+        }
+    }
+
     public ushort NextAttributeId { get; private set; }
 
     public uint RealSize { get; private set; }
@@ -341,10 +352,46 @@ internal class FileRecord : FixupRecordBase
         }
 
         Attributes = [];
+        try
+        {
+            ReadAttributes(buffer);
+        }
+        catch (IOException) when ((Flags & FileRecordFlags.InUse) == 0)
+        {
+            // A free record keeps whatever its last owner left. Its attributes are replaced before it is used.
+            Attributes.Clear();
+        }
+    }
+
+    private void ReadAttributes(ReadOnlySpan<byte> buffer)
+    {
+        if (RealSize > AllocatedSize || AllocatedSize > buffer.Length ||
+            _firstAttributeOffset < UpdateSequenceOffset + UpdateSequenceSize ||
+            (_firstAttributeOffset & 7) != 0 || _firstAttributeOffset > (long)RealSize - 4)
+        {
+            throw new IOException("Corrupt file record, invalid attribute boundaries");
+        }
+        buffer = buffer[..(int)RealSize];
         int focus = _firstAttributeOffset;
         while (true)
         {
-            var attr = AttributeRecord.FromBytes(buffer[focus..], out var length, _state);
+            // Every attribute, and the end marker after the last one, lies inside the record.
+            if (focus > buffer.Length - 4)
+            {
+                throw new IOException("Corrupt file record, attributes are not terminated");
+            }
+
+            AttributeRecord attr;
+            int length;
+            try
+            {
+                attr = AttributeRecord.FromBytes(buffer[focus..], out length, _state);
+            }
+            catch (ArgumentOutOfRangeException e)
+            {
+                throw new IOException("Corrupt file record, attribute outside of record", e);
+            }
+
             if (attr == null)
             {
                 break;

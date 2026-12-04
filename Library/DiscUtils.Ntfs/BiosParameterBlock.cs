@@ -134,6 +134,7 @@ internal class BiosParameterBlock
             TotalSectors64 = EndianUtilities.ToInt64LittleEndian(bytes[0x28..]),
             MftCluster = EndianUtilities.ToInt64LittleEndian(bytes[0x30..]),
             RawMftRecordSize = bytes[0x40],
+            RawIndexBufferSize = bytes[0x44],
             SectorsPerCluster = DecodeSingleByteSize(bytes[0x0D])
         };
         if (!bpb.IsValid(long.MaxValue))
@@ -153,7 +154,6 @@ internal class BiosParameterBlock
         bpb.ChkDskFlags = bytes[0x25];
         bpb.PaddingByte = bytes[0x27];
         bpb.MftMirrorCluster = EndianUtilities.ToInt64LittleEndian(bytes[0x38..]);
-        bpb.RawIndexBufferSize = bytes[0x44];
         bpb.VolumeSerialNumber = EndianUtilities.ToUInt64LittleEndian(bytes[0x48..]);
 
         return bpb;
@@ -192,7 +192,9 @@ internal class BiosParameterBlock
     {
         if (rawSize > 0x80)
         {
-            return 1 << -(sbyte)rawSize;
+            // A shift count the int cannot hold is not a size. Zero is what the validity check refuses.
+            var shift = -(sbyte)rawSize;
+            return shift <= 30 ? 1 << shift : 0;
         }
 
         return rawSize;
@@ -219,10 +221,12 @@ internal class BiosParameterBlock
     {
         if (rawSize > 0x80)
         {
-            return 1 << unchecked(-(sbyte)rawSize);
+            var shift = -(sbyte)rawSize;
+            return shift <= 30 ? 1 << shift : 0;
         }
 
-        return rawSize * SectorsPerCluster * BytesPerSector;
+        var size = (long)rawSize * SectorsPerCluster * BytesPerSector;
+        return size <= int.MaxValue ? (int)size : 0;
     }
 
     internal bool IsValidOemId()
@@ -240,14 +244,26 @@ internal class BiosParameterBlock
          * Let's rather check OemId here, so we don't fail hard.
          */
         if (!IsValidOemId() || TotalSectors16 != 0 || TotalSectors32 != 0
-            || TotalSectors64 == 0 || MftRecordSize == 0 || MftCluster == 0 || BytesPerSector == 0)
+            || TotalSectors64 <= 0 || MftCluster <= 0 || volumeSize <= 0)
         {
             return false;
         }
 
-        var mftPos = MftCluster * SectorsPerCluster * BytesPerSector;
-        return mftPos < TotalSectors64 * BytesPerSector && mftPos < volumeSize;
+        // Windows multiplies, divides and allocates with these sizes. A sector is 512 to 4096 bytes, a cluster
+        // a power of two of sectors up to 2 MiB, and a FILE record or index buffer a power of two of bytes.
+        if (BytesPerSector is not (512 or 1024 or 2048 or 4096) || !IsPowerOfTwo(SectorsPerCluster)
+            || (long)BytesPerSector * SectorsPerCluster > 2 * Sizes.OneMiB
+            || !IsPowerOfTwo(MftRecordSize) || MftRecordSize is < Sizes.Sector or > 0x40000
+            || !IndexRoot.IsSupportedBlockSize(IndexBufferSize))
+        {
+            return false;
+        }
+
+        return MftCluster <= (TotalSectors64 - 1) / SectorsPerCluster
+               && MftCluster <= (volumeSize - 1) / BytesPerCluster;
     }
+
+    private static bool IsPowerOfTwo(int value) => value > 0 && (value & (value - 1)) == 0;
 
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
     private static ulong GenSerialNumber()
