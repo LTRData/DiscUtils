@@ -115,12 +115,21 @@ internal sealed class Connection : IDisposable
         // Default negotiated values
         HeaderDigest = Digest.None;
         DataDigest = Digest.None;
-        MaxInitiatorTransmitDataSegmentLength = 8 << 20;
-        MaxTargetReceiveDataSegmentLength = 8 << 20;
+        InitiatorMaxRecvDataSegmentLength = DefaultInitiatorMaxRecvDataSegmentLength;
+        TargetMaxRecvDataSegmentLength = DefaultMaxRecvDataSegmentLength;
 
         _negotiatedParameters = [];
-        NegotiateSecurity();
-        NegotiateFeatures();
+        try
+        {
+            NegotiateSecurity();
+            NegotiateFeatures();
+        }
+        catch
+        {
+            // A failed login leaves nothing that could use the connection.
+            _stream.Dispose();
+            throw;
+        }
 
         // Start keepalive timer after login completes. Every KeepAliveInterval (10 s) it answers target
         // NOP-In pings that arrived while idle and sends a NOP-Out, so the target doesn't time the session out.
@@ -396,168 +405,69 @@ internal sealed class Connection : IDisposable
     /// <param name="cmd">The command to send.</param>
     /// <param name="outBuffer">The data to send with the command.</param>
     /// <param name="inBuffer">The buffer to fill with returned data.</param>
-    /// <returns>The number of bytes received.</returns>
+    /// <returns>The number of bytes received, or for a command that sends data, the number of bytes sent.</returns>
+    /// <exception cref="NotSupportedException">Both buffers are non-empty: bidirectional commands are not supported.</exception>
+    /// <remarks>
+    /// The protocol state of the command is in <see cref="CommandTransfer"/>, shared with <see cref="SendAsync"/>. A
+    /// command that ends with an error status (<see cref="ScsiCommandException"/>) leaves the connection usable. Any
+    /// other failure before the target ended the command (I/O, a protocol error) faults the connection, as the rest of
+    /// the command's PDUs may still arrive.
+    /// </remarks>
     public int Send(ScsiCommand cmd, ReadOnlySpan<byte> outBuffer, Span<byte> inBuffer)
     {
+        CommandTransfer.ThrowIfBidirectional(outBuffer.Length, inBuffer.Length);
+
         _streamSemaphore.Wait();
 
+        CommandTransfer transfer = null;
         try
         {
             ThrowIfFaulted();
 
-            for (var i = 0; ; i++)
+            for (var attempt = 0; ; attempt++)
             {
+                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0);
                 try
                 {
-                    // RFC 3720 Bug #8a: Allocate new Task Tag for this command
-                    // Originally added because we thought each command must have a unique ITT
-                    // TESTING RESULT: NOT NECESSARY - Test passes without this call
-                    // The Session already maintains ITT correctly without explicit increment here
-                    // Leaving commented for reference in case unique ITT per command is needed in future
-                    //Session.NextTaskTag();
-
-                    // RFC 3720: DataSN starts at 0 for each new command
-                    var expectedDataSN = 0u;
-
-                    var req = new CommandRequest(this, cmd.TargetLun);
-
-                    var outBufferCount = outBuffer.Length;
-                    var inBufferMax = inBuffer.Length;
-
-                    // Immediate data is limited by FirstBurstLength and, as the PDU's data segment, by what the target receives.
-                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Math.Min(Session.FirstBurstLength, MaxDataOutSegmentLength) : 0);
-
-                    // F bit (isFinalData) = true means "no more unsolicited Data-Out PDUs will follow".
-                    // Even if we're sending < outBufferCount, we set F=1 because any remaining data
-                    // will be sent via solicited Data-Out (after R2T), not more unsolicited Data-Out.
-
-                    // Simpler logic: Use buffer sizes directly
-                    var expectedTransferLength = outBufferCount != 0 ? (uint)outBufferCount : (uint)inBufferMax;
-
-                    var packet = req.GetBytes(cmd,
-                                              immediateData: outBuffer[..toSend],
-                                              isFinalData: true,
-                                              willRead: inBufferMax != 0,
-                                              willWrite: outBufferCount != 0,
-                                              expected: expectedTransferLength);
-
+                    var packet = transfer.GetCommandPdu(outBuffer);
                     _stream.Write(packet, 0, packet.Length);
                     _stream.Flush();
 
-                    var numSent = toSend;
-                    while (numSent < outBufferCount)
+                    CommandTransfer.Step step;
+                    do
                     {
                         var pdu = ReadPdu();
+                        step = transfer.Process(pdu, ParseResponse<BaseResponse>(pdu), inBuffer);
 
-                        var resp = ParseResponse<ReadyToTransferPacket>(pdu);
-                        var numApproved = (int)resp.DesiredTransferLength;
-                        var targetTransferTag = resp.TargetTransferTag;
-
-                        // DataSN resets to 0 for each R2T (not continuous across multiple R2Ts)
-                        var pktsSent = 0;
-                        while (numApproved > 0)
+                        if (step == CommandTransfer.Step.SendData)
                         {
-                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxDataOutSegmentLength);
+                            for (var dataOut = transfer.GetNextDataOut(outBuffer); dataOut != null; dataOut = transfer.GetNextDataOut(outBuffer))
+                            {
+                                _stream.Write(dataOut, 0, dataOut.Length);
+                            }
 
-                            var pkt = new DataOutPacket(this, cmd.TargetLun);
-                            var currentDataSN = pktsSent++;
-
-                            packet = pkt.GetBytes(data: outBuffer.Slice(numSent, toSend),
-                                                  isFinalData: toSend == numApproved,
-                                                  dataSeqNumber: currentDataSN,
-                                                  bufferOffset: (uint)numSent,
-                                                  targetTransferTag: targetTransferTag);
-
-                            _stream.Write(packet, 0, packet.Length);
                             _stream.Flush();
-
-                            numApproved -= toSend;
-                            numSent += toSend;
                         }
                     }
+                    while (step is CommandTransfer.Step.ReadNext or CommandTransfer.Step.SendData);
 
-                    var isFinal = false;
-                    var numRead = 0;
-                    while (!isFinal)
+                    if (step == CommandTransfer.Step.Completed)
                     {
-                        var pdu = ReadPdu();
-
-                        if (pdu.OpCode == OpCode.ScsiResponse)
-                        {
-                            var resp = ParseResponse<Response>(pdu);
-
-                            if (resp.StatusPresent && resp.Status == ScsiStatus.CheckCondition)
-                            {
-                                var senseLength = EndianUtilities.ToUInt16BigEndian(pdu.ContentData, 0);
-                                var senseData = pdu.ContentData.AsSpan(2, senseLength).ToArray();
-
-                                if (i == 0 && ScsiSenseParser.TryParse(senseData, out var sense) && sense.IndicatesRetryRequired)
-                                {
-                                    goto retry;
-                                }
-
-                                throw new ScsiCommandException(resp.Status, senseData);
-                            }
-
-                            if (resp.StatusPresent && resp.Status != ScsiStatus.Good)
-                            {
-                                throw new ScsiCommandException(resp.Status, "Target indicated SCSI failure");
-                            }
-
-                            isFinal = resp.Header.FinalPdu;
-                        }
-                        else if (pdu.OpCode == OpCode.ScsiDataIn)
-                        {
-                            var resp = ParseResponse<DataInPacket>(pdu);
-
-                            // RFC 3720 Section 10.7.4: Validate DataSN sequence
-                            if (resp.DataSequenceNumber != expectedDataSN)
-                            {
-                                throw new InvalidProtocolException($"DataSN mismatch: received {resp.DataSequenceNumber}, expected {expectedDataSN}");
-                            }
-
-                            if (resp.StatusPresent && resp.Status != ScsiStatus.Good)
-                            {
-                                throw new ScsiCommandException(resp.Status, "Target indicated SCSI failure");
-                            }
-
-                            if (resp.ReadData != null)
-                            {
-                                resp.ReadData.AsSpan().CopyTo(inBuffer[(int)resp.BufferOffset..]);
-                                numRead += resp.ReadData.Length;
-                            }
-
-                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
-                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
-                            // at the SCSI Response the target sends after the last one.
-                            isFinal = resp.StatusPresent;
-
-                            expectedDataSN++;
-                        }
-                        else
-                        {
-                            throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while a SCSI command was outstanding");
-                        }
+                        return transfer.Result;
                     }
-
-                    return Math.Max(numRead, numSent);
                 }
                 finally
                 {
                     Session.NextTaskTag();
                     Session.NextCommandSequenceNumber();
                 }
-
-                retry:
-                {
-                }
             }
         }
-        catch (Exception ex) when (ex is not ScsiCommandException)
+        catch (Exception ex) when (transfer is not { IsComplete: true })
         {
-            // A ScsiCommandException is thrown after the command's final PDU was received, so the PDU stream is
-            // still in step. Anything else (I/O error, protocol error, unsupported PDU) can leave the remainder of
-            // this command's PDUs unread, which a later command would misinterpret.
+            // Only once the target has ended the command (CommandTransfer.IsComplete) is the PDU stream known to be in
+            // step: otherwise (I/O error, protocol error, unsupported PDU) this command's remaining PDUs may still
+            // arrive, and a later command would take them for its own.
             Fault(ex);
             throw;
         }
@@ -573,146 +483,67 @@ internal sealed class Connection : IDisposable
     /// <param name="cmd">The command to send.</param>
     /// <param name="outBuffer">The data to send with the command.</param>
     /// <param name="inBuffer">The buffer to fill with returned data.</param>
-    /// <param name="cancellationToken"></param>
-    /// <returns>The number of bytes received.</returns>
+    /// <param name="cancellationToken">Cancels the command; once it has been sent, that also faults the
+    /// connection, as its response is still on its way.</param>
+    /// <returns>The number of bytes received, or for a command that sends data, the number of bytes sent.</returns>
+    /// <exception cref="NotSupportedException">Both buffers are non-empty: bidirectional commands are not supported.</exception>
+    /// <remarks>The same protocol handling as <see cref="Send"/>, with asynchronous I/O.</remarks>
     public async ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, CancellationToken cancellationToken)
     {
+        CommandTransfer.ThrowIfBidirectional(outBuffer.Length, inBuffer.Length);
+
         await _streamSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         CancellationTokenRegistration abort = default;
+        CommandTransfer transfer = null;
         try
         {
             ThrowIfFaulted();
 
-            for (var i = 0; ; i++)
+            for (var attempt = 0; ; attempt++)
             {
+                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0);
                 try
                 {
-                    // RFC 3720: DataSN starts at 0 for each new command
-                    var expectedDataSN = 0u;
+                    var packet = transfer.GetCommandPdu(outBuffer.Span);
 
-                    var req = new CommandRequest(this, cmd.TargetLun);
-
-                    var outBufferCount = outBuffer.Length;
-                    var inBufferMax = inBuffer.Length;
-
-                    // Immediate data is limited by FirstBurstLength and, as the PDU's data segment, by what the target receives.
-                    var toSend = Math.Min(outBufferCount, Session.ImmediateData ? Math.Min(Session.FirstBurstLength, MaxDataOutSegmentLength) : 0);
-
-                    // F bit (isFinalData) = true means "no more unsolicited Data-Out PDUs will follow".
-                    // Even if we're sending < outBufferCount, we set F=1 because any remaining data
-                    // will be sent via solicited Data-Out (after R2T), not more unsolicited Data-Out.
-
-                    // Simpler logic: Use buffer sizes directly
-                    var expectedTransferLength = outBufferCount != 0 ? (uint)outBufferCount : (uint)inBufferMax;
-
-                    var packet = req.GetBytes(cmd, outBuffer.Span[..toSend], true, inBufferMax != 0, outBufferCount != 0, expectedTransferLength);
                     // Desktop NetworkStream can ignore cancellation once I/O has started. Arm the
                     // transport abort only after acquiring the semaphore and preparing the first request.
-                    if (i == 0 && cancellationToken.CanBeCanceled)
+                    if (attempt == 0 && cancellationToken.CanBeCanceled)
                     {
                         abort = cancellationToken.Register(() => Fault(new OperationCanceledException(cancellationToken)));
                     }
+
                     await _stream.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
                     await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-                    var numSent = toSend;
-                    var pktsSent = 0;
-                    while (numSent < outBufferCount)
+
+                    CommandTransfer.Step step;
+                    do
                     {
                         var pdu = await ReadPduAsync(cancellationToken).ConfigureAwait(false);
+                        step = transfer.Process(pdu, ParseResponse<BaseResponse>(pdu), inBuffer.Span);
 
-                        var resp = ParseResponse<ReadyToTransferPacket>(pdu);
-                        var numApproved = (int)resp.DesiredTransferLength;
-                        var targetTransferTag = resp.TargetTransferTag;
-
-                        while (numApproved > 0)
+                        if (step == CommandTransfer.Step.SendData)
                         {
-                            toSend = Math.Min(Math.Min(outBufferCount - numSent, numApproved), MaxDataOutSegmentLength);
+                            for (var dataOut = transfer.GetNextDataOut(outBuffer.Span); dataOut != null; dataOut = transfer.GetNextDataOut(outBuffer.Span))
+                            {
+                                await _stream.WriteAsync(dataOut, cancellationToken).ConfigureAwait(false);
+                            }
 
-                            var pkt = new DataOutPacket(this, cmd.TargetLun);
-                            var currentDataSN = pktsSent++;
-                            packet = pkt.GetBytes(outBuffer.Span.Slice(numSent, toSend), toSend == numApproved, currentDataSN, (uint)numSent, targetTransferTag);
-                            await _stream.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
                             await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-                            numApproved -= toSend;
-                            numSent += toSend;
                         }
                     }
+                    while (step is CommandTransfer.Step.ReadNext or CommandTransfer.Step.SendData);
 
-                    var isFinal = false;
-                    var numRead = 0;
-                    while (!isFinal)
+                    if (step == CommandTransfer.Step.Completed)
                     {
-                        var pdu = await ReadPduAsync(cancellationToken).ConfigureAwait(false);
-
-                        if (pdu.OpCode == OpCode.ScsiResponse)
-                        {
-                            var resp = ParseResponse<Response>(pdu);
-
-                            if (resp.StatusPresent && resp.Status == ScsiStatus.CheckCondition)
-                            {
-                                var senseLength = EndianUtilities.ToUInt16BigEndian(pdu.ContentData, 0);
-                                var senseData = pdu.ContentData.AsSpan(2, senseLength).ToArray();
-
-                                if (i == 0 && ScsiSenseParser.TryParse(senseData, out var sense) && sense.IndicatesRetryRequired)
-                                {
-                                    goto retry;
-                                }
-
-                                throw new ScsiCommandException(resp.Status, senseData);
-                            }
-
-                            if (resp.StatusPresent && resp.Status != ScsiStatus.Good)
-                            {
-                                throw new ScsiCommandException(resp.Status, "Target indicated SCSI failure");
-                            }
-
-                            isFinal = resp.Header.FinalPdu;
-                        }
-                        else if (pdu.OpCode == OpCode.ScsiDataIn)
-                        {
-                            var resp = ParseResponse<DataInPacket>(pdu);
-
-                            // RFC 3720 Section 10.7.4: Validate DataSN sequence
-                            if (resp.DataSequenceNumber != expectedDataSN)
-                            {
-                                throw new InvalidProtocolException($"DataSN mismatch: received {resp.DataSequenceNumber}, expected {expectedDataSN}");
-                            }
-                            expectedDataSN++;
-
-                            if (resp.StatusPresent && resp.Status != ScsiStatus.Good)
-                            {
-                                throw new ScsiCommandException(resp.Status, "Target indicated SCSI failure");
-                            }
-
-                            if (resp.ReadData != null)
-                            {
-                                resp.ReadData.CopyTo(inBuffer[(int)resp.BufferOffset..]);
-                                numRead += resp.ReadData.Length;
-                            }
-
-                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
-                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
-                            // at the SCSI Response the target sends after the last one.
-                            isFinal = resp.StatusPresent;
-                        }
-                        else
-                        {
-                            throw new InvalidProtocolException($"Target sent an unexpected {pdu.OpCode} PDU while a SCSI command was outstanding");
-                        }
+                        return transfer.Result;
                     }
-
-                    return Math.Max(numRead, numSent);
                 }
                 finally
                 {
                     Session.NextTaskTag();
                     Session.NextCommandSequenceNumber();
-                }
-
-                retry:
-                {
                 }
             }
         }
@@ -720,7 +551,7 @@ internal sealed class Connection : IDisposable
         {
             throw new OperationCanceledException("The iSCSI command was cancelled", ex, cancellationToken);
         }
-        catch (Exception ex) when (ex is not ScsiCommandException)
+        catch (Exception ex) when (transfer is not { IsComplete: true })
         {
             // As in Send. This includes cancellation: once the command has been sent, its response is still on
             // its way, and a later command on this connection would read it as its own.
@@ -1290,15 +1121,12 @@ internal sealed class Connection : IDisposable
             {
                 if (inParameters[attr.Name] != null)
                 {
-                    var value = ProtocolKeyAttribute.GetValueAsObject(inParameters[attr.Name], propInfo.PropertyType);
-
-                    propInfo.GetSetMethod(true).Invoke(this, [value]);
+                    var answer = attr.Consume(this, propInfo, inParameters[attr.Name], _negotiatedParameters.ContainsKey(attr.Name));
                     inParameters.Remove(attr.Name);
 
-                    if (attr.Type == KeyType.Negotiated && !_negotiatedParameters.ContainsKey(attr.Name))
+                    if (answer != null)
                     {
-                        value = propInfo.GetGetMethod(true).Invoke(this, null);
-                        outParameters.Add(attr.Name, ProtocolKeyAttribute.GetValueAsString(value, propInfo.PropertyType));
+                        outParameters.Add(attr.Name, answer);
                         _negotiatedParameters.Add(attr.Name, string.Empty);
                     }
                 }
@@ -1314,7 +1142,7 @@ internal sealed class Connection : IDisposable
     }
 
     private T ParseResponse<T>(ProtocolDataUnit pdu)
-        where T : BaseResponse, new()
+        where T : BaseResponse
     {
         BaseResponse resp = pdu.OpCode switch
         {
@@ -1362,24 +1190,50 @@ internal sealed class Connection : IDisposable
 
     #region Protocol Features
 
-    [ProtocolKey("HeaderDigest", "None", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, UsedForDiscovery = true)]
+    /// <summary>
+    /// The negotiated header digest (RFC 7143 13.1). DiscUtils neither computes nor checks digests, so the only value
+    /// it accepts from a target's list is None, and it answers Reject to a list without it.
+    /// </summary>
+    [ProtocolKey("HeaderDigest", "None", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, UsedForDiscovery = true, Result = KeyResultFunction.List, SupportedValues = "None")]
     public Digest HeaderDigest { get; set; }
 
-    [ProtocolKey("DataDigest", "None", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, UsedForDiscovery = true)]
+    /// <summary>The negotiated data digest (RFC 7143 13.1); as <see cref="HeaderDigest"/>, only None.</summary>
+    [ProtocolKey("DataDigest", "None", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, UsedForDiscovery = true, Result = KeyResultFunction.List, SupportedValues = "None")]
     public Digest DataDigest { get; set; }
 
-    [ProtocolKey("MaxRecvDataSegmentLength", "", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Declarative)]
-    public int MaxInitiatorTransmitDataSegmentLength { get; set; }
-
-    [ProtocolKey("TargetRecvDataSegmentLength", "", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Declarative)]
-    public int? MaxTargetReceiveDataSegmentLength { get; set; }
+    /// <summary>
+    /// MaxRecvDataSegmentLength when a side does not declare it (RFC 7143 13.12).
+    /// </summary>
+    internal const int DefaultMaxRecvDataSegmentLength = 8192;
 
     /// <summary>
-    /// The largest data segment the target accepts in one PDU from us: the MaxRecvDataSegmentLength it declared
-    /// (RFC 7143 13.12), and TargetRecvDataSegmentLength when it declared that too. An R2T can ask for more than this
-    /// (up to MaxBurstLength); that burst is then sent as several Data-Out PDUs.
+    /// What DiscUtils declares as its own MaxRecvDataSegmentLength: the largest data segment it accepts in one PDU
+    /// from the target. It only bounds what the target sends (each Data-In PDU), never what DiscUtils sends.
     /// </summary>
-    internal int MaxDataOutSegmentLength => Math.Min(MaxInitiatorTransmitDataSegmentLength, MaxTargetReceiveDataSegmentLength ?? int.MaxValue);
+    internal const int DefaultInitiatorMaxRecvDataSegmentLength = 8 << 20;
+
+    /// <summary>
+    /// The MaxRecvDataSegmentLength DiscUtils declares (RFC 7143 13.12): the largest data segment it accepts in one PDU
+    /// from the target. A Data-In PDU with a longer data segment is a protocol error. MaxRecvDataSegmentLength is a
+    /// declaration per receiver, so this is independent of <see cref="TargetMaxRecvDataSegmentLength"/>.
+    /// </summary>
+    [ProtocolKey("MaxRecvDataSegmentLength", "8192", KeyUsagePhase.OperationalNegotiation, KeySender.Initiator, KeyType.Declarative)]
+    internal int InitiatorMaxRecvDataSegmentLength { get; set; }
+
+    /// <summary>
+    /// The MaxRecvDataSegmentLength the target declared (RFC 7143 13.12), or the default of 8192 bytes if it declared
+    /// none: the largest data segment DiscUtils may put in one PDU to the target, i.e. the immediate data of a command
+    /// and each Data-Out PDU. An R2T can ask for more than this (up to MaxBurstLength); that burst is then sent as
+    /// several Data-Out PDUs.
+    /// <para>
+    /// TargetRecvDataSegmentLength does not apply: it is an iSER key (RFC 7145 6.4), irrelevant unless RDMAExtensions=Yes
+    /// was negotiated, and on a TCP connection only MaxRecvDataSegmentLength limits the PDUs to the target. DiscUtils
+    /// used to propose it, which made some targets (tgt) answer with their iSER value; it no longer does, and answers
+    /// NotUnderstood should a target send it, as RFC 7143 6.2 allows for a key defined outside RFC 7143.
+    /// </para>
+    /// </summary>
+    [ProtocolKey("MaxRecvDataSegmentLength", "8192", KeyUsagePhase.OperationalNegotiation, KeySender.Target, KeyType.Declarative, MinimumValue = 512, MaximumValue = 16777215)]
+    internal int TargetMaxRecvDataSegmentLength { get; set; }
 
     #endregion
 }

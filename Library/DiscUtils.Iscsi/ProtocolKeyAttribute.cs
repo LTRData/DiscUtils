@@ -53,6 +53,229 @@ internal sealed class ProtocolKeyAttribute : Attribute
 
     public bool UsedForDiscovery { get; set; }
 
+    /// <summary>
+    /// For a negotiated key, how the outcome follows from the two sides' values (the key's "Result function" in
+    /// RFC 7143 section 13). <see cref="KeyResultFunction.None"/> keeps the historical behavior of taking the
+    /// target's value as it is.
+    /// </summary>
+    public KeyResultFunction Result { get; set; }
+
+    /// <summary>The smallest value RFC 7143 allows for a numerical key; a value the target sends below it is a
+    /// protocol error.</summary>
+    public int MinimumValue { get; set; } = int.MinValue;
+
+    /// <summary>The largest value RFC 7143 allows for a numerical key; a value the target sends above it is a
+    /// protocol error.</summary>
+    public int MaximumValue { get; set; } = int.MaxValue;
+
+    /// <summary>For a <see cref="KeyResultFunction.List"/> key, the values DiscUtils implements, comma separated.</summary>
+    public string SupportedValues { get; set; }
+
+    private const string NotUnderstoodValue = "NotUnderstood";
+    private const string RejectValue = "Reject";
+    private const string IrrelevantValue = "Irrelevant";
+
+    /// <summary>
+    /// Applies the value the target sent for this key to <paramref name="property"/> of <paramref name="owner"/> and
+    /// returns what the initiator answers, or <see langword="null"/> when no answer is due.
+    /// <para>
+    /// For a key with a <see cref="Result"/> function the rules of RFC 7143 6.2 and 6.2.2 apply. If the initiator
+    /// proposed the key, the target's value is the outcome, and must be one the result function can produce from
+    /// the initiator's proposal (for example no larger than it for <see cref="KeyResultFunction.Minimum"/>); "Reject"
+    /// or "Irrelevant" leave the key at its default. If the target proposed the key, the outcome is the result
+    /// function of both values, which is also the answer. This keeps the negotiated session within what the
+    /// initiator implements, whatever the target asks for (for example ErrorRecoveryLevel stays 0 and
+    /// DataSequenceInOrder stays Yes). Any other value, and NotUnderstood (every RFC 7143 key must be understood), is a
+    /// protocol error. A <see cref="KeyResultFunction.List"/> key is answered with the first value of the target's list
+    /// that is in <see cref="SupportedValues"/>, or Reject (6.2.1), and the target's answer to a list DiscUtils proposed
+    /// must be one value of it.
+    /// </para>
+    /// <para>
+    /// Other keys keep the historical behavior: the value is taken as received (after a range check for numerical
+    /// keys that declare one), and a negotiated key the initiator did not propose is answered with that value.
+    /// </para>
+    /// </summary>
+    /// <param name="owner">The object with the key's property.</param>
+    /// <param name="property">The property carrying this attribute.</param>
+    /// <param name="received">The value the target sent.</param>
+    /// <param name="proposedByInitiator">Whether the initiator sent this key first in this negotiation, which makes
+    /// the target's value an answer rather than a proposal of its own.</param>
+    /// <returns>The value to answer with, or <see langword="null"/>.</returns>
+    /// <exception cref="InvalidProtocolException">The target's value is not admissible.</exception>
+    internal string Consume(object owner, PropertyInfo property, string received, bool proposedByInitiator)
+    {
+        var valueType = property.PropertyType;
+
+        if (Result == KeyResultFunction.None)
+        {
+            // A numerical key must carry a number in its range: "NotUnderstood" used to become 0 here.
+            var value = valueType == typeof(int) || valueType == typeof(int?)
+                ? ParseValue(received, typeof(int))
+                : GetValueAsObject(received, valueType);
+
+            property.SetValue(owner, value);
+
+            return Type == KeyType.Negotiated && !proposedByInitiator
+                ? GetValueAsString(property.GetValue(owner), valueType)
+                : null;
+        }
+
+        if (received is RejectValue or IrrelevantValue)
+        {
+            if (!proposedByInitiator)
+            {
+                throw new InvalidProtocolException($"Target proposed {Name}={received}, a reserved value that may only be an answer (RFC 7143 6.2)");
+            }
+
+            // The key keeps the value it had before this negotiation: its default (6.2).
+            property.SetValue(owner, GetValueAsObject(DefaultValue, valueType));
+            return null;
+        }
+
+        if (received == NotUnderstoodValue)
+        {
+            throw new InvalidProtocolException($"Target answered {Name}=NotUnderstood, but every iSCSI implementation must understand this key (RFC 7143 6.2)");
+        }
+
+        if (Result == KeyResultFunction.List)
+        {
+            return ConsumeList(owner, property, received, proposedByInitiator);
+        }
+
+        var theirs = ParseValue(received, valueType);
+        var ours = property.GetValue(owner);
+        var outcome = Combine(ours, theirs);
+
+        if (proposedByInitiator)
+        {
+            if (!outcome.Equals(theirs))
+            {
+                throw new InvalidProtocolException($"Target answered {Name}={received} to the proposal {GetValueAsString(ours, valueType)}, which the result function ({Result}) does not allow (RFC 7143 6.2.2)");
+            }
+
+            property.SetValue(owner, theirs);
+            return null;
+        }
+
+        property.SetValue(owner, outcome);
+        return GetValueAsString(outcome, valueType);
+    }
+
+    private string ConsumeList(object owner, PropertyInfo property, string received, bool proposedByInitiator)
+    {
+        var supported = SupportedValues.Split(',');
+
+        if (proposedByInitiator)
+        {
+            // The answer selects one value of the initiator's list; anything else is a protocol error (6.2.1). The
+            // initiator only ever proposes values it supports.
+            if (Array.IndexOf(supported, received) < 0)
+            {
+                throw new InvalidProtocolException($"Target answered {Name}={received}, which is not a value DiscUtils proposed (RFC 7143 6.2.1)");
+            }
+
+            property.SetValue(owner, GetValueAsObject(received, property.PropertyType));
+            return null;
+        }
+
+        var choice = received.Split(',').FirstOrDefault(value => Array.IndexOf(supported, value) >= 0);
+        if (choice is null)
+        {
+            // None of the target's values is implemented: the key keeps its default (6.2, 6.2.1).
+            property.SetValue(owner, GetValueAsObject(DefaultValue, property.PropertyType));
+            return RejectValue;
+        }
+
+        property.SetValue(owner, GetValueAsObject(choice, property.PropertyType));
+        return choice;
+    }
+
+    private object ParseValue(string received, Type valueType)
+    {
+        if (valueType == typeof(bool))
+        {
+            return received switch
+            {
+                "Yes" => true,
+                "No" => false,
+                _ => throw new InvalidProtocolException($"Target sent {Name}={received}, which is not a boolean-value (RFC 7143 6.1)"),
+            };
+        }
+
+        if (valueType == typeof(int))
+        {
+            if (!TryParseNumericalValue(received, out var number))
+            {
+                throw new InvalidProtocolException($"Target sent {Name}={received}, which is not a numerical-value (RFC 7143 6.1)");
+            }
+
+            if (number > int.MaxValue || (int)number < MinimumValue || (int)number > MaximumValue)
+            {
+                throw new InvalidProtocolException($"Target sent {Name}={received}, outside the range {MinimumValue} to {MaximumValue} (RFC 7143 section 13)");
+            }
+
+            return (int)number;
+        }
+
+        throw new NotSupportedException($"Result function {Result} on a key of type {valueType}");
+    }
+
+    /// <summary>
+    /// Parses a numerical-value (RFC 7143 6.1): a decimal-constant ("0", or digits not starting with 0) or a
+    /// hex-constant ("0x" or "0X" and hexadecimal digits), less than 2^64.
+    /// </summary>
+    internal static bool TryParseNumericalValue(string text, out ulong value)
+    {
+        value = 0;
+        if (text.Length > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        {
+            var digits = text.AsSpan(2).TrimStart('0');
+            if (digits.Length > 16)
+            {
+                return false;
+            }
+
+            foreach (var c in text.AsSpan(2))
+            {
+                if (!Uri.IsHexDigit(c))
+                {
+                    return false;
+                }
+            }
+
+            foreach (var c in digits)
+            {
+                value = (value << 4) | (uint)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+            }
+
+            return true;
+        }
+
+        if (text.Length == 0 || text.Length > 20 || (text[0] == '0' && text.Length > 1))
+        {
+            return false;
+        }
+
+        foreach (var c in text)
+        {
+            if (c is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    }
+
+    private object Combine(object ours, object theirs) => Result switch
+    {
+        KeyResultFunction.And => (bool)ours && (bool)theirs,
+        KeyResultFunction.Or => (bool)ours || (bool)theirs,
+        KeyResultFunction.Minimum => Math.Min((int)ours, (int)theirs),
+        KeyResultFunction.Maximum => Math.Max((int)ours, (int)theirs),
+        _ => throw new NotSupportedException($"Result function {Result}"),
+    };
+
     internal static string GetValueAsString(object value, Type valueType)
     {
         if (value == null)
