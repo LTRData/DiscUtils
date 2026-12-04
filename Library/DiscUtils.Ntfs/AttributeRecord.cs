@@ -136,6 +136,15 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
 
     public abstract IBuffer GetReadOnlyDataBuffer(INtfsContext context);
 
+    internal IBuffer GetInspectionBuffer(INtfsContext context, bool detached)
+    {
+        var buffer = GetReadOnlyDataBuffer(context);
+        // Resident record storage also serves the owning file and can accept writes in memory.
+        return detached && !IsNonResident
+            ? new StreamBuffer(new BufferStream(buffer, FileAccess.Read), Ownership.Dispose)
+            : buffer;
+    }
+
     public abstract int Write(Span<byte> buffer);
 
     public virtual void Dump(TextWriter writer, string indent)

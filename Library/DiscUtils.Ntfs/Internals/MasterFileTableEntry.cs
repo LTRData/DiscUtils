@@ -110,7 +110,7 @@ public sealed class MasterFileTableEntry
     /// </summary>
     public ICollection<GenericAttribute> Attributes =>
         Record.Attributes
-            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr))
+            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr, IsDetached))
             .AsReadOnly();
 
     public bool HasAttributes() => Record.Attributes.Count > 0;
@@ -128,7 +128,7 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
                 catch when (!_context.State.IsFaulted)
                 {
@@ -153,7 +153,7 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
                 catch when (!_context.State.IsFaulted)
                 {
@@ -169,10 +169,11 @@ public sealed class MasterFileTableEntry
     }
 
     /// <summary>
-    /// Opens an attribute as stream
+    /// Opens an attribute stream for the specified access. Extension and unused records permit read access only.
     /// </summary>
     /// <param name="attr">Attribute to open</param>
-    /// <param name="access">Access</param>
+    /// <param name="access">The requested stream access.</param>
+    /// <returns>The attribute stream, or null if the allocated file has no directory entry.</returns>
     public SparseStream Open(IAttributeLocator attr, FileAccess access)
     {
         if (IsDetached)
@@ -200,16 +201,18 @@ public sealed class MasterFileTableEntry
         File.GetInitializedDataSize(attr.Identifier, attr.AttributeType);
 
     /// <summary>
-    /// Gets the selected attribute buffer. Reacquire it after a change of representation,
-    /// extent layout or file identity. Buffers for detached records support read-only inspection.
+    /// Gets the attribute buffer from the owning file, or a read-only record view for an extension or unused slot.
     /// </summary>
+    /// <param name="attr">The attribute locator from this entry.</param>
+    /// <returns>The selected attribute buffer.</returns>
+    /// <remarks>After conversion or extent replacement, reacquire the locator and buffer from the current file.
+    /// After deletion or slot reuse, acquire a new entry and verify its identity first.</remarks>
     public IBuffer GetRawBuffer(IAttributeLocator attr)
     {
         if (!IsDetached) return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
         var record = Record.GetAttribute(attr.Identifier);
         if (record == null || record.AttributeType != attr.AttributeType) throw new FileNotFoundException();
-        var buffer = record.GetReadOnlyDataBuffer(_context);
-        return new StreamBuffer(new BufferStream(buffer, FileAccess.Read), Ownership.Dispose);
+        return record.GetInspectionBuffer(_context, detached: true);
     }
 
     private bool IsDetached => Record.BaseFile.Value != 0 || (Record.Flags & FileRecordFlags.InUse) == 0;

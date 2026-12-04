@@ -10,6 +10,39 @@ namespace LibraryTests.Ntfs;
 
 public class CompressionUnitTest
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DetachedResidentRecordExposesReadOnlyContent(bool extension)
+    {
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        var context = fs.GetFile(0).Context;
+        var record = new FileRecord(512, 1024, 42, context.State);
+        if (extension)
+        {
+            record.Flags = FileRecordFlags.InUse;
+            record.BaseFile = new FileRecordReference(41, 1);
+        }
+
+        var id = record.CreateAttribute(AttributeType.Data, null, false, AttributeFlags.None);
+        var resident = (ResidentAttributeRecord)record.GetAttribute(id);
+        byte[] expected = [17, 29];
+        resident.DataBuffer.Write(0, expected, 0, expected.Length);
+        var entry = new DiscUtils.Ntfs.Internals.MasterFileTableEntry(context, record);
+        var locator = entry.EnumerateAttributes(AttributeType.Data).Single();
+        foreach (var buffer in new[] { entry.GetRawBuffer(locator), locator.Content, entry.Attributes.Single().Content })
+        {
+            Assert.False(buffer.CanWrite);
+            Assert.Throws<IOException>(() => buffer.Write(0, new byte[1], 0, 1));
+            Assert.Equal(expected, buffer.ReadAll());
+        }
+        Assert.Throws<IOException>(() => entry.Open(locator, FileAccess.ReadWrite));
+        using var stream = entry.Open(locator, FileAccess.Read);
+        Assert.False(stream.CanWrite);
+        Assert.Equal(17, stream.ReadByte());
+    }
+
     [Fact]
     public void InspectionBufferIsInvalidatedByConversion()
     {
