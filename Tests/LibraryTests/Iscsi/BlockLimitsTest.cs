@@ -20,54 +20,107 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
-
 using System;
+using System.Buffers.Binary;
 using DiscUtils.Iscsi;
 using Xunit;
 
 namespace LibraryTests.Iscsi;
 
+/// <summary>
+/// The Block Limits VPD page (SBC-3 6.6.4) as <see cref="Session.ParseMaximumTransferLength"/> reads it, and the command
+/// size <see cref="DiskStream.GetBytesPerCommand"/> derives from it. The expected values follow from the page layout
+/// in SPC-4 7.8.1 and SBC-3 6.6.4, written out byte by byte here.
+/// </summary>
 public class BlockLimitsTest
 {
-    private static byte[] Page(uint maximumTransferBlocks)
+    /// <summary>A Block Limits page as SBC-3 defines it (PAGE LENGTH 003Ch), for a direct access block device.</summary>
+    private static byte[] Page(uint maximumTransferBlocks, ushort pageLength = 0x3C, int size = 64)
     {
-        // Block Limits VPD page (SBC-3 6.6.4): byte 1 = page code B0h, bytes 8..11 = MAXIMUM TRANSFER LENGTH.
-        var page = new byte[64];
-        page[1] = 0xB0;
-        page[3] = 0x3C;
-        page[8] = (byte)(maximumTransferBlocks >> 24);
-        page[9] = (byte)(maximumTransferBlocks >> 16);
-        page[10] = (byte)(maximumTransferBlocks >> 8);
-        page[11] = (byte)maximumTransferBlocks;
+        var page = new byte[size];
+        page[0] = 0x00; // PERIPHERAL QUALIFIER 000b, PERIPHERAL DEVICE TYPE 00h
+        page[1] = 0xB0; // PAGE CODE
+        BinaryPrimitives.WriteUInt16BigEndian(page.AsSpan(2), pageLength);
+        BinaryPrimitives.WriteUInt32BigEndian(page.AsSpan(8), maximumTransferBlocks);
         return page;
     }
 
-    [Fact]
-    public void MaximumTransferLengthIsInBlocks()
+    [Theory]
+    [InlineData(2560u)]        // LIO over a block device whose max_sectors is 2560
+    [InlineData(1u)]
+    [InlineData(uint.MaxValue)]
+    public void MaximumTransferLengthIsBytes8To11InBlocks(uint blocks)
     {
-        // LIO block backstore over LVM: hw_max_sectors 2560 (1.25 MB).
-        Assert.Equal(2560 * 512, Session.ParseMaximumTransferLength(Page(2560), 512));
-        Assert.Equal(256 * 4096, Session.ParseMaximumTransferLength(Page(256), 4096));
+        Assert.Equal(blocks, Session.ParseMaximumTransferLength(Page(blocks)));
     }
 
     [Fact]
-    public void NoLimitReportedMeansUnknown()
+    public void TheSixteenBytePageOfSbc2HasTheFieldToo()
     {
-        Assert.Null(Session.ParseMaximumTransferLength(Page(0), 512));
+        Assert.Equal(128u, Session.ParseMaximumTransferLength(Page(128, pageLength: 0x0C, size: 16)));
     }
 
     [Fact]
-    public void AnotherPageOrAShortAnswerIsIgnored()
+    public void ZeroMeansNoLimitReported()
     {
-        var other = Page(2560);
-        other[1] = 0x83;
-        Assert.Null(Session.ParseMaximumTransferLength(other, 512));
-        Assert.Null(Session.ParseMaximumTransferLength(Page(2560).AsSpan(0, 8), 512));
+        Assert.Null(Session.ParseMaximumTransferLength(Page(0)));
     }
 
     [Fact]
-    public void HugeLimitsAreCapped()
+    public void AnotherPageCodeIsNotTheBlockLimitsPage()
     {
-        Assert.Equal(Session.MaxTransferLengthCap, Session.ParseMaximumTransferLength(Page(uint.MaxValue), 512));
+        var page = Page(2560);
+        page[1] = 0x83;
+        Assert.Null(Session.ParseMaximumTransferLength(page));
+    }
+
+    [Theory]
+    [InlineData(0x05)] // CD/DVD device: Block Limits is an SBC page
+    [InlineData(0x20)] // PERIPHERAL QUALIFIER 001b: no device connected to this LUN
+    [InlineData(0x7F)] // PERIPHERAL QUALIFIER 011b: not capable of supporting a device
+    public void OnlyAConnectedDirectAccessDeviceIsAsked(byte peripheral)
+    {
+        var page = Page(2560);
+        page[0] = peripheral;
+        Assert.Null(Session.ParseMaximumTransferLength(page));
+    }
+
+    [Theory]
+    [InlineData(64, 4)]  // PAGE LENGTH says the field is not there, even if bytes follow
+    [InlineData(64, 7)]
+    [InlineData(11, 0x3C)] // the response ends before byte 11
+    [InlineData(3, 0x3C)]  // not even a page header
+    public void TheFieldMustBeWithinThePageAndTheResponse(int received, ushort pageLength)
+    {
+        Assert.Null(Session.ParseMaximumTransferLength(Page(2560, pageLength).AsSpan(0, received)));
+    }
+
+    [Fact]
+    public void ThePageLengthCoveringTheFieldIsEnough()
+    {
+        Assert.Equal(2560u, Session.ParseMaximumTransferLength(Page(2560, pageLength: 8).AsSpan(0, 12)));
+    }
+
+    [Theory]
+    [InlineData(2560u, 512, 2560 * 512)]              // the LUN's limit
+    [InlineData(256u, 4096, 256 * 4096)]
+    [InlineData(1u, 4096, 4096)]                      // one block: still a command
+    [InlineData(uint.MaxValue, 512, 16 << 20)]        // capped at 16 MiB
+    [InlineData(65536u, 4096, 16 << 20)]
+    [InlineData(uint.MaxValue, 520, (16 << 20) / 520 * 520)] // the cap in whole blocks
+    [InlineData(4u, 32 << 20, 32 << 20)]              // a block larger than the cap: one block per command
+    public void ReportedLimitIsUsedUpToTheCap(uint limitBlocks, int blockSize, int expected)
+    {
+        Assert.Equal(expected, DiskStream.GetBytesPerCommand(limitBlocks, blockSize));
+    }
+
+    [Theory]
+    [InlineData(512, 256 * 1024)]
+    [InlineData(4096, 256 * 1024)]
+    [InlineData(520, 256 * 1024 / 520 * 520)]
+    [InlineData(1 << 20, 1 << 20)] // at least one block
+    public void WithoutALimitTheDefaultIsUsed(int blockSize, int expected)
+    {
+        Assert.Equal(expected, DiskStream.GetBytesPerCommand(null, blockSize));
     }
 }

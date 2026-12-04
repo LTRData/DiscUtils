@@ -130,7 +130,7 @@ public sealed class LoginNegotiationTest : IDisposable
     [InlineData("MaxRecvDataSegmentLength", "100", false)] // the target's declaration, below 512
     [InlineData("MaxRecvDataSegmentLength", "NotUnderstood", false)]
     [InlineData("ErrorRecoveryLevel", "Reject", true)]   // a proposal of a reserved value
-    [InlineData("MaxBurstLength", "16777216", true)]     // a proposal above the range 512-(2**24-1)
+    [InlineData("MaxBurstLength", "16777216", false)]    // above the range 512-(2**24-1), and the proposal (8 MiB)
     public void InadmissibleValueFailsTheLogin(string key, string value, bool asProposal)
     {
         using var target = FakeTarget.Start();
@@ -144,6 +144,43 @@ public sealed class LoginNegotiationTest : IDisposable
 
         var error = Assert.Throws<InvalidProtocolException>(() => target.Login(settings));
         Assert.Contains(key, error.Message);
+    }
+
+    /// <summary>
+    /// DiscUtils proposes MaxBurstLength 8 MiB (13.13, result function Minimum): the target may answer that or any
+    /// smaller value in the key's range, which becomes the session's MaxBurstLength; a larger or out-of-range answer
+    /// fails the login, and "Reject" leaves the default of 256 KiB.
+    /// </summary>
+    [Theory]
+    [InlineData("8388608", 8 << 20)]
+    [InlineData("262144", 256 * 1024)]
+    [InlineData("512", 512)]
+    [InlineData("0x80000", 512 * 1024)]
+    [InlineData("Reject", 256 * 1024)]
+    [InlineData("8388609", null)]
+    [InlineData("16777215", null)]
+    [InlineData("511", null)]
+    public void MaxBurstLengthAnswerToThe8MiBProposal(string answer, int? expected)
+    {
+        using var target = FakeTarget.Start();
+        var settings = new FakeTargetSettings { AnswerOverrides = new Dictionary<string, string> { ["MaxBurstLength"] = answer } };
+        if (expected is null)
+        {
+            Assert.Throws<InvalidProtocolException>(() => target.Login(settings));
+            return;
+        }
+
+        var session = target.Login(settings);
+        try
+        {
+            Assert.Equal("8388608", target.InitiatorKeys["MaxBurstLength"]);
+            Assert.Equal(expected, session.MaxBurstLength);
+        }
+        finally
+        {
+            target.Disconnect();
+            session.Dispose();
+        }
     }
 
     /// <summary>

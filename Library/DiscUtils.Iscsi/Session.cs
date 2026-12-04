@@ -65,9 +65,10 @@ public sealed class Session : IDisposable
         MaxConnections = 1;
         InitialR2T = true;
         ImmediateData = true;
-        // Proposed: the result is the smaller of this and the target's value (RFC 7143 13.13). A larger burst lets a
-        // big write be sent after a single R2T instead of one R2T (a round trip) per 256 KB.
-        MaxBurstLength = 8 << 20;
+        // Proposed: the outcome is the smaller of this and the target's value (RFC 7143 13.13), checked when the
+        // target answers (ProtocolKeyAttribute.Consume). It bounds one Data-In sequence and one R2T, not a command:
+        // a larger burst lets a big write go out after one R2T instead of one R2T (a round trip) per 256 KiB.
+        MaxBurstLength = ProposedMaxBurstLength;
         FirstBurstLength = 65536;
         DefaultTime2Wait = 0;
         DefaultTime2Retain = 60;
@@ -391,48 +392,69 @@ public sealed class Session : IDisposable
     }
 
     /// <summary>
-    /// Upper bound for one READ or WRITE command, whatever the target allows: keeps the buffers of a single command
-    /// reasonable and the block count within READ(10)/WRITE(10) for 512 byte blocks.
+    /// The MaxBurstLength DiscUtils proposes (RFC 7143 13.13): 8 MiB, within the key's range of 512 to 2^24 - 1.
     /// </summary>
-    internal const int MaxTransferLengthCap = 16 << 20;
+    internal const int ProposedMaxBurstLength = 8 << 20;
+
+    /// <summary>The allocation length of the INQUIRY for the Block Limits VPD page: its full size in SBC-3 and later.</summary>
+    private const int BlockLimitsAllocationLength = 64;
 
     /// <summary>
-    /// Gets the most data a single READ or WRITE command may transfer for a LUN, in bytes: the MAXIMUM TRANSFER LENGTH
-    /// of its Block Limits VPD page (SBC-3, page B0h), capped at <see cref="MaxTransferLengthCap"/>.
+    /// Gets the MAXIMUM TRANSFER LENGTH a LUN reports in its Block Limits VPD page (SBC-3 6.6.4, page B0h): the most
+    /// logical blocks one READ or WRITE command may transfer. This is a property of the device, unrelated to the
+    /// iSCSI PDU and burst sizes.
     /// </summary>
     /// <param name="lun">The LUN to query.</param>
-    /// <param name="blockSize">The LUN's block size.</param>
-    /// <returns>The limit, or <c>null</c> if the target doesn't report one (or doesn't support the page).</returns>
-    internal int? GetMaximumTransferLength(long lun, int blockSize)
+    /// <returns>The limit in logical blocks, or <see langword="null"/> if the LUN reports none: it does not support the
+    /// page (CHECK CONDITION with ILLEGAL REQUEST, as SPC-4 prescribes for an unsupported VPD page), reports 0 (no
+    /// limit reported), or returns something that is not a Block Limits page with that field (see
+    /// <see cref="ParseMaximumTransferLength"/>).</returns>
+    /// <exception cref="ScsiCommandException">The INQUIRY failed otherwise (for example NOT READY or a hardware error):
+    /// that is not an answer about the page, so it is reported rather than taken as "no limit".</exception>
+    internal uint? GetMaximumTransferLength(long lun)
     {
-        var page = new byte[64];
+        var response = new byte[BlockLimitsAllocationLength];
+        int length;
         try
         {
-            // INQUIRY, EVPD=1, page B0h (Block Limits).
-            var read = RawCommand(lun, new byte[] { 0x12, 0x01, 0xB0, 0x00, (byte)page.Length, 0x00 }, default, page);
-            return ParseMaximumTransferLength(page.AsSpan(0, Math.Min(read, page.Length)), blockSize);
+            // INQUIRY (SPC-4 6.6): EVPD=1, PAGE CODE B0h, ALLOCATION LENGTH in bytes 3-4.
+            length = RawCommand(lun, new byte[] { 0x12, 0x01, 0xB0, 0x00, BlockLimitsAllocationLength, 0x00 }, default, response);
         }
-        catch (ScsiCommandException)
+        catch (ScsiCommandException ex) when (ex.Status == ScsiStatus.CheckCondition && ex.TryGetSenseData(out var sense) && sense.SenseKey == ScsiSenseKey.IllegalRequest)
         {
             return null;
         }
+
+        return ParseMaximumTransferLength(response.AsSpan(0, length));
     }
 
-    internal static int? ParseMaximumTransferLength(ReadOnlySpan<byte> blockLimitsPage, int blockSize)
+    /// <summary>
+    /// Reads MAXIMUM TRANSFER LENGTH from an INQUIRY response that should be the Block Limits VPD page.
+    /// <para>
+    /// The VPD page header (SPC-4 7.8.1) is checked: PERIPHERAL QUALIFIER 000b (a LUN is connected), PERIPHERAL DEVICE
+    /// TYPE 00h (direct access block device: Block Limits is an SBC page), PAGE CODE B0h. The field is bytes 8-11
+    /// (SBC-3 6.6.4; also in the 16-byte page of SBC-2), so it is only taken if both the bytes received and the
+    /// PAGE LENGTH the device declares cover it. Anything else is treated as no limit reported.
+    /// </para>
+    /// </summary>
+    /// <param name="response">The bytes the INQUIRY returned.</param>
+    /// <returns>The limit in logical blocks (at least 1), or <see langword="null"/> if none is reported, including the
+    /// value 0, which means the device server does not report a limit.</returns>
+    internal static uint? ParseMaximumTransferLength(ReadOnlySpan<byte> response)
     {
-        if (blockLimitsPage.Length < 12 || blockLimitsPage[1] != 0xB0 || blockSize <= 0)
+        if (response.Length < 4 || response[0] != 0x00 || response[1] != 0xB0)
         {
             return null;
         }
 
-        var blocks = EndianUtilities.ToUInt32BigEndian(blockLimitsPage[8..]);
-        if (blocks == 0)
+        var available = Math.Min(response.Length, 4 + EndianUtilities.ToUInt16BigEndian(response[2..]));
+        if (available < 12)
         {
-            return null; // no limit reported
+            return null;
         }
 
-        var bytes = Math.Min((long)blocks * blockSize, MaxTransferLengthCap);
-        return (int)(bytes - (bytes % blockSize));
+        var blocks = EndianUtilities.ToUInt32BigEndian(response[8..]);
+        return blocks == 0 ? null : blocks;
     }
 
     /// <summary>
