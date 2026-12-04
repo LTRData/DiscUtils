@@ -29,6 +29,15 @@ public class OnDiskInvariantTest
     private static NtfsFileAttributes StoredAttributes(NtfsFileSystem fs, string path)
         => fs.GetFile(fs.GetDirectoryEntry(path)!.Value.Reference).StandardInformation.FileAttributes;
 
+    private static FileNameNamespace[] Namespaces(NtfsFileSystem fs, string path)
+    {
+        var file = fs.GetFile(fs.GetDirectoryEntry(path)!.Value.Reference);
+        return file.GetStreams(AttributeType.FileName, null)
+            .Select(s => s.GetContent<FileNameRecord>().FileNameNamespace)
+            .OrderBy(n => (int)n)
+            .ToArray();
+    }
+
     [Theory]
     [InlineData(FileAttributes.SparseFile)]
     [InlineData(FileAttributes.Compressed)]
@@ -141,5 +150,53 @@ public class OnDiskInvariantTest
         Assert.True(stored.HasFlag(NtfsFileAttributes.ReparsePoint));
         Assert.True(stored.HasFlag(NtfsFileAttributes.Hidden));
         Assert.NotNull(reopened.GetReparsePoint("first"));
+    }
+
+    [Fact]
+    public void ShortNameCannotTakeAnotherFilesName()
+    {
+        using var image = new SparseMemoryStream();
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.WriteAllBytes("a long file name.txt", [1]);
+            fs.WriteAllBytes("OTHER.TXT", [2]);
+            var shortName = fs.GetShortName("a long file name.txt");
+            Assert.False(string.IsNullOrEmpty(shortName));
+
+            Assert.Throws<IOException>(() => fs.SetShortName("a long file name.txt", "OTHER.TXT"));
+            Assert.Equal(shortName, fs.GetShortName("a long file name.txt"));
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(new byte[] { 2 }, reopened.ReadAllBytes("OTHER.TXT"));
+        Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("a long file name.txt"));
+        Assert.Equal(1, reopened.GetHardLinkCount("OTHER.TXT"));
+        Assert.Equal(
+            new[] { FileNameNamespace.Win32, FileNameNamespace.Dos },
+            Namespaces(reopened, "a long file name.txt"));
+    }
+
+    [Fact]
+    public void ShortNameSetThroughTheDosNameKeepsOnePair()
+    {
+        using var image = new SparseMemoryStream();
+        string oldShortName;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.NtfsOptions.ShortNameCreation = ShortFileNameOption.Enabled;
+            fs.WriteAllBytes("a long file name.txt", [1]);
+            oldShortName = fs.GetShortName("a long file name.txt");
+            fs.SetShortName(oldShortName, "NEW.TXT");
+        }
+
+        using var reopened = new NtfsFileSystem(image);
+        Assert.Equal(
+            new[] { FileNameNamespace.Win32, FileNameNamespace.Dos },
+            Namespaces(reopened, "a long file name.txt"));
+        Assert.Equal("NEW.TXT", reopened.GetShortName("a long file name.txt"));
+        Assert.False(reopened.FileExists(oldShortName));
+        Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("NEW.TXT"));
+        Assert.Equal(new[] { "a long file name.txt" }, reopened.GetFiles("").Select(Path.GetFileName).ToArray());
     }
 }

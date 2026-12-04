@@ -160,6 +160,13 @@ internal class Directory : File
         newNameRecord.FileName = name;
         newNameRecord.ParentDirectory = MftReference;
 
+        // Assigning through the index replaces a matching key, which would redirect another
+        // name to this file and leave its $FILE_NAME attribute without an index entry.
+        if (Index.ContainsKey(newNameRecord))
+        {
+            throw new IOException($"The directory already contains an entry named '{name}'");
+        }
+
         var nameStream = file.CreateStream(AttributeType.FileName, null);
         nameStream.SetContent(newNameRecord);
 

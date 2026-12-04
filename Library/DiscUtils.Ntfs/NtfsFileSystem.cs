@@ -1644,8 +1644,31 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new InvalidOperationException("Cannot set a short name on hard links");
             }
 
+            // The new name may only take the place of this file's own DOS name in this directory
+            if (dir.GetEntryByName(shortName) is { } clash &&
+                !(clash.Reference == givenEntry.Reference && clash.Details.FileNameNamespace == FileNameNamespace.Dos))
+            {
+                throw new IOException($"A file with this name already exists: {shortName}");
+            }
+
+            // A DOS name given as the path already has its Win32 partner; it is replaced below
+            var hasWin32Partner = false;
+            if (givenNamespace == FileNameNamespace.Dos)
+            {
+                foreach (var stream in file.GetStreams(AttributeType.FileName, null))
+                {
+                    var fnr = stream.GetContent<FileNameRecord>();
+                    if (fnr.ParentDirectory.Equals(givenEntry.Details.ParentDirectory)
+                        && fnr.FileNameNamespace == FileNameNamespace.Win32)
+                    {
+                        hasWin32Partner = true;
+                        break;
+                    }
+                }
+            }
+
             // Convert Posix/Win32AndDos to just Win32
-            if (givenEntry.Details.FileNameNamespace != FileNameNamespace.Win32)
+            if (givenNamespace != FileNameNamespace.Win32 && !hasWin32Partner)
             {
                 dir.RemoveEntry(givenEntry);
                 dir.AddEntry(file, givenEntry.Details.FileName, FileNameNamespace.Win32);
