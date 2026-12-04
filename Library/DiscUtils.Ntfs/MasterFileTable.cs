@@ -119,6 +119,11 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
     private File _self;
 
+    // Until $MFT is open as a file, the parts of it that its extents have described so far. An extent of $MFT
+    // can sit in any record, so reading the later ones takes the mapping the earlier ones gave.
+    private readonly Stream _rawStream;
+    private readonly List<(long Vcn, long Lcn, long Count)> _bootstrapRuns = [];
+
     public NtfsAttribute DataAttribute => field ??= _self.GetAttribute(AttributeType.Data, null);
 
     public MasterFileTable(INtfsContext context)
@@ -136,6 +141,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         _options = context.Options;
         _state = context.State;
+        _rawStream = context.RawStream;
     }
 
     /// <summary>
@@ -226,7 +232,75 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         var mftSelfRecord = new FileRecord(_bytesPerSector, _state);
         mftSelfRecord.FromStream(_recordStream, RecordSize);
         _recordCache[MftIndex] = mftSelfRecord;
+        AddBootstrapExtent(mftSelfRecord.GetAttribute(AttributeType.Data, null));
         return mftSelfRecord;
+    }
+
+    /// <summary>
+    /// Tells the table where one more piece of its own data lies, while $MFT is still being put together.
+    /// </summary>
+    internal void AddBootstrapExtent(AttributeRecord extent)
+    {
+        if (_self != null || extent is not NonResidentAttributeRecord nonResident)
+        {
+            return;
+        }
+
+        if (nonResident.StartVcn == 0)
+        {
+            _bootstrapRuns.Clear();
+        }
+
+        var vcn = nonResident.StartVcn;
+        long lcn = 0;
+        foreach (var run in nonResident.DataRuns)
+        {
+            if (!run.IsSparse)
+            {
+                lcn += run.RunOffset;
+                _bootstrapRuns.Add((vcn, lcn, run.RunLength));
+            }
+
+            vcn += run.RunLength;
+        }
+    }
+
+    private FileRecord ReadBootstrapRecord(long index, bool ignoreMagic)
+    {
+        var buffer = new byte[RecordSize];
+        var start = index * RecordSize;
+        var done = 0;
+        while (done < RecordSize)
+        {
+            var vcn = (start + done) / BytesPerCluster;
+            var inCluster = (start + done) % BytesPerCluster;
+
+            (long Vcn, long Lcn, long Count)? found = null;
+            foreach (var run in _bootstrapRuns)
+            {
+                if (vcn >= run.Vcn && vcn - run.Vcn < run.Count)
+                {
+                    found = run;
+                    break;
+                }
+            }
+
+            if (found is not { } mapped)
+            {
+                // Not described by any extent read so far.
+                return null;
+            }
+
+            var available = (mapped.Count - (vcn - mapped.Vcn)) * BytesPerCluster - inCluster;
+            var count = (int)Math.Min(RecordSize - done, available);
+            _rawStream.Position = (mapped.Lcn + (vcn - mapped.Vcn)) * BytesPerCluster + inCluster;
+            _rawStream.ReadExactly(buffer, done, count);
+            done += count;
+        }
+
+        var record = new FileRecord(_bytesPerSector, _state);
+        record.FromBytes(buffer, ignoreMagic);
+        return record;
     }
 
     public void Initialize(File file)
@@ -240,6 +314,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
         var recordsStream = _self.GetStream(AttributeType.Data, null).Value;
         _recordStream = recordsStream.Open(FileAccess.ReadWrite);
+        _bootstrapRuns.Clear();
     }
 
     public File InitializeNew(INtfsContext context, long firstBitmapCluster, ulong numBitmapClusters,
@@ -462,23 +537,34 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
 
                 result = new FileRecord(_bytesPerSector, _state);
                 result.FromStream(_recordStream, RecordSize, ignoreMagic);
-                result.LoadedIndex = (uint)index;
-                if (result.MasterFileTableIndex != (uint)index)
+            }
+            else if (_self == null)
+            {
+                // $MFT is not open yet and this record lies past its first records. It can be read if an extent
+                // of $MFT that was read before it describes where it lies.
+                result = ReadBootstrapRecord(index, ignoreMagic);
+                if (result == null)
                 {
-                    // The number in the header decides where the record is written back.
-                    if ((result.Flags & FileRecordFlags.InUse) != 0)
-                    {
-                        throw new IOException(
-                            $"Corrupt MFT record {index}: it identifies itself as record {result.MasterFileTableIndex}");
-                    }
-
-                    result.CorrectStoredIndex((uint)index);
+                    return null;
                 }
             }
             else
             {
                 // No record exists past the end of $MFT.
                 return null;
+            }
+
+            result.LoadedIndex = (uint)index;
+            if (result.MasterFileTableIndex != (uint)index)
+            {
+                // The number in the header decides where the record is written back.
+                if ((result.Flags & FileRecordFlags.InUse) != 0)
+                {
+                    throw new IOException(
+                        $"Corrupt MFT record {index}: it identifies itself as record {result.MasterFileTableIndex}");
+                }
+
+                result.CorrectStoredIndex((uint)index);
             }
 
             _recordCache[index] = result;

@@ -882,6 +882,9 @@ internal class File
     {
         var extraFileRecords = new Dictionary<long, FileRecord>();
 
+        // A piece of $MFT that is left out cuts the table short, so for $MFT nothing listed may be missing.
+        var isMft = _records[0].MasterFileTableIndex == MasterFileTable.MftIndex;
+
         var attrListRec = _records[0].GetAttribute(AttributeType.AttributeList);
         if (attrListRec != null)
         {
@@ -907,6 +910,15 @@ internal class File
                     }
                 }
 
+                if (isMft && attrFileRecord != null && attrFileRecord != _records[0]
+                    && ((attrFileRecord.Flags & FileRecordFlags.InUse) == 0
+                        || attrFileRecord.BaseFile.MftIndex != MasterFileTable.MftIndex))
+                {
+                    // The MFT bitmap cannot be asked yet, so the record has to say itself that it belongs to $MFT.
+                    throw new IOException(
+                        $"Corrupt $MFT: its attribute list names record {record.BaseFileReference.MftIndex}, which is not a record of $MFT");
+                }
+
                 if (attrFileRecord != null)
                 {
                     var attrRec = attrFileRecord.GetAttribute(record.AttributeId);
@@ -926,7 +938,23 @@ internal class File
                         {
                             throw new InvalidDataException("Attribute listed in AttributeList not found");
                         }
+
+                        if (isMft && attrRec.AttributeType == AttributeType.Data && attrRec.Name == null)
+                        {
+                            // The records the next extents sit in may lie in this one.
+                            _context.Mft?.AddBootstrapExtent(attrRec);
+                        }
                     }
+                    else if (isMft)
+                    {
+                        throw new IOException(
+                            $"Corrupt $MFT: its attribute list names attribute {record.AttributeId} in record {record.BaseFileReference.MftIndex}, which has no such attribute");
+                    }
+                }
+                else if (isMft)
+                {
+                    throw new IOException(
+                        $"Corrupt $MFT: its attribute list names record {record.BaseFileReference.MftIndex}, which cannot be read");
                 }
             }
 

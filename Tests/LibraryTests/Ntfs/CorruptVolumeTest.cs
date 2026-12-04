@@ -549,4 +549,162 @@ public class CorruptVolumeTest
         Assert.False(check.FileExists(Old));
         Assert.Equal(rename, check.FileExists(New));
     }
+
+    // Rewrites $MFT so that its data is described in two pieces: the first stays in record 0, the second goes to
+    // an ordinary record, and an attribute list ties them together. Returns a file whose record lies in the
+    // second piece. With extentInSecondPiece the list names a record that only the second piece could locate.
+    private static MemoryStream VolumeWithASplitMft(bool extentInSecondPiece, out string farFile) =>
+        VolumeWithASplitMft(extentInSecondPiece, FileRecordFlags.InUse, out farFile);
+
+    private static MemoryStream VolumeWithASplitMft(bool extentInSecondPiece, FileRecordFlags carrierFlags, out string farFile)
+    {
+        var image = new MemoryStream();
+        long hole;
+        long far;
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            fs.WriteAllBytes("first", [1]);
+            hole = IndexOf(fs, "first");
+            for (var i = 0; i < 40; i++)
+            {
+                fs.WriteAllBytes($"f{i}", [(byte)i]);
+            }
+
+            farFile = "f39";
+            far = IndexOf(fs, farFile);
+            fs.DeleteFile("first");
+        }
+
+        Assert.True(hole >= 24);
+        var bpb = Bpb(image);
+        var mft = ParseRecord(image, 0);
+        var data = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Data, null);
+
+        // The cluster after the one that holds the freed record starts the second piece.
+        var split = hole * bpb.MftRecordSize / bpb.BytesPerCluster + 1;
+        Assert.True(far * bpb.MftRecordSize >= split * bpb.BytesPerCluster);
+
+        var firstRuns = new System.Collections.Generic.List<DataRun>();
+        var secondRuns = new System.Collections.Generic.List<DataRun>();
+        long vcn = 0, lcn = 0, firstPrevious = 0, secondPrevious = 0;
+        foreach (var run in data.DataRuns)
+        {
+            Assert.False(run.IsSparse);
+            lcn += run.RunOffset;
+            var inFirst = Math.Max(0, Math.Min(split - vcn, run.RunLength));
+            if (inFirst > 0)
+            {
+                firstRuns.Add(new DataRun(lcn - firstPrevious, inFirst, false));
+                firstPrevious = lcn;
+            }
+
+            if (inFirst < run.RunLength)
+            {
+                secondRuns.Add(new DataRun(lcn + inFirst - secondPrevious, run.RunLength - inFirst, false));
+                secondPrevious = lcn + inFirst;
+            }
+
+            vcn += run.RunLength;
+        }
+
+        Assert.NotEmpty(secondRuns);
+        long Offset(long index)
+        {
+            // Both records written here lie in the first run.
+            Assert.True((index + 1) * bpb.MftRecordSize <= firstRuns[0].RunLength * bpb.BytesPerCluster);
+            return firstRuns[0].RunOffset * bpb.BytesPerCluster + index * bpb.MftRecordSize;
+        }
+
+        var firstPiece = new NonResidentAttributeRecord(AttributeType.Data, null, data.AttributeId, data.Flags, 0, firstRuns)
+        {
+            AllocatedLength = data.AllocatedLength,
+            DataLength = data.DataLength,
+            InitializedDataLength = data.InitializedDataLength,
+        };
+        var secondPiece = new NonResidentAttributeRecord(AttributeType.Data, null, 0, data.Flags, split, secondRuns);
+
+        var old = ParseRecord(image, hole);
+        Assert.Equal((FileRecordFlags)0, old.Flags & FileRecordFlags.InUse);
+        var extension = new FileRecord(bpb.BytesPerSector, bpb.MftRecordSize, (uint)hole)
+        {
+            SequenceNumber = (ushort)(old.SequenceNumber + 1),
+            Flags = carrierFlags,
+            BaseFile = mft.Reference,
+        };
+        extension.AddAttribute(secondPiece);
+        var extensionBytes = new byte[bpb.MftRecordSize];
+        extension.ToBytes(extensionBytes);
+        extensionBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)Offset(hole))));
+
+        mft.Attributes[mft.Attributes.IndexOf(data)] = firstPiece;
+        var list = new AttributeList();
+        foreach (var attribute in mft.Attributes)
+        {
+            list.Add(AttributeListRecord.FromAttribute(attribute, mft.Reference));
+        }
+
+        // A record in the second piece cannot be found before that piece has been described.
+        list.Add(AttributeListRecord.FromAttribute(secondPiece,
+            extentInSecondPiece ? new FileRecordReference(far, 0) : extension.Reference));
+        var listBytes = new byte[list.Size];
+        list.WriteTo(listBytes);
+        var listId = mft.CreateAttribute(AttributeType.AttributeList, null, false, AttributeFlags.None);
+        ((ResidentAttributeRecord)mft.GetAttribute(listId)).DataBuffer.Write(0, listBytes);
+
+        var mftBytes = new byte[bpb.MftRecordSize];
+        mft.ToBytes(mftBytes);
+        mftBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)Offset(0))));
+        mftBytes.CopyTo(image.GetBuffer().AsSpan(checked((int)(bpb.MftMirrorCluster * bpb.BytesPerCluster))));
+
+        // The record that carries the second piece is in use.
+        var bitmap = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Bitmap, null);
+        image.GetBuffer()[checked((int)(bitmap.DataRuns[0].RunOffset * bpb.BytesPerCluster + hole / 8))] |= (byte)(1 << (int)(hole % 8));
+        return image;
+    }
+
+    [Fact]
+    public void APieceOfTheMftDescribedInAnOrdinaryRecordIsRead()
+    {
+        using var image = VolumeWithASplitMft(extentInSecondPiece: false, out var farFile);
+
+        using (var fs = NtfsTestVolume.RemountReadOnly(image))
+        {
+            Assert.Equal([39], Read(fs, farFile));
+            for (var i = 0; i < 40; i++)
+            {
+                Assert.Equal([(byte)i], Read(fs, $"f{i}"));
+            }
+        }
+
+        // The table still grows and takes new files with its data described this way.
+        using (var fs = Remount(image))
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                fs.WriteAllBytes($"g{i}", [(byte)i]);
+            }
+        }
+
+        using var check = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal([39], Read(check, farFile));
+        Assert.Equal([199], Read(check, "g199"));
+    }
+
+    [Fact]
+    public void APieceOfTheMftInARecordThatIsNotInUseIsRefused()
+    {
+        using var image = VolumeWithASplitMft(extentInSecondPiece: false, FileRecordFlags.None, out _);
+        image.Position = 0;
+        var e = Assert.ThrowsAny<IOException>(() => new NtfsFileSystem(image).Dispose());
+        Assert.Contains("not a record of $MFT", e.Message);
+    }
+
+    [Fact]
+    public void APieceOfTheMftThatCannotBeFoundIsRefused()
+    {
+        using var image = VolumeWithASplitMft(extentInSecondPiece: true, out _);
+        image.Position = 0;
+        var e = Assert.ThrowsAny<IOException>(() => new NtfsFileSystem(image).Dispose());
+        Assert.Contains("$MFT", e.Message);
+    }
 }
