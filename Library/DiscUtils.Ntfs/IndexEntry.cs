@@ -104,9 +104,11 @@ internal sealed class IndexEntry
 
         // The key, the data of a view entry and the child pointer all lie inside the entry.
         var isEnd = (Flags & IndexEntryFlags.End) != 0;
-        var content = 0x10 + (isEnd ? 0 : keyLength + (IsFileIndexEntry ? 0 : dataLength)) +
-                      ((Flags & IndexEntryFlags.Node) != 0 ? 8 : 0);
-        if (length > buffer.Length || content > length)
+        var payloadEnd = length - ((Flags & IndexEntryFlags.Node) != 0 ? 8 : 0);
+        var keyEnd = 0x10 + (isEnd ? 0 : keyLength);
+        if (length > buffer.Length || keyEnd > payloadEnd ||
+            (!isEnd && !IsFileIndexEntry && dataLength != 0 &&
+             (dataOffset < keyEnd || dataOffset + dataLength > payloadEnd)))
         {
             throw new InvalidDataException("Corrupt index node, entry outside of the node");
         }
@@ -125,7 +127,7 @@ internal sealed class IndexEntry
             else
             {
                 DataBuffer = StreamUtilities.GetUninitializedArray<byte>(dataLength);
-                buffer.Slice(0x10 + keyLength, dataLength).CopyTo(DataBuffer);
+                if (dataLength != 0) buffer.Slice(dataOffset, dataLength).CopyTo(DataBuffer);
             }
         }
 

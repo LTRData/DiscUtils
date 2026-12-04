@@ -64,7 +64,7 @@ internal class IndexNode
         TotalSpaceAvailable = Header.AllocatedSizeOfEntries;
 
         if (Header.OffsetToFirstEntry < IndexHeader.Size || Header.OffsetToFirstEntry > Header.TotalSizeOfEntries ||
-            Header.TotalSizeOfEntries > buffer.Length)
+            Header.TotalSizeOfEntries > Header.AllocatedSizeOfEntries || Header.AllocatedSizeOfEntries > buffer.Length)
         {
             throw new InvalidDataException("Corrupt index node, entries outside of the node");
         }

@@ -254,7 +254,7 @@ internal class BiosParameterBlock
         if (BytesPerSector is not (512 or 1024 or 2048 or 4096) || !IsPowerOfTwo(SectorsPerCluster)
             || (long)BytesPerSector * SectorsPerCluster > 2 * Sizes.OneMiB
             || !IsPowerOfTwo(MftRecordSize) || MftRecordSize is < Sizes.Sector or > 0x40000
-            || !IsPowerOfTwo(IndexBufferSize) || IndexBufferSize < Sizes.Sector)
+            || !IndexRoot.IsSupportedBlockSize(IndexBufferSize))
         {
             return false;
         }

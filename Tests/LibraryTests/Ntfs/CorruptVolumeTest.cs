@@ -429,9 +429,74 @@ public class CorruptVolumeTest
     }
 
     [Fact]
+    public void IndexGeometryMustFitAnUpdateSequenceArray()
+    {
+        using var image = VolumeWith("geometry", [1], out _);
+        var bpb = Bpb(image);
+        bpb.RawIndexBufferSize = 16;
+        Assert.True(bpb.IsValid(image.Length));
+        bpb.RawIndexBufferSize = 32;
+        Assert.False(bpb.IsValid(image.Length));
+    }
+
+    [Theory]
+    [InlineData(0x10, 0)]
+    [InlineData(0x11, 0)]
+    public void NonterminalMappingPairMustAdvance(byte header, byte clusters)
+    {
+        Assert.Throws<IOException>(() => new DataRun().Read([header, clusters, 1]));
+    }
+
+    [Fact]
+    public void ViewIndexValueCanFollowPaddingBeforeTheChildPointer()
+    {
+        byte[] entry =
+        [
+            0x18, 0, 3, 0, 0, 0, 0, 0, 0x28, 0, 2, 0, 1, 0, 0, 0,
+            0x12, 0x34, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0,
+            0x09, 0, 0, 0, 0x01, 0, 0, 0,
+        ];
+        var parsed = new IndexEntry(false);
+        Assert.Equal(entry.Length, parsed.Read(entry));
+        Assert.Equal([0x12, 0x34], parsed.KeyBuffer);
+        Assert.Equal([0xAA, 0xBB, 0xCC], parsed.DataBuffer);
+        Assert.Equal(0x100000009L, parsed.ChildrenVirtualCluster);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(255)]
+    [InlineData(131074)]
+    [InlineData(131072)]
+    public void UnusableUpCaseTableRefusesMount(int length)
+    {
+        using var image = VolumeWith("name", [1], out _);
+        EditRecord(image, 10, record =>
+        {
+            var data = (NonResidentAttributeRecord)record.GetAttribute(AttributeType.Data);
+            data.DataLength = length;
+            if (length == 131072)
+            {
+                var physical = data.DataRuns[0].RunOffset * Bpb(image).BytesPerCluster;
+                image.GetBuffer()[physical + 2 * 'a'] = (byte)'a';
+            }
+        });
+        var before = image.ToArray();
+        Assert.Throws<InvalidDataException>(() => Remount(image));
+        Assert.Throws<InvalidDataException>(() => NtfsTestVolume.RemountReadOnly(image));
+        Assert.Equal(before, image.ToArray());
+    }
+
+    [Fact]
     public void AShortUpperCaseTableStillComparesEveryCharacter()
     {
         using var image = VolumeWith("a", new byte[10], out _);
+        const string Name = "中文";
+        using (var fs = Remount(image))
+        {
+            fs.WriteAllBytes(Name, [1]);
+        }
         EditRecord(image, 10, record =>
         {
             var data = (NonResidentAttributeRecord)record.GetAttribute(AttributeType.Data);
@@ -439,12 +504,12 @@ public class CorruptVolumeTest
             data.DataLength = 1000;
         });
 
-        const string Name = "中文";
-        using var fs = Remount(image);
-        Assert.False(fs.FileExists(Name));
-        fs.WriteAllBytes(Name, [1]);
-        Assert.True(fs.FileExists(Name));
-        Assert.True(fs.FileExists("A"));
+        var before = image.ToArray();
+        Assert.Throws<InvalidDataException>(() => Remount(image));
+        using var reader = NtfsTestVolume.RemountReadOnly(image);
+        Assert.Equal([1], reader.ReadAllBytes(Name));
+        Assert.True(reader.FileExists("A"));
+        Assert.Equal(before, image.ToArray());
     }
 
     [Fact]

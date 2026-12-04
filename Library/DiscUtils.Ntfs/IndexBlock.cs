@@ -106,7 +106,7 @@ internal class IndexBlock : FixupRecordBase
         {
             Array.Clear(buffer, 0, bufferSize);
 
-            ToBytes(buffer);
+            ToBytes(buffer.AsSpan(0, bufferSize));
 
             var stream = _index.AllocationStream;
             stream.Position = _streamPosition;
@@ -124,6 +124,11 @@ internal class IndexBlock : FixupRecordBase
         // Skip FixupRecord fields...
         _logSequenceNumber = EndianUtilities.ToUInt64LittleEndian(buffer[0x08..]);
         _indexBlockVcn = EndianUtilities.ToUInt64LittleEndian(buffer[0x10..]);
+        var firstEntry = EndianUtilities.ToUInt32LittleEndian(buffer[FieldSize..]);
+        if (UpdateSequenceOffset + UpdateSequenceSize > FieldSize + (long)firstEntry)
+        {
+            throw new InvalidDataException("Index entries overlap the update sequence array");
+        }
         Node = new IndexNode(WriteToDisk, UpdateSequenceSize, _index, _isRoot, buffer[FieldSize..]);
     }
 

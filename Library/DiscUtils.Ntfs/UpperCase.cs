@@ -38,9 +38,18 @@ internal readonly struct UpperCase : IComparer<string>
     {
         using var s = file.OpenStream(AttributeType.Data, null, FileAccess.Read);
 
-        // Names index the table with any UTF-16 code unit. One that a short table lacks maps to itself.
+        if (s.Length < 2 * 0x7F || s.Length > 2 * 0x10000 || (s.Length & 1) != 0)
+        {
+            throw new InvalidDataException("Invalid length of $UpCase");
+        }
+        if (!file.Context.ReadOnly && s.Length != 2 * 0x10000)
+        {
+            throw new InvalidDataException("A short $UpCase table supports read-only inspection");
+        }
+
+        // A missing UTF-16 code unit compares by identity during read-only inspection.
         _table = new char[0x10000];
-        var stored = (int)Math.Min(s.Length / 2, _table.Length);
+        var stored = (int)(s.Length / 2);
 
         var bytes = MemoryMarshal.AsBytes(_table.AsSpan(0, stored));
 
@@ -51,6 +60,15 @@ internal readonly struct UpperCase : IComparer<string>
             for (var i = 0; i < stored; ++i)
             {
                 _table[i] = (char)EndianUtilities.ToUInt16LittleEndian(bytes[(i * 2)..]);
+            }
+        }
+
+        for (var i = 0x20; i < 0x7F; ++i)
+        {
+            var expected = i >= 'a' && i <= 'z' ? i - ('a' - 'A') : i;
+            if (_table[i] != expected)
+            {
+                throw new InvalidDataException("Invalid basic Latin mapping in $UpCase");
             }
         }
 
