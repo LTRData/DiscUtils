@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Use Git (including Git LFS when applicable), the .NET 10 and 11 SDKs, and PowerShell 7 for the package README check. CI uses Windows 2025, Ubuntu 24.04 and macOS 15. Consult [build-test.yml](.github/workflows/build-test.yml) for the exact current commands. The shared [library properties](Library/Directory.Build.props) target .NET Framework 4.6/4.8, .NET Standard 2.0/2.1 and .NET 8–11; individual projects may override these. Legacy runtime tests require an appropriate host/runtime. Native codec dependencies and optional mount integrations have additional platform requirements.
+Use Git (including Git LFS when applicable), the .NET 10 and 11 SDKs, and PowerShell 7 for the package README check. CI uses Windows 2025 x64, Ubuntu 24.04 x64 and macOS 15 ARM64. See the [Windows/Linux workflow](.github/workflows/build-test.yml) and [macOS workflow](.github/workflows/build-test-macos.yml). The shared [library properties](Library/Directory.Build.props) target .NET Framework 4.6/4.8, .NET Standard 2.0/2.1 and .NET 8–11; individual projects may override these. Legacy runtime tests require an appropriate host/runtime. Native codec dependencies and optional mount integrations have additional platform requirements.
 
 From the repository root:
 
@@ -15,7 +15,14 @@ pwsh -File tools/Verify-PackageReadmes.ps1
 
 ## Tests
 
-On Windows, CI runs the solution tests. For portable targeted verification:
+After the solution build and package check, CI runs each project against its own assembly in `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
+
+| Project | Windows | Linux and macOS |
+| --- | --- | --- |
+| LibraryTests, RegistrationTests | net46, net48, net10.0, net11.0 | net10.0, net11.0 |
+| SourceGeneratorTests | net11.0 | net11.0 |
+
+To reproduce a CI framework group after the Release build, use a fresh results directory, for example `pwsh -File tools/Invoke-CiTests.ps1 -Framework net10.0 -ResultsDirectory ./TestResults/local-run`. To verify its summary after running **all** frameworks for the host, pass `-Summary` with the same directory. For portable targeted verification:
 
 ```sh
 dotnet test Tests/LibraryTests/LibraryTests.csproj -c Release -f net10.0
@@ -24,6 +31,18 @@ dotnet test DiscUtils.slnx -c Release -f net11.0
 ```
 
 Use a test filter for focused regression work and then run affected broader suites. See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
+
+### GitHub Actions
+
+Both workflows validate PR updates and pushes to `LTRData.DiscUtils-initial`. Use a draft PR for automatic development-branch CI. Validate iteratively on your machine, then push related commits together. A newer revision cancels unfinished validation for the same PR or default branch. Each manual run has its own concurrency group. The tag-triggered package workflow has separate triggers.
+
+Framework steps run sequentially on each runner. Expand the project groups in the failed step or open the job summary for counts and durations. After a successful build, remaining groups and artifact uploads run even when an earlier project fails. Cancellation stops further work. Restore, build and each framework group have 15, 20 and 15 minutes respectively. VSTest allows 300 seconds for testhost connection and requests a mini dump after a five-minute hang. Dump availability depends on the collector, host and remaining job time. Modern runtimes support managed hang collection. On Windows the VSTest collector has a native minidump path for desktop testhosts. [VSTest options](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test-vstest) · [Collector implementation](https://github.com/microsoft/vstest/blob/main/src/Microsoft.TestPlatform.Extensions.BlameDataCollector/HangDumperFactory.cs)
+
+Download `test-results-<OS>-<arch>-<run>-<attempt>` for per-project TRX files (seven days). The diagnostic upload selects VSTest’s collector output and omits the TRX logger’s duplicate `In/` attachment copies. Available sequences, dumps and diagnostic logs are in `test-diagnostics-…` (two days). Manual dispatch can enable detailed VSTest logs. Use public test data only. Logs and memory dumps can contain paths, arguments and test data and are available to repository readers.
+
+Check runner assignment and step timestamps before retrying. A macOS job with no runner and no executed steps provides no test result. Retry only the affected job, at most twice more on the same revision for a confirmed provisioning failure, then report the run URL and remaining gap. Investigate test assertions and testhost failures using the TRX, step log and available diagnostics before retrying.
+
+In **Actions → CI macOS → Run workflow**, select a standard ARM64 (`macos-15`, `macos-26`) or Intel (`macos-15-intel`, `macos-26-intel`) image. Automatic jobs use `macos-15`. Treat each architecture as separate evidence. Manual dispatch becomes available once the workflow definition exists on the default branch.
 
 ### External reference fixtures
 
