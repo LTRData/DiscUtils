@@ -52,6 +52,15 @@ public class DataRun
         }
     }
 
+    /// <summary>
+    /// Decodes one mapping pair into this run.
+    /// </summary>
+    /// <param name="buffer">The mapping pairs, starting at the header byte of this pair.</param>
+    /// <returns>The number of bytes the pair occupies.</returns>
+    /// <remarks><see cref="RunOffset"/> is the signed distance from the previous run's start cluster. A pair without an
+    /// offset field describes a sparse run.</remarks>
+    /// <exception cref="IOException">A field is longer than eight bytes, the pair does not fit in
+    /// <paramref name="buffer"/>, or the cluster count is negative.</exception>
     public int Read(ReadOnlySpan<byte> buffer)
     {
         var runOffsetSize = (buffer[0] >> 4) & 0x0F;

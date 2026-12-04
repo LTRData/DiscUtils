@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using DiscUtils;
@@ -32,10 +31,9 @@ public class OnDiskInvariantTest
     private static FileNameNamespace[] Namespaces(NtfsFileSystem fs, string path)
     {
         var file = fs.GetFile(fs.GetDirectoryEntry(path)!.Value.Reference);
-        return file.GetStreams(AttributeType.FileName, null)
+        return [.. file.GetStreams(AttributeType.FileName, null)
             .Select(s => s.GetContent<FileNameRecord>().FileNameNamespace)
-            .OrderBy(n => (int)n)
-            .ToArray();
+            .OrderBy(n => (int)n)];
     }
 
     [Theory]
@@ -51,7 +49,7 @@ public class OnDiskInvariantTest
             cluster = fs.ClusterSize;
 
             // Twenty clusters and a few bytes: the last compression unit holds five stored clusters.
-            content = Pattern(checked((int)(20 * cluster + 100)));
+            content = Pattern(checked((int)((20 * cluster) + 100)));
             fs.WriteAllBytes("data", content);
             Assert.Equal(21 * cluster, DataRecord(fs, "data").AllocatedLength);
 
@@ -59,10 +57,8 @@ public class OnDiskInvariantTest
             Verify(fs);
         }
 
-        using (var reopened = new NtfsFileSystem(image))
-        {
-            Verify(reopened);
-        }
+        using var reopened = new NtfsFileSystem(image);
+        Verify(reopened);
 
         void Verify(NtfsFileSystem fs)
         {
@@ -99,7 +95,7 @@ public class OnDiskInvariantTest
         Assert.False(StoredAttributes(reopened, "copy").HasFlag(NtfsFileAttributes.ReparsePoint));
         Assert.False(reopened.GetAttributes("copy").HasFlag(FileAttributes.ReparsePoint));
         Assert.True(reopened.GetAttributes("copy").HasFlag(FileAttributes.Hidden));
-        Assert.Equal(new byte[] { 1, 2, 3 }, reopened.ReadAllBytes("copy"));
+        Assert.Equal([1, 2, 3], reopened.ReadAllBytes("copy"));
         Assert.True(StoredAttributes(reopened, "source").HasFlag(NtfsFileAttributes.ReparsePoint));
     }
 
@@ -169,11 +165,11 @@ public class OnDiskInvariantTest
         }
 
         using var reopened = new NtfsFileSystem(image);
-        Assert.Equal(new byte[] { 2 }, reopened.ReadAllBytes("OTHER.TXT"));
-        Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("a long file name.txt"));
+        Assert.Equal([2], reopened.ReadAllBytes("OTHER.TXT"));
+        Assert.Equal([1], reopened.ReadAllBytes("a long file name.txt"));
         Assert.Equal(1, reopened.GetHardLinkCount("OTHER.TXT"));
         Assert.Equal(
-            new[] { FileNameNamespace.Win32, FileNameNamespace.Dos },
+            [FileNameNamespace.Win32, FileNameNamespace.Dos],
             Namespaces(reopened, "a long file name.txt"));
     }
 
@@ -192,11 +188,11 @@ public class OnDiskInvariantTest
 
         using var reopened = new NtfsFileSystem(image);
         Assert.Equal(
-            new[] { FileNameNamespace.Win32, FileNameNamespace.Dos },
+            [FileNameNamespace.Win32, FileNameNamespace.Dos],
             Namespaces(reopened, "a long file name.txt"));
         Assert.Equal("NEW.TXT", reopened.GetShortName("a long file name.txt"));
         Assert.False(reopened.FileExists(oldShortName));
-        Assert.Equal(new byte[] { 1 }, reopened.ReadAllBytes("NEW.TXT"));
+        Assert.Equal([1], reopened.ReadAllBytes("NEW.TXT"));
         Assert.Equal(new[] { "a long file name.txt" }, reopened.GetFiles("").Select(Path.GetFileName).ToArray());
     }
 
@@ -230,11 +226,11 @@ public class OnDiskInvariantTest
 
         void Verify(NtfsFileSystem fs)
         {
-            Assert.Equal(new byte[] { 1, 2 }, fs.ReadAllBytes("new"));
+            Assert.Equal([1, 2], fs.ReadAllBytes("new"));
             Assert.Equal(1, fs.GetHardLinkCount("new"));
             if (replaced)
             {
-                Assert.Equal(new byte[] { 9, 9 }, fs.ReadAllBytes("old"));
+                Assert.Equal([9, 9], fs.ReadAllBytes("old"));
                 Assert.NotEqual(fs.GetFileId("new"), fs.GetFileId("old"));
             }
             else
@@ -249,14 +245,14 @@ public class OnDiskInvariantTest
     [Fact]
     public void EmptyExtentEndsBeforeItStarts()
     {
-        var first = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0, new List<DataRun>());
+        var first = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 0, []);
         Assert.Equal(-1, first.LastVcn);
 
-        var later = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 16, new List<DataRun>());
+        var later = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 16, []);
         Assert.Equal(15, later.LastVcn);
 
         var mapped = new NonResidentAttributeRecord(AttributeType.Data, null, 0, AttributeFlags.None, 16,
-            new List<DataRun> { new(100, 3, false), new(0, 5, true) });
+            [new(100, 3, false), new(0, 5, true)]);
         Assert.Equal(23, mapped.LastVcn);
     }
 

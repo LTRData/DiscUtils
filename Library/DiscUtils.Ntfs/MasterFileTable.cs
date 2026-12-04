@@ -291,9 +291,9 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 return null;
             }
 
-            var available = (mapped.Count - (vcn - mapped.Vcn)) * BytesPerCluster - inCluster;
+            var available = ((mapped.Count - (vcn - mapped.Vcn)) * BytesPerCluster) - inCluster;
             var count = (int)Math.Min(RecordSize - done, available);
-            _rawStream.Position = (mapped.Lcn + (vcn - mapped.Vcn)) * BytesPerCluster + inCluster;
+            _rawStream.Position = ((mapped.Lcn + (vcn - mapped.Vcn)) * BytesPerCluster) + inCluster;
             _rawStream.ReadExactly(buffer, done, count);
             done += count;
         }

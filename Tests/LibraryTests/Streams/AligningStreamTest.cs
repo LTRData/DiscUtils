@@ -15,7 +15,7 @@ public class AligningStreamTest
     private const int Block = 4096;
 
     /// <summary>A wrapped stream that refuses reads not aligned to whole blocks, as WofStream does.</summary>
-    private sealed class BlockOnlyStream(byte[] data) : WrappingStream(SparseStream.FromStream(new MemoryStream(data, writable: false), Ownership.Dispose), Ownership.Dispose)
+    private sealed class BlockOnlyStream(byte[] data) : WrappingStream(FromStream(new MemoryStream(data, writable: false), Ownership.Dispose), Ownership.Dispose)
     {
         private void Check(int count)
         {

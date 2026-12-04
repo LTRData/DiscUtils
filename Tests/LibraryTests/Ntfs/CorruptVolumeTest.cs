@@ -4,7 +4,6 @@ using System.IO;
 using System.Linq;
 using DiscUtils;
 using DiscUtils.Ntfs;
-using Xunit;
 using File = DiscUtils.Ntfs.File;
 
 namespace LibraryTests.Ntfs;
@@ -25,7 +24,7 @@ public class CorruptVolumeTest
     {
         var bpb = Bpb(image);
         return image.GetBuffer().AsSpan(
-            checked((int)(bpb.MftCluster * bpb.BytesPerCluster + index * bpb.MftRecordSize)), bpb.MftRecordSize);
+            checked((int)((bpb.MftCluster * bpb.BytesPerCluster) + (index * bpb.MftRecordSize))), bpb.MftRecordSize);
     }
 
     private static FileRecord ParseRecord(MemoryStream image, long index)
@@ -245,7 +244,7 @@ public class CorruptVolumeTest
         int array = U16(block.AsSpan(4));
         for (var i = 1; i < U16(block.AsSpan(6)); i++)
         {
-            block.AsSpan(array + 2 * i, 2).CopyTo(block.AsSpan(i * Sector - 2));
+            block.AsSpan(array + (2 * i), 2).CopyTo(block.AsSpan((i * Sector) - 2));
         }
 
         return block;
@@ -256,8 +255,8 @@ public class CorruptVolumeTest
         int array = U16(block.AsSpan(4));
         for (var i = 1; i < U16(block.AsSpan(6)); i++)
         {
-            block.AsSpan(i * Sector - 2, 2).CopyTo(block.AsSpan(array + 2 * i));
-            block.AsSpan(array, 2).CopyTo(block.AsSpan(i * Sector - 2));
+            block.AsSpan((i * Sector) - 2, 2).CopyTo(block.AsSpan(array + (2 * i)));
+            block.AsSpan(array, 2).CopyTo(block.AsSpan((i * Sector) - 2));
         }
 
         allocation.Position = position;
@@ -277,7 +276,7 @@ public class CorruptVolumeTest
             fs.WriteAllBytes($@"d\a-file-with-quite-a-long-name-{i:D5}.txt", []);
         }
 
-        File directory = fs.GetFile(fs.GetDirectoryEntry("d")!.Value.Reference);
+        var directory = fs.GetFile(fs.GetDirectoryEntry("d")!.Value.Reference);
         var root = directory.GetStream(AttributeType.IndexRoot, "$I30")!.Value.GetContent<IndexRoot>();
         byte[] rootBytes;
         using (var stream = directory.OpenStream(AttributeType.IndexRoot, "$I30", FileAccess.Read))
@@ -485,7 +484,7 @@ public class CorruptVolumeTest
 
         // Clear the record's bit in $MFT:$BITMAP, as a bitmap that lags behind the records has it.
         var bitmap = (NonResidentAttributeRecord)ParseRecord(image, 0).GetAttribute(AttributeType.Bitmap);
-        var position = bitmap.DataRuns[0].RunOffset * Bpb(image).BytesPerCluster + index / 8;
+        var position = (bitmap.DataRuns[0].RunOffset * Bpb(image).BytesPerCluster) + (index / 8);
         image.GetBuffer()[position] &= (byte)~(1 << (int)(index % 8));
 
         using (var fs = Remount(image))
@@ -581,7 +580,7 @@ public class CorruptVolumeTest
         var data = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Data, null);
 
         // The cluster after the one that holds the freed record starts the second piece.
-        var split = hole * bpb.MftRecordSize / bpb.BytesPerCluster + 1;
+        var split = (hole * bpb.MftRecordSize / bpb.BytesPerCluster) + 1;
         Assert.True(far * bpb.MftRecordSize >= split * bpb.BytesPerCluster);
 
         var firstRuns = new System.Collections.Generic.List<DataRun>();
@@ -612,7 +611,7 @@ public class CorruptVolumeTest
         {
             // Both records written here lie in the first run.
             Assert.True((index + 1) * bpb.MftRecordSize <= firstRuns[0].RunLength * bpb.BytesPerCluster);
-            return firstRuns[0].RunOffset * bpb.BytesPerCluster + index * bpb.MftRecordSize;
+            return (firstRuns[0].RunOffset * bpb.BytesPerCluster) + (index * bpb.MftRecordSize);
         }
 
         var firstPiece = new NonResidentAttributeRecord(AttributeType.Data, null, data.AttributeId, data.Flags, 0, firstRuns)
@@ -658,7 +657,7 @@ public class CorruptVolumeTest
 
         // The record that carries the second piece is in use.
         var bitmap = (NonResidentAttributeRecord)mft.GetAttribute(AttributeType.Bitmap, null);
-        image.GetBuffer()[checked((int)(bitmap.DataRuns[0].RunOffset * bpb.BytesPerCluster + hole / 8))] |= (byte)(1 << (int)(hole % 8));
+        image.GetBuffer()[checked((int)((bitmap.DataRuns[0].RunOffset * bpb.BytesPerCluster) + (hole / 8)))] |= (byte)(1 << (int)(hole % 8));
         return image;
     }
 

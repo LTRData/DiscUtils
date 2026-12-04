@@ -470,7 +470,11 @@ internal class ClusterBitmap : IDisposable
         {
             for (var i = 0; i < reservation.Count; i++)
             {
-                if (reservation.ReturnHeld(i)) continue;
+                if (reservation.ReturnHeld(i))
+                {
+                    continue;
+                }
+
                 while (reservation.Ranges[i].Count != 0)
                 {
                     var range = reservation.Ranges[i];
@@ -494,7 +498,11 @@ internal class ClusterBitmap : IDisposable
         {
             for (var i = 0; i < reservation.Count; i++)
             {
-                if (reservation.ReturnHeld(i)) continue;
+                if (reservation.ReturnHeld(i))
+                {
+                    continue;
+                }
+
                 while (reservation.Ranges[i].Count != 0)
                 {
                     var range = reservation.Ranges[i];

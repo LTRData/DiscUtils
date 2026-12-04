@@ -162,7 +162,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
 
         if (nameLength != 0x00)
         {
-            if (nameOffset + nameLength * 2 > length)
+            if (nameOffset + (nameLength * 2) > length)
             {
                 throw new IOException("Corrupt attribute, name outside of attribute");
             }

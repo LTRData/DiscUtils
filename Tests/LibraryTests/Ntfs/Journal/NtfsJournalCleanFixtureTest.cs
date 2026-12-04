@@ -2,7 +2,6 @@ using System.IO;
 using System.Linq;
 using DiscUtils.Ntfs;
 using DiscUtils.Ntfs.Journal;
-using Xunit;
 
 namespace LibraryTests.Ntfs.Journal;
 

@@ -28,7 +28,7 @@ public class DeferredClusterReleaseTest
         fs.GetFile(fs.GetDirectoryEntry(path)!.Value.Reference).GetAttribute(AttributeType.Data, null);
 
     private static long[] Mapped(NtfsFileSystem fs, string path) =>
-        Data(fs, path).GetClusters().SelectMany(r => Enumerable.Range(0, (int)r.Count).Select(i => r.Offset + i)).ToArray();
+        [.. Data(fs, path).GetClusters().SelectMany(r => Enumerable.Range(0, (int)r.Count).Select(i => r.Offset + i))];
 
     /// <summary>
     /// Every cluster mapped by an in-use file record is allocated, and no cluster is mapped by records of two files.
@@ -44,7 +44,7 @@ public class DeferredClusterReleaseTest
                 continue;
             }
 
-            long owner = record.BaseFile.Value == 0 ? record.MasterFileTableIndex : record.BaseFile.MftIndex;
+            var owner = record.BaseFile.Value == 0 ? record.MasterFileTableIndex : record.BaseFile.MftIndex;
             foreach (var range in record.Attributes.SelectMany(a => a.GetClusters()))
             {
                 for (var lcn = range.Offset; lcn < range.Offset + range.Count; ++lcn)
@@ -182,10 +182,10 @@ public class DeferredClusterReleaseTest
         a.Flush();
 
         Assert.True(v.BitmapWrites > 0);
-        Assert.Equal(used - 28 * Cluster, v.Fs.UsedSpace);
+        Assert.Equal(used - (28 * Cluster), v.Fs.UsedSpace);
         AssertConsistent(v.Image);
         using var after = v.Snapshot();
-        Assert.Equal(used - 28 * Cluster, after.UsedSpace);
+        Assert.Equal(used - (28 * Cluster), after.UsedSpace);
         Assert.Equal(content.Take(4 * Cluster), after.ReadAllBytes("a"));
     }
 
@@ -258,11 +258,11 @@ public class DeferredClusterReleaseTest
         Assert.Equal(used, v.Fs.UsedSpace);
         a.Flush();
 
-        Assert.Equal(used - 20 * Cluster, v.Fs.UsedSpace);
+        Assert.Equal(used - (20 * Cluster), v.Fs.UsedSpace);
         Assert.Single(Data(v.Fs, "a").GetClusters());
         AssertConsistent(v.Image);
         using var snapshot = v.Snapshot();
-        Assert.Equal(used - 20 * Cluster, snapshot.UsedSpace);
+        Assert.Equal(used - (20 * Cluster), snapshot.UsedSpace);
         Assert.Equal(tail, snapshot.ReadAllBytes("a").Skip(8 * Cluster));
     }
 
@@ -357,10 +357,10 @@ public class DeferredClusterReleaseTest
 
         a.Flush();
 
-        Assert.Equal(used - 16 * Cluster, v.Fs.UsedSpace);
+        Assert.Equal(used - (16 * Cluster), v.Fs.UsedSpace);
         AssertConsistent(v.Image);
         using var snapshot = v.Snapshot();
-        Assert.Equal(used - 16 * Cluster, snapshot.UsedSpace);
+        Assert.Equal(used - (16 * Cluster), snapshot.UsedSpace);
         Assert.Equal(new byte[16 * Cluster], snapshot.ReadAllBytes("a"));
     }
 
@@ -460,7 +460,7 @@ public class DeferredClusterReleaseTest
                 using (var b = v.Fs.OpenFile("b", FileMode.Open, FileAccess.ReadWrite))
                 {
                     // The extension record is reset as the truncation passes it, before the base record is rewritten.
-                    b.SetLength(20 * Cluster - 1);
+                    b.SetLength((20 * Cluster) - 1);
                     Assert.Single(Data(v.Fs, "b").Records);
                 }
 
@@ -484,15 +484,15 @@ public class DeferredClusterReleaseTest
         for (var k = 0; k <= 2 * late; k += 2)
         {
             held.Add(10 * k, 5);
-            held.Add(10 * k + 5, 5);
+            held.Add((10 * k) + 5, 5);
         }
 
-        for (var k = 2 * late - 1; k > 0; k -= 2)
+        for (var k = (2 * late) - 1; k > 0; k -= 2)
         {
             held.Add(10 * k, 10);
         }
 
-        Assert.Equal(new Range<long, long>(0, 10 * (2 * late + 1)), held.Next);
+        Assert.Equal(new Range<long, long>(0, 10 * ((2 * late) + 1)), held.Next);
 
         // A range that starts at the preferred cluster is taken before the highest one.
         held.Add(100_000, 7);
@@ -503,7 +503,7 @@ public class DeferredClusterReleaseTest
         Assert.Equal(new Range<long, long>(100_000, 7), taken);
         Assert.Equal(new Range<long, long>(50_004, 5), held.Next);
         held.RemoveNextPrefix(5);
-        held.RemoveNextPrefix(10 * (2 * late + 1));
+        held.RemoveNextPrefix(10 * ((2 * late) + 1));
         Assert.True(held.IsEmpty);
         Assert.False(held.TryTake(1, -1, out _));
     }

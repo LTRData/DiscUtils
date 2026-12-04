@@ -27,7 +27,10 @@ internal sealed class ClusterReservation
     internal void AddHeld(File owner, Range<long, long> range)
     {
         if (_ranges.Count != HeldRanges)
+        {
             throw new InvalidOperationException("Held clusters precede bitmap reservations");
+        }
+
         _heldOwner = owner;
         _ranges.Add(range);
         ++HeldRanges;
@@ -37,13 +40,18 @@ internal sealed class ClusterReservation
     // Compensation hands a held range back to its file. Clearing its bit could free storage a record still maps.
     internal bool ReturnHeld(int i)
     {
-        if (i >= HeldRanges) return false;
+        if (i >= HeldRanges)
+        {
+            return false;
+        }
+
         var range = _ranges[i];
         if (range.Count != 0)
         {
             _heldOwner.ReturnHeldClusters(range);
             _ranges[i] = new Range<long, long>(range.Offset + range.Count, 0);
         }
+
         return true;
     }
 

@@ -107,10 +107,10 @@ internal abstract class FixupRecordBase
         // One array entry protects each 512 bytes of the structure, whatever the sector size of the volume.
         // A shorter array would leave sectors unverified, with their sequence number still in place of data.
         var minimumOffset = diskMagic switch { "FILE" => 0x2A, "INDX" => 0x28, _ => 0x08 };
-        if (UpdateSequenceCount != buffer.Length / Sizes.Sector + 1 ||
+        if (UpdateSequenceCount != (buffer.Length / Sizes.Sector) + 1 ||
             UpdateSequenceOffset < minimumOffset || (UpdateSequenceOffset & 1) != 0 ||
             UpdateSequenceOffset >= Sizes.Sector ||
-            UpdateSequenceOffset + 2 * UpdateSequenceCount > buffer.Length)
+            UpdateSequenceOffset + (2 * UpdateSequenceCount) > buffer.Length)
         {
             throw new IOException("Corrupt file system record found: invalid update sequence array");
         }

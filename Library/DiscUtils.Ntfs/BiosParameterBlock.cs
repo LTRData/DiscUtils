@@ -249,7 +249,7 @@ internal class BiosParameterBlock
             return false;
         }
 
-        // The driver multiplies, divides and allocates with these sizes. A sector is 512 to 4096 bytes, a cluster
+        // Windows multiplies, divides and allocates with these sizes. A sector is 512 to 4096 bytes, a cluster
         // a power of two of sectors up to 2 MiB, and a FILE record or index buffer a power of two of bytes.
         if (BytesPerSector is not (512 or 1024 or 2048 or 4096) || !IsPowerOfTwo(SectorsPerCluster)
             || (long)BytesPerSector * SectorsPerCluster > 2 * Sizes.OneMiB

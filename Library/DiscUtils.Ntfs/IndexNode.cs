@@ -534,7 +534,7 @@ internal class IndexNode
             _index.EnterNode();
             try
             {
-                return _index.GetSubBlock(_entries[_entries.Count - 1]).Node.FindLargestLeaf();
+                return _index.GetSubBlock(_entries[^1]).Node.FindLargestLeaf();
             }
             finally
             {

@@ -75,7 +75,7 @@ internal sealed class HeldClusters
         get
         {
             Order();
-            return _ranges[_ranges.Count - 1];
+            return _ranges[^1];
         }
     }
 
@@ -151,7 +151,7 @@ internal sealed class HeldClusters
         int low = 0, high = _ranges.Count;
         while (low < high)
         {
-            var middle = low + (high - low) / 2;
+            var middle = low + ((high - low) / 2);
             if (_ranges[middle].Offset <= lcn)
             {
                 low = middle + 1;
