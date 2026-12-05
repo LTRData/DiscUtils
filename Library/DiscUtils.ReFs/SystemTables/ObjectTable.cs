@@ -108,7 +108,7 @@ internal sealed class ObjectTable(TreeReader tree, PageRef root)
     {
         _validated.GetValue(page, static current =>
         {
-            NodeView node = current.Node;
+            NodeView node = current.GetNode();
             int keys = node.IsLeaf ? node.Count : Math.Max(0, node.Count - 1);
             ReadOnlySpan<byte> previous = default;
 

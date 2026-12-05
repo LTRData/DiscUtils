@@ -117,9 +117,9 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
 
         var page = pages.Read(ownRoot);
 
-        while (!page.Node.IsLeaf)
+        while (!page.GetNode().IsLeaf)
         {
-            var branch = page.Node;
+            var branch = page.GetNode();
 
             if (branch.Count == 0)
             {
@@ -129,7 +129,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
             page = pages.ReadChild(new PageRef(branch[0].Value), branch.Height);
         }
 
-        var node = page.Node;
+        var node = page.GetNode();
 
         for (var i = 0; i < node.Count; i++)
         {
@@ -358,7 +358,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
     private List<ReFsEntry> ParseLeaf(ulong directoryObjectId, MetadataPage page, CancellationToken cancellationToken)
     {
         List<ReFsEntry> result = [];
-        var node = page.Node;
+        var node = page.GetNode();
 
         for (var i = 0; i < node.Count; i++)
         {

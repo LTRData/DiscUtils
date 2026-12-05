@@ -57,7 +57,7 @@ internal sealed class TreeReader(PageReader pages)
     {
         cancellationToken.ThrowIfCancellationRequested();
         validatePage?.Invoke(page);
-        NodeView node = page.Node;
+        NodeView node = page.GetNode();
         if (node.Count == 0)
         {
             return false;
