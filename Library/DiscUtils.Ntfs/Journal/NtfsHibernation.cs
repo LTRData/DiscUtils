@@ -61,7 +61,7 @@ internal static class NtfsHibernation
 
             using var mft = new MasterFileTable(context);
             context.Mft = mft;
-            mft.Initialize(new File(context, ReadMftBootstrap(readOnly, layout, allowMftMirror)));
+            mft.Initialize(new File(context, mft.StartBootstrap(ReadMftBootstrap(readOnly, layout, allowMftMirror))));
             var root = ReadRootDirectory(context);
             var entry = root.GetEntryByName(FileName, requireUnique: true);
             if (entry == null)

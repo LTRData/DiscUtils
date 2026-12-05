@@ -166,7 +166,7 @@ internal class DiskStream : SparseStream
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
 
-        return _session.Read(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), buffer[..maxToRead]);
+        return _session.ReadBlocks(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), _blockSize, buffer[..maxToRead]);
     }
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -192,7 +192,7 @@ internal class DiskStream : SparseStream
         var firstBlock = _position / _blockSize;
         var lastBlock = MathUtilities.Ceil(_position + maxToRead, _blockSize);
 
-        return _session.ReadAsync(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), buffer[..maxToRead], cancellationToken);
+        return _session.ReadBlocksAsync(_lun, firstBlock, checked((int)(lastBlock - firstBlock)), _blockSize, buffer[..maxToRead], cancellationToken);
     }
 
     public override long Seek(long offset, SeekOrigin origin)
@@ -224,6 +224,12 @@ internal class DiskStream : SparseStream
     public override void Write(byte[] buffer, int offset, int count)
         => Write(buffer.AsSpan(offset, count));
 
+    /// <summary>
+    /// Writes whole blocks at the position, in as many WRITE commands as it takes, each of which the target must
+    /// complete in full (<see cref="Session.Write"/>).
+    /// </summary>
+    /// <remarks>If a command fails, the commands before it have written their blocks, and this stream's position has
+    /// moved past them; a caller through <see cref="Disk.Content"/> sees the position its own write started at.</remarks>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         if (!CanWrite)
@@ -268,6 +274,10 @@ internal class DiskStream : SparseStream
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+    /// <summary>
+    /// Writes whole blocks at the position, as <see cref="Write(ReadOnlySpan{byte})"/>.
+    /// </summary>
+    /// <remarks>As for <see cref="Write(ReadOnlySpan{byte})"/>.</remarks>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         if (!CanWrite)

@@ -214,6 +214,18 @@ public partial class NtfsJournalEdgeCaseTest
         }
     }
 
+    [Fact]
+    public void CleanRestartPagesMustAgreeOnTheActiveCheckpoint()
+    {
+        using var volume = Volume();
+        var writer = new TestJournalWriter(volume);
+        var checkpoint = writer.Checkpoint(Attributes);
+        writer.Finish(checkpoint, clean: true);
+        var conflict = writer.RestartPage(0, 0, clean: true, writer.LastLsn);
+        writer.Storage.Write(0, conflict, 0, conflict.Length);
+        AssertReplayRefused(volume, "disagree about the checkpoint");
+    }
+
     [Theory]
     [InlineData(true, "disagree about recovery at the same LSN")]
     [InlineData(false, "disagree about the checkpoint at the same LSN")]

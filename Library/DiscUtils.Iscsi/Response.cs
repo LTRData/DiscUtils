@@ -34,6 +34,18 @@ internal class Response : BaseResponse
     public byte ResponseCode;
     public ScsiStatus Status;
 
+    /// <summary>The O bit: the target had more data than the Expected Data Transfer Length (RFC 7143 11.4.1).</summary>
+    public bool ResidualOverflow;
+
+    /// <summary>The U bit: the target transferred less than the Expected Data Transfer Length (RFC 7143 11.4.1).</summary>
+    public bool ResidualUnderflow;
+
+    /// <summary>The o bit, for the read part of a bidirectional command (RFC 7143 11.4.1).</summary>
+    public bool BidiReadResidualOverflow;
+
+    /// <summary>The u bit, for the read part of a bidirectional command (RFC 7143 11.4.1).</summary>
+    public bool BidiReadResidualUnderflow;
+
     public override void Parse(ProtocolDataUnit pdu)
     {
         Parse(pdu.HeaderData);
@@ -49,6 +61,10 @@ internal class Response : BaseResponse
             throw new InvalidProtocolException($"Invalid opcode in response, expected {OpCode.ScsiResponse} was {Header.OpCode}");
         }
 
+        BidiReadResidualOverflow = (headerData[1] & 0x10) != 0;
+        BidiReadResidualUnderflow = (headerData[1] & 0x08) != 0;
+        ResidualOverflow = (headerData[1] & 0x04) != 0;
+        ResidualUnderflow = (headerData[1] & 0x02) != 0;
         ResponseCode = headerData[2];
         StatusPresent = true;
         Status = (ScsiStatus)headerData[3];

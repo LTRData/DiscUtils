@@ -394,6 +394,106 @@ public class NtfsJournalReplayDetailTest
         }
     }
 
+    [Theory]
+    [InlineData(0x0001000000000006L, "$X", false, true)]
+    [InlineData(0x0001000000000007L, "$X", false, false)]
+    [InlineData(0x0001000000000006L, "$Y", false, false)]
+    [InlineData(6L, "$X", false, false)]
+    [InlineData(0x0001000000000007L, "$Y", true, true)]
+    public void ReopeningAttributeHandleHonorsOutstandingWork(long reference, string name, bool retire, bool supported)
+    {
+        foreach (var version in new uint[] { 0, 1 })
+        {
+            var data = (ushort)(version == 0 ? 0x18 + 0x2C : Data);
+            using var volume = Volume(files: 5);
+            var lcn = FreeCluster(volume);
+            var before = ReadRaw(volume, lcn * 4096, 4096);
+            var logged = Enumerable.Repeat((byte)0x5C, 4096).ToArray();
+
+            // The checkpoint lists a page of the attribute that then had this handle as dirty.
+            var writer = new TestJournalWriter(volume);
+            var change = writer.Append(RawWrite(lcn, logged, before, attribute: data));
+            var restart = writer.Checkpoint(
+                [(Mft, 0x80, 0x0001000000000000UL, 0, ""), (data, 0x80, 0x0001000000000006UL, 0, "$X")],
+                [(data, lcn, change, [lcn])],
+                ntfsVersion: version);
+
+            if (retire)
+            {
+                var range = new byte[16];
+                EndianUtilities.WriteBytesLittleEndian((ulong)lcn, range, 0);
+                EndianUtilities.WriteBytesLittleEndian(1UL, range, 8);
+                writer.Append(new TestLogRecord { Redo = NtfsLogOperation.DeleteDirtyClusters,
+                    Undo = NtfsLogOperation.Noop, TransactionId = Tx, RedoData = range });
+            }
+            writer.Append(new TestLogRecord
+            {
+                Redo = NtfsLogOperation.OpenNonresidentAttribute,
+                Undo = NtfsLogOperation.Noop,
+                TransactionId = Tx,
+                RedoData = TestJournalWriter.OpenAttributeEntryBytes(0x80, (ulong)reference, 0, version),
+                UndoData = Encoding.Unicode.GetBytes(name),
+                TargetAttribute = data,
+            });
+            var other = lcn - 1;
+            var newBytes = new byte[] { 0xC4, 0xBA, 0x19 };
+            writer.Append(RawWrite(other, newBytes, ReadRaw(volume, other * 4096, newBytes.Length), attribute: data));
+            writer.Append(Forget());
+            writer.Finish(restart, oldestLsn: change);
+
+            if (supported)
+            {
+                NtfsJournal.Replay(volume);
+                Assert.Equal(retire ? before : logged, ReadRaw(volume, lcn * 4096, 4096));
+                Assert.Equal(newBytes, ReadRaw(volume, other * 4096, newBytes.Length));
+            }
+            else
+            {
+                AssertRefused(volume, "unresolved binding");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UndoAcrossReopenRequiresTheOriginalBinding(bool sameOwner)
+    {
+        using var volume = Volume(files: 5);
+        var lcn = FreeCluster(volume);
+        var writer = new TestJournalWriter(volume);
+        var restart = writer.Checkpoint(Attributes);
+        var undo = new byte[] { 0x31, 0x32 };
+        var first = writer.Append(RawWrite(lcn, [0xAB, 0xCD], undo));
+        var range = new byte[16];
+        if (!sameOwner)
+        {
+            EndianUtilities.WriteBytesLittleEndian((ulong)lcn, range, 0);
+            EndianUtilities.WriteBytesLittleEndian(1UL, range, 8);
+            writer.Append(new TestLogRecord { Redo = NtfsLogOperation.DeleteDirtyClusters,
+                Undo = NtfsLogOperation.Noop, TransactionId = Tx, RedoData = range, UndoNextLsn = first });
+        }
+        var original = Attributes.Single(a => a.Item1 == Data);
+        writer.Append(new TestLogRecord
+        {
+            Redo = NtfsLogOperation.OpenNonresidentAttribute, Undo = NtfsLogOperation.Noop,
+            TransactionId = Tx, UndoNextLsn = first, TargetAttribute = Data,
+            RedoData = TestJournalWriter.OpenAttributeEntryBytes(original.Item2, sameOwner ? original.Item3 : original.Item3 + 1, original.Item4, 1),
+            UndoData = Encoding.Unicode.GetBytes(original.Item5),
+        });
+        writer.Finish(restart);
+        if (sameOwner)
+        {
+            NtfsJournal.ReplayInMemory(volume, out var overlay);
+            using var recovered = overlay;
+            Assert.Equal(undo, ReadRaw(recovered, lcn * 4096, undo.Length));
+        }
+        else
+        {
+            AssertRefused(volume, "earlier attribute binding");
+        }
+    }
+
     [Fact]
     public void BitmapOperations_SetAndClearRanges_AndAnEmptyRangeChangesNothing()
     {

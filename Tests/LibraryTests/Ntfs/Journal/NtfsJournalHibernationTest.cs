@@ -208,7 +208,7 @@ public partial class NtfsJournalEdgeCaseTest
         }
 
         WriteRecoverableJournal(volume);
-        AssertReplayRefused(volume, "directory index node has no end entry");
+        AssertReplayRefused(volume, "index node has no end entry");
     }
 
     [Fact]

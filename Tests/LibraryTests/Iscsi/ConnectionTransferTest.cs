@@ -136,7 +136,9 @@ public sealed class ConnectionTransferTest : IDisposable
         {
             if (!immediateData)
             {
-                Assert.Equal("No", target.InitiatorAnswers["ImmediateData"]);
+                // AND with No: the proposal decides, and DiscUtils gives the optional answer no (RFC 7143 6.2.2).
+                Assert.False(target.InitiatorAnswers.ContainsKey("ImmediateData"));
+                Assert.False(session.ImmediateData);
             }
 
             var r2tLength = pdusPerR2T * targetMaxRecvDataSegmentLength;
@@ -380,7 +382,8 @@ public sealed class ConnectionTransferTest : IDisposable
         /// <summary>Belongs to another task.</summary>
         OtherTaskTag,
 
-        /// <summary>Data-In PDUs without data or status, without end.</summary>
+        /// <summary>Data-In PDUs without data or status, without end. Legal one by one (11.7.7); DiscUtils gives up after
+        /// 16 in a row, a resource-protection policy, so the error is not a protocol error.</summary>
         EmptyWithoutEnd,
 
         /// <summary>Data for a write.</summary>
@@ -400,7 +403,7 @@ public sealed class ConnectionTransferTest : IDisposable
     [InlineData(false, BadDataIn.StatusWithoutFinal, "S bit but not the F bit")]
     [InlineData(false, BadDataIn.ErrorStatus, "status CheckCondition in a Data-In")]
     [InlineData(false, BadDataIn.OtherTaskTag, "Initiator Task Tag")]
-    [InlineData(false, BadDataIn.EmptyWithoutEnd, "without data or status")]
+    [InlineData(false, BadDataIn.EmptyWithoutEnd, "a DiscUtils limit")]
     [InlineData(false, BadDataIn.ForAWrite, "does not read data")]
     [InlineData(true, BadDataIn.DataSNGap, "DataSN mismatch: received 1, expected 0")]
     [InlineData(true, BadDataIn.OffsetGap, "buffer offset 512, expected 0")]
@@ -409,7 +412,7 @@ public sealed class ConnectionTransferTest : IDisposable
     [InlineData(true, BadDataIn.StatusWithoutFinal, "S bit but not the F bit")]
     [InlineData(true, BadDataIn.ErrorStatus, "status CheckCondition in a Data-In")]
     [InlineData(true, BadDataIn.OtherTaskTag, "Initiator Task Tag")]
-    [InlineData(true, BadDataIn.EmptyWithoutEnd, "without data or status")]
+    [InlineData(true, BadDataIn.EmptyWithoutEnd, "a DiscUtils limit")]
     [InlineData(true, BadDataIn.ForAWrite, "does not read data")]
     public async Task InvalidDataInFaultsTheConnection(bool useAsync, BadDataIn bad, string reason)
     {
@@ -481,7 +484,8 @@ public sealed class ConnectionTransferTest : IDisposable
                 ? Write(session, useAsync, 0, data.AsSpan(0, BlockSize).ToArray())
                 : Read(session, useAsync, 0, length / BlockSize, new byte[length]);
             await Bounded(server);
-            var error = await Assert.ThrowsAsync<InvalidProtocolException>(() => Bounded(transfer));
+            var error = await Assert.ThrowsAnyAsync<IscsiException>(() => Bounded(transfer));
+            Assert.Equal(bad == BadDataIn.EmptyWithoutEnd ? typeof(IscsiException) : typeof(InvalidProtocolException), error.GetType());
             Assert.Contains(reason, error.Message);
             AssertFaulted(session);
         }
@@ -632,31 +636,33 @@ public sealed class ConnectionTransferTest : IDisposable
     }
 
     /// <summary>
-    /// GOOD status before all the data of a write was asked for means only part of it was written (a residual
-    /// underflow, 11.4.5): that is an error, not a short count a caller writing whole blocks would misplace the rest
-    /// after. The target has ended the command, so the connection stays usable.
+    /// GOOD status before all the data of a block write was asked for means only part of it was written, whether the
+    /// target reports the residual underflow RFC 7143 requires for it (11.4.5.2) or not: an error, not a short count a
+    /// caller writing whole blocks would misplace the rest after. The target has ended the command, so the connection
+    /// stays usable. (Residuals as such are covered by <see cref="CommandCompletionTest"/>.)
     /// </summary>
     [Theory]
-    [InlineData(false, 0)]
-    [InlineData(false, 1)]
-    [InlineData(true, 0)]
-    [InlineData(true, 1)]
-    public async Task WriteEndedEarlyWithGoodStatusIsAnError(bool useAsync, int r2tsBeforeTheStatus)
+    [InlineData(false, 0, true)]
+    [InlineData(false, 1, false)]
+    [InlineData(true, 0, false)]
+    [InlineData(true, 1, true)]
+    public async Task WriteEndedEarlyWithGoodStatusIsAnError(bool useAsync, int r2tsBeforeTheStatus, bool withUnderflow)
     {
         using var target = FakeTarget.Start();
         var session = target.Login(new FakeTargetSettings { MaxRecvDataSegmentLength = 4096 });
         try
         {
             var data = Pattern(16 * 1024);
+            var received = 4096 * (1 + r2tsBeforeTheStatus);
             var server = target.Run(() =>
             {
                 var command = target.ReadCommand();
-                target.ReceiveWriteData(command, r2tLength: 4096, stopAfter: command.ImmediateData.Length + (r2tsBeforeTheStatus * 4096), respond: false);
-                target.Respond(command.Header, 0x21, ScsiStatus.Good);
+                target.ReceiveWriteData(command, r2tLength: 4096, stopAfter: received, respond: false);
+                target.Respond(command.Header, 0x21, ScsiStatus.Good, withUnderflow ? FakeTarget.Underflow : (byte)0, withUnderflow ? (uint)(data.Length - received) : 0);
             });
 
             var error = await Assert.ThrowsAsync<IscsiException>(() => Bounded(Write(session, useAsync, 0, data)));
-            Assert.Contains($"asking for only {4096 * (1 + r2tsBeforeTheStatus)} of its 16384 bytes", error.Message);
+            Assert.Contains($"write of 16384 bytes with good status after receiving {received}", error.Message);
             await Bounded(server);
             await AssertUsable(session, target);
         }

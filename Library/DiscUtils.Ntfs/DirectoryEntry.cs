@@ -58,6 +58,6 @@ internal readonly struct DirectoryEntry
     internal void UpdateFrom(File file)
     {
         file.FreshenFileName(Details, true);
-        ParentDirectory.UpdateEntry(this);
+        ParentDirectory.RefreshEntry(this);
     }
 }

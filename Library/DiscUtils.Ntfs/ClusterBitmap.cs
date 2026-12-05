@@ -115,16 +115,22 @@ internal class ClusterBitmap : IDisposable
     /// <param name="isMft"><c>true</c> if this attribute is the $MFT\$DATA attribute.</param>
     /// <param name="currentAllocation">The number of clusters currently allocated to the file,
     /// before this allocation.</param>
+    /// <param name="heldOwner">The file the clusters are for. Its held clusters are used before free ones.</param>
     /// <returns>The list of cluster allocations.</returns>
-    public ClusterReservation AllocateClusters(long count, long proposedStart, bool isMft, long currentAllocation)
+    public ClusterReservation AllocateClusters(long count, long proposedStart, bool isMft, long currentAllocation, File heldOwner = null)
     {
         _file.State.ThrowIfFaulted();
         var result = new ClusterReservation();
 
-        long numFound;
+        long numHeld, numFound;
         try
         {
-            numFound = FindAllocation(count, proposedStart, isMft, currentAllocation, result);
+            numFound = numHeld = TakeHeld(result, heldOwner, count, ref proposedStart);
+            if (numFound < count)
+            {
+                numFound += FindAllocation(count - numFound, proposedStart, isMft, currentAllocation, result);
+            }
+
             if (numFound < count)
             {
                 throw new IOException("Out of disk space");
@@ -136,15 +142,35 @@ internal class ClusterBitmap : IDisposable
             throw;
         }
 
+        NoteFragmentation(numFound - numHeld, result.Count - result.HeldRanges);
+        return result;
+    }
+
+    // A file's own held clusters are already marked allocated and counted as used, so taking them
+    // back changes neither the bitmap nor the count. Until the file's records are rewritten they
+    // can be given to no one else: a record on disk may still map them.
+    private static long TakeHeld(ClusterReservation result, File owner, long count, ref long proposedStart)
+    {
+        long numFound = 0;
+        while (owner != null && numFound < count && owner.HeldClusters.TryTake(count - numFound, proposedStart, out var range))
+        {
+            result.AddHeld(owner, range);
+            numFound += range.Count;
+            proposedStart = range.Offset + range.Count;
+        }
+
+        return numFound;
+    }
+
+    private void NoteFragmentation(long numFound, int ranges)
+    {
         // If we found more than two clusters, or we have a fragmented result,
         // then switch out of trying to allocate contiguous ranges.  Similarly,
         // switch back if we found a reasonable quantity in a single span.
-        if ((numFound > 4 && result.Count == 1) || result.Count > 1)
+        if ((numFound > 4 && ranges == 1) || ranges > 1)
         {
-            _fragmentedDiskMode = numFound / result.Count < 4;
+            _fragmentedDiskMode = numFound / ranges < 4;
         }
-
-        return result;
     }
 
     private long FindAllocation(long count, long proposedStart, bool isMft, long currentAllocation,
@@ -221,17 +247,23 @@ internal class ClusterBitmap : IDisposable
     /// <param name="isMft"><c>true</c> if this attribute is the $MFT\$DATA attribute.</param>
     /// <param name="currentAllocation">The clusters already allocated before this request.</param>
     /// <param name="cancellationToken"></param>
+    /// <param name="heldOwner">The file the clusters are for. Its held clusters are used before free ones.</param>
     /// <returns>The list of cluster allocations.</returns>
-    public async ValueTask<ClusterReservation> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken)
+    public async ValueTask<ClusterReservation> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken, File heldOwner = null)
     {
         _file.State.ThrowIfFaulted();
         cancellationToken.ThrowIfCancellationRequested();
         var result = new ClusterReservation();
 
-        long numFound;
+        long numHeld, numFound;
         try
         {
-            numFound = await FindAllocationAsync(count, proposedStart, isMft, currentAllocation, result, cancellationToken).ConfigureAwait(false);
+            numFound = numHeld = TakeHeld(result, heldOwner, count, ref proposedStart);
+            if (numFound < count)
+            {
+                numFound += await FindAllocationAsync(count - numFound, proposedStart, isMft, currentAllocation, result, cancellationToken).ConfigureAwait(false);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             if (numFound < count)
             {
@@ -244,14 +276,7 @@ internal class ClusterBitmap : IDisposable
             throw;
         }
 
-        // If we found more than two clusters, or we have a fragmented result,
-        // then switch out of trying to allocate contiguous ranges.  Similarly,
-        // switch back if we found a reasonable quantity in a single span.
-        if ((numFound > 4 && result.Count == 1) || result.Count > 1)
-        {
-            _fragmentedDiskMode = numFound / result.Count < 4;
-        }
-
+        NoteFragmentation(numFound - numHeld, result.Count - result.HeldRanges);
         return result;
     }
 
@@ -354,7 +379,16 @@ internal class ClusterBitmap : IDisposable
         return edit;
     }
 
-    internal Bitmap.Edit PrepareRelease(long start, int count) => Prepare(start, count, false);
+    internal Bitmap.Edit PrepareRelease(long start, int count)
+    {
+        if (start < 0 || count <= 0 || start > TotalClusters - count)
+        {
+            var error = new IOException("Released range lies outside the volume");
+            _file.State.SetFault("mapped cluster ownership", error);
+            throw error;
+        }
+        return Prepare(start, count, false);
+    }
 
     internal void CommitRelease(Bitmap.Edit edit, Exception recoveryCause = null)
     {
@@ -381,6 +415,19 @@ internal class ClusterBitmap : IDisposable
         {
             _usedClusters = null;
             throw;
+        }
+    }
+
+    // Frees clusters their owner detached earlier. Call only once no file record on disk maps them.
+    // A completed edit leaves the held list before the next one starts.
+    internal void ReleaseHeld(HeldClusters held)
+    {
+        while (!held.IsEmpty)
+        {
+            var range = held.Next;
+            using var edit = Prepare(range.Offset, range.Count, false);
+            CommitRelease(edit);
+            held.RemoveNextPrefix(edit.Count);
         }
     }
 
@@ -432,6 +479,11 @@ internal class ClusterBitmap : IDisposable
         {
             for (var i = 0; i < reservation.Count; i++)
             {
+                if (reservation.ReturnHeld(i))
+                {
+                    continue;
+                }
+
                 while (reservation.Ranges[i].Count != 0)
                 {
                     var range = reservation.Ranges[i];
@@ -455,6 +507,11 @@ internal class ClusterBitmap : IDisposable
         {
             for (var i = 0; i < reservation.Count; i++)
             {
+                if (reservation.ReturnHeld(i))
+                {
+                    continue;
+                }
+
                 while (reservation.Ranges[i].Count != 0)
                 {
                     var range = reservation.Ranges[i];

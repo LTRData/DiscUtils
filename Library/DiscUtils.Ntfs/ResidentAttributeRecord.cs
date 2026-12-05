@@ -164,7 +164,7 @@ internal sealed class ResidentAttributeRecord : AttributeRecord
         var dataOffset = EndianUtilities.ToUInt16LittleEndian(buffer[0x14..]);
         _indexedFlag = buffer[0x16];
 
-        if (dataOffset + dataLength > length)
+        if (dataOffset < 0x18 || dataOffset + (long)dataLength > length)
         {
             throw new IOException("Corrupt attribute, data outside of attribute");
         }

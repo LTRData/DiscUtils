@@ -408,7 +408,7 @@ public partial class NtfsJournalEdgeCaseTest
     }
 
     [Fact]
-    public void InvalidRecordLengthsAreRefused_AndATornContinuationPageEndsTheLog()
+    public void InvalidRecordLengthsAndTornContinuationsAreRefused()
     {
         foreach (var damage in new[] { "length", "negative length", "oversized NTFS payload", "continuation" })
         {
@@ -457,9 +457,7 @@ public partial class NtfsJournalEdgeCaseTest
 
             if (damage == "continuation")
             {
-                // The transaction lost its end: it is rolled back.
-                var info = NtfsJournal.Analyze(volume);
-                Assert.True(info.TransactionsToUndo == 1, $"{damage}: {info}");
+                AssertReplayRefused(volume, "continuation page");
             }
             else
             {

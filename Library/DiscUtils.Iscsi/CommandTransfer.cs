@@ -36,10 +36,24 @@ namespace DiscUtils.Iscsi;
 /// the data of a read, and ask for the data of a write, in order: anything else is a protocol error here.
 /// </para>
 /// <para>
-/// <see cref="Connection.Send"/> and <see cref="Connection.SendAsync"/> drive it in the same way and keep no protocol
+/// <see cref="Connection.Send"/> and
+/// <see cref="Connection.SendAsync(ScsiCommand, ReadOnlyMemory{byte}, Memory{byte}, bool, System.Threading.CancellationToken)"/> drive it in the same way and keep no protocol
 /// state of their own, so they differ only in how they do I/O: send <see cref="GetCommandPdu"/>; then read each PDU
 /// and pass it to <see cref="Process"/>, and after an R2T send every PDU <see cref="GetNextDataOut"/> returns, until
 /// <see cref="Process"/> reports the command complete or to be retried.
+/// </para>
+/// <para>
+/// Failures are classified as RFC 7143 7.7 requires. A format error (illegal or inconsistent contents of a PDU from the
+/// target, such as an R2T outside the command, CHECK CONDITION without sense data, or a residual that contradicts the
+/// data that moved) throws <see cref="InvalidProtocolException"/> with <see cref="IsComplete"/> left
+/// <see langword="false"/>, so the connection is terminated. A command the target completed with an error throws with
+/// <see cref="IsComplete"/> set, and the connection stays usable: a SCSI status other than GOOD or CONDITION MET
+/// (<see cref="ScsiCommandException"/>, with the sense data in whatever format it has), an iSCSI response other than
+/// Command Completed at Target, or a fixed-length transfer the target completed but not in full
+/// (<see cref="IscsiException"/>). The exception type alone does not say which: <see cref="IscsiException"/> is also
+/// thrown when DiscUtils gives up on a command (<see cref="MaxConsecutiveEmptyDataIn"/>), and by a connection that has
+/// already been faulted. After a fault, every further command on the connection fails at once with
+/// <see cref="IscsiException"/>, without being sent.
 /// </para>
 /// </summary>
 internal sealed class CommandTransfer
@@ -48,9 +62,11 @@ internal sealed class CommandTransfer
     private const uint ReservedTargetTransferTag = 0xFFFFFFFF;
 
     /// <summary>
-    /// How many Data-In PDUs in a row may carry no data and no status. RFC 7143 11.7.7 says to avoid them but to
-    /// receive them; as they do not advance the transfer, a target sending them without end would keep the command
-    /// waiting forever.
+    /// How many Data-In PDUs in a row may carry no data and no status: a DiscUtils resource-protection policy, not an
+    /// RFC 7143 limit. RFC 7143 permits zero-length data segments (11.7.7: they should be avoided, but must be
+    /// received), so these PDUs are legal; but they do not advance the transfer, and a target sending them without end
+    /// would hold the command, and the connection, forever. A general command or non-progress deadline would cover this
+    /// and more, and is not implemented.
     /// </summary>
     private const int MaxConsecutiveEmptyDataIn = 16;
 
@@ -60,6 +76,7 @@ internal sealed class CommandTransfer
     private readonly int _outLength;
     private readonly int _inLength;
     private readonly bool _firstAttempt;
+    private readonly bool _fixedLength;
 
     /// <summary>The DataSN of the next Data-In PDU: Data-In PDUs are numbered across the whole command (11.7.5).</summary>
     private uint _expectedDataSN;
@@ -89,7 +106,10 @@ internal sealed class CommandTransfer
     /// <param name="outLength">The bytes of data the command sends to the target (a write).</param>
     /// <param name="inLength">The bytes of data the command can receive from the target (a read).</param>
     /// <param name="firstAttempt">Whether this is the first attempt: only then is a unit attention retried.</param>
-    public CommandTransfer(Connection connection, ScsiCommand command, int outLength, int inLength, bool firstAttempt)
+    /// <param name="fixedLength">Whether the command must transfer exactly its data, as a READ or WRITE of whole
+    /// blocks must: then good status with less data, or with a residual, fails it (see
+    /// <see cref="CompleteWithGoodStatus"/>).</param>
+    public CommandTransfer(Connection connection, ScsiCommand command, int outLength, int inLength, bool firstAttempt, bool fixedLength)
     {
         _connection = connection;
         _command = command;
@@ -97,6 +117,7 @@ internal sealed class CommandTransfer
         _outLength = outLength;
         _inLength = inLength;
         _firstAttempt = firstAttempt;
+        _fixedLength = fixedLength;
     }
 
     /// <summary>What the caller does after <see cref="Process"/>.</summary>
@@ -131,9 +152,10 @@ internal sealed class CommandTransfer
     /// </summary>
     public bool IsComplete { get; private set; }
 
-    /// <summary>What <see cref="Connection.Send"/> returns: the bytes received, or for a write the bytes sent (all of
-    /// them, see <see cref="AcceptResponse"/>).</summary>
-    public int Result => Math.Max(BytesReceived, BytesSent);
+    /// <summary>What <see cref="Connection.Send"/> returns once the command completed successfully: the bytes the
+    /// target presented, which for a read are the bytes received, and for a write the bytes sent less any residual
+    /// underflow (see <see cref="CompleteWithGoodStatus"/>). For a fixed-length command, all of them.</summary>
+    public int Result { get; private set; }
 
     /// <summary>
     /// Rejects a command that would both send and receive data: a bidirectional command needs a Bidirectional Read
@@ -328,7 +350,9 @@ internal sealed class CommandTransfer
         _emptyDataIn = length == 0 && !dataIn.StatusPresent ? _emptyDataIn + 1 : 0;
         if (_emptyDataIn > MaxConsecutiveEmptyDataIn)
         {
-            throw new InvalidProtocolException($"Target sent more than {MaxConsecutiveEmptyDataIn} Data-In PDUs in a row without data or status");
+            // Not a protocol violation, so not InvalidProtocolException; but the command has not ended, so the
+            // connection is still terminated.
+            throw new IscsiException($"Target sent more than {MaxConsecutiveEmptyDataIn} Data-In PDUs in a row without data or status; DiscUtils gives up on the command at that point (a DiscUtils limit: RFC 7143 11.7.7 permits empty Data-In PDUs)");
         }
 
         dataIn.ReadData?.AsSpan().CopyTo(inBuffer[BytesReceived..]);
@@ -347,8 +371,9 @@ internal sealed class CommandTransfer
             return Step.ReadNext;
         }
 
-        IsComplete = true;
-        return Step.Completed;
+        // With the S bit, the O and U bits and the Residual Count are those of a SCSI Response (11.7.3).
+        CheckResidualFlags(dataIn.O, dataIn.U, dataIn.ResidualCount);
+        return CompleteWithGoodStatus(dataIn.O, dataIn.U, dataIn.ResidualCount);
     }
 
     private Step AcceptResponse(ProtocolDataUnit pdu, Response response)
@@ -365,32 +390,39 @@ internal sealed class CommandTransfer
             throw new IscsiException($"Target did not complete the command: iSCSI response 0x{response.ResponseCode:X2} ({meaning}) (RFC 7143 11.4.3)");
         }
 
+        // The residual bits are valid with any status of a completed command (11.4.5.1), so their consistency is
+        // checked whatever the status; only good status uses them (CompleteWithGoodStatus).
+        CheckResidualFlags(response.ResidualOverflow, response.ResidualUnderflow, response.ResidualCount);
+        if (response.BidiReadResidualOverflow && response.BidiReadResidualUnderflow)
+        {
+            throw new InvalidProtocolException("Target set both the o and the u bit, a format error (RFC 7143 11.4.1, 7.7)");
+        }
+
         switch (response.Status)
         {
             case ScsiStatus.Good:
             case ScsiStatus.ConditionMet:
-                IsComplete = true;
-
-                // Success before all the data to write was asked for (with a residual underflow, 11.4.5) means that only
-                // part of it was written. Callers write whole blocks and take success as all of them, so this is an
-                // error rather than a short count.
-                if (BytesSent < _outLength)
-                {
-                    throw new IscsiException($"Target completed a command with {response.Status} status after asking for only {BytesSent} of its {_outLength} bytes of data");
-                }
-
-                return Step.Completed;
+                return CompleteWithGoodStatus(response.ResidualOverflow, response.ResidualUnderflow, response.ResidualCount);
 
             case ScsiStatus.CheckCondition:
-                // CHECK CONDITION without (well-formed) sense data breaks the Autosense requirement: a protocol error, so
-                // the connection is faulted although the target did end the command.
+                // Without sense data this is a format error (7.7), which faults the connection although the target did end
+                // the command; with sense data it is a completed command reporting an error.
                 var senseData = GetSenseData(pdu);
                 IsComplete = true;
+
+                if (!ScsiSenseParser.TryParse(senseData, out var sense))
+                {
+                    // Sense data in a format DiscUtils does not interpret (SPC defines it, not RFC 7143) is still the
+                    // target's report of a completed command: reported with the raw bytes, not retried.
+                    var responseCode = senseData[0] & 0x7F;
+                    var why = responseCode is >= 0x70 and <= 0x73 ? "too short for its format" : "in a format DiscUtils does not know";
+                    throw new ScsiCommandException(response.Status, $"Target reported CHECK CONDITION with {senseData.Length} bytes of sense data that DiscUtils cannot interpret (response code 0x{responseCode:X2}, {why})", senseData);
+                }
 
                 // A logical unit reports a pending unit attention condition (29h/00h: power on, reset or bus device
                 // reset) by terminating the command with CHECK CONDITION instead of carrying it out, and clears it by
                 // reporting it. So the command, a write included, is sent again once.
-                if (_firstAttempt && ScsiSenseParser.TryParse(senseData, out var sense) && sense.IndicatesRetryRequired)
+                if (_firstAttempt && sense.IndicatesRetryRequired)
                 {
                     return Step.Retry;
                 }
@@ -405,24 +437,109 @@ internal sealed class CommandTransfer
 
     /// <summary>
     /// The sense data of a SCSI Response with CHECK CONDITION: its data segment starts with SenseLength, followed by
-    /// that many bytes of sense data (11.4.7.1, 11.4.7.2), which the target must send with that status (Autosense,
-    /// 11.4.7).
+    /// that many bytes of sense data (11.4.7.1, 11.4.7.2). With that status the data segment must contain sense data
+    /// (Autosense, 11.4.7), so no data segment, a SenseLength of 0, or a SenseLength beyond the data segment are format
+    /// errors (7.7 names "CHECK CONDITION, but DataSegmentLength = 0" as one). Whether the sense data itself is in a
+    /// format DiscUtils understands is not checked here: that is SCSI content, not iSCSI framing.
     /// </summary>
     private static byte[] GetSenseData(ProtocolDataUnit pdu)
     {
         var data = pdu.ContentData;
         if (data is null || data.Length < 2)
         {
-            throw new InvalidProtocolException("Target sent CHECK CONDITION without sense data (RFC 7143 11.4.7)");
+            throw new InvalidProtocolException("Target sent CHECK CONDITION without sense data, a format error (RFC 7143 11.4.7, 7.7)");
         }
 
         var senseLength = EndianUtilities.ToUInt16BigEndian(data, 0);
+        if (senseLength == 0)
+        {
+            throw new InvalidProtocolException("Target sent CHECK CONDITION with a SenseLength of 0, a format error (RFC 7143 11.4.7, 7.7)");
+        }
+
         if (senseLength > data.Length - 2)
         {
-            throw new InvalidProtocolException($"Target sent a SenseLength of {senseLength} in a {data.Length}-byte data segment (RFC 7143 11.4.7.2)");
+            throw new InvalidProtocolException($"Target sent a SenseLength of {senseLength} in a {data.Length}-byte data segment, a format error (RFC 7143 11.4.7.1, 7.7)");
         }
 
         return data.AsSpan(2, senseLength).ToArray();
+    }
+
+    /// <summary>
+    /// Completes a command the target ended with good status, from the data that moved and the residual the target
+    /// reported (11.4.5, 11.7.3). The target's SCSI layer presented SPDTL bytes; when that differs from the Expected
+    /// Data Transfer Length (EDTL), the target signals Underflow (fewer) or Overflow (more), with the difference as the
+    /// Residual Count (11.4.5.2). This holds in either direction.
+    /// <list type="bullet">
+    /// <item>A residual that contradicts the data that moved is a format error (7.7): an underflow larger than the EDTL, Data-In carrying other than the bytes presented, a write said to have used more
+    /// data than was asked for, or an overflow although not all the data moved.</item>
+    /// <item>A fixed-length command (a READ or WRITE of whole blocks) must move all its data without a residual;
+    /// otherwise the device did not read or write all the blocks, and the command fails. Transmitting every Data-Out PDU
+    /// is not enough: an underflow after all the data arrived means the target used less of it. The target has ended
+    /// the command, so the connection stays usable.</item>
+    /// <item>Any other command may legitimately transfer less, as INQUIRY or REPORT LUNS do when the allocation length
+    /// exceeds the data (11.4.5.3); the result is the bytes the target presented. As an interoperability policy, a
+    /// short transfer without the Underflow that RFC 7143 requires for it is accepted as the bytes that moved (an
+    /// initiator need not check the target's conformance, 7.10).</item>
+    /// </list>
+    /// </summary>
+    private Step CompleteWithGoodStatus(bool overflow, bool underflow, uint residualCount)
+    {
+        var writing = _outLength != 0;
+        var expected = writing ? _outLength : _inLength;
+        var transferred = writing ? BytesSent : BytesReceived;
+
+        var presented = transferred;
+        if (underflow)
+        {
+            if (residualCount > (uint)expected)
+            {
+                throw new InvalidProtocolException($"Target reported a residual underflow of {residualCount} bytes for a command of {expected} bytes, a format error (RFC 7143 11.4.5, 7.7)");
+            }
+
+            presented = expected - (int)residualCount;
+            if (writing ? BytesSent < presented : BytesReceived != presented)
+            {
+                throw new InvalidProtocolException(writing
+                    ? $"Target reported using {presented} bytes of a write (a residual underflow of {residualCount}) but asked for only {BytesSent}, a format error (RFC 7143 11.4.5, 7.7)"
+                    : $"Target sent {BytesReceived} bytes of Data-In, but its residual underflow of {residualCount} means {presented}, a format error (RFC 7143 11.4.5, 7.7)");
+            }
+        }
+        else if (overflow && transferred != expected)
+        {
+            throw new InvalidProtocolException($"Target reported a residual overflow although only {transferred} of the {expected} bytes moved, a format error (RFC 7143 11.4.5, 7.7)");
+        }
+
+        IsComplete = true;
+
+        if (_fixedLength && (overflow || underflow || transferred != expected))
+        {
+            var what = writing ? "write" : "read";
+            var moved = writing ? $"after receiving {transferred}" : $"after sending {transferred}";
+            throw new IscsiException(overflow
+                ? $"Target completed a {what} of {expected} bytes with good status {moved} and a residual overflow of {residualCount} bytes: the command {(writing ? "needed more data than the blocks given" : "had more data than the blocks requested")}"
+                : $"Target completed a {what} of {expected} bytes with good status {moved}{(underflow ? $" and a residual underflow of {residualCount} bytes" : string.Empty)}: not all of the blocks were {(writing ? "written" : "read")}");
+        }
+
+        Result = presented;
+        return Step.Completed;
+    }
+
+    /// <summary>
+    /// The O and U bits and the Residual Count of a completed command (11.4.1, 11.4.5.1): both bits together, or either
+    /// with a Residual Count of 0 (which would mean there is no residual, 11.4.5.2), are format errors (7.7), whatever
+    /// the status.
+    /// </summary>
+    private static void CheckResidualFlags(bool overflow, bool underflow, uint residualCount)
+    {
+        if (overflow && underflow)
+        {
+            throw new InvalidProtocolException("Target set both the Overflow and the Underflow bit, a format error (RFC 7143 11.4.1, 7.7)");
+        }
+
+        if ((overflow || underflow) && residualCount == 0)
+        {
+            throw new InvalidProtocolException($"Target set the {(overflow ? "Overflow" : "Underflow")} bit with a Residual Count of 0, a format error (RFC 7143 11.4.5, 7.7)");
+        }
     }
 
     private void CheckTaskTag(BasicHeaderSegment header, string what)

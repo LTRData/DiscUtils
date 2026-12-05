@@ -82,6 +82,13 @@ public class Disk : VirtualDisk
     /// <summary>
     /// Gets a stream that provides access to the disk's content.
     /// </summary>
+    /// <remarks>
+    /// Reads and writes are sent as READ and WRITE commands of whole blocks, each of which the target must complete in
+    /// full: a command it completes without all its blocks fails the call with an <see cref="IscsiException"/>, as does
+    /// any other failure. A read returns at most one command's data per call. A write that fails partway may already
+    /// have written the blocks of its earlier commands; the position then stays where the failed write started (for a
+    /// write not aligned to blocks, past its first partial block if that was written).
+    /// </remarks>
     public override SparseStream Content
     {
         get
