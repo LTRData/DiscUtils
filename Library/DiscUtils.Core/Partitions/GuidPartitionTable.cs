@@ -37,6 +37,9 @@ namespace DiscUtils.Partitions;
 /// </summary>
 public sealed class GuidPartitionTable : PartitionTable
 {
+    /// <summary>The LBA of the primary GPT header (UEFI 2.10, 5.3.1).</summary>
+    private const long PrimaryHeaderLba = 1;
+
     private Stream _diskData;
     private Geometry _diskGeometry;
     private byte[] _entryBuffer;
@@ -387,29 +390,36 @@ public sealed class GuidPartitionTable : PartitionTable
 
         _primaryHeader = new GptHeader(diskGeometry.BytesPerSector);
 
-        if (!_primaryHeader.ReadFrom(sector) || !ReadEntries(_primaryHeader))
+        // A header is valid only where it says it is (UEFI 2.10, 5.3.2: MyLBA), and the primary is at LBA 1.
+        if (!_primaryHeader.ReadFrom(sector)
+            || _primaryHeader.HeaderLba != PrimaryHeaderLba
+            || !ReadEntries(_primaryHeader))
         {
             // Since we have a valid primary header, try to read the secondary header based
             // on where the primary header thinks it should be. This is notably not necessarily
             // the end of the disk - an example is if the disk was recently grown by a tool
             // that isn't partition aware.
-            disk.Position = _primaryHeader.AlternateHeaderLba * diskGeometry.BytesPerSector;
+            var secondaryLba = _primaryHeader.AlternateHeaderLba;
+            disk.Position = secondaryLba * diskGeometry.BytesPerSector;
 
             disk.ReadExactly(sector);
 
             _secondaryHeader = new GptHeader(diskGeometry.BytesPerSector);
 
-            if (!_secondaryHeader.ReadFrom(sector) || !ReadEntries(_secondaryHeader))
+            if (!_secondaryHeader.ReadFrom(sector)
+                || _secondaryHeader.HeaderLba != secondaryLba
+                || !ReadEntries(_secondaryHeader))
             {
                 throw new IOException("No valid GUID Partition Table found");
             }
 
-            // Generate from the primary table from the secondary one
+            // Generate the primary table from the secondary one: at LBA 1, pointing to the secondary, with its entry
+            // array at LBA 2.
             _primaryHeader = new GptHeader(_secondaryHeader)
             {
-                HeaderLba = _secondaryHeader.AlternateHeaderLba,
+                HeaderLba = PrimaryHeaderLba,
                 AlternateHeaderLba = _secondaryHeader.HeaderLba,
-                PartitionEntriesLba = 2
+                PartitionEntriesLba = PrimaryHeaderLba + 1
             };
 
             // If the disk is writable, fix up the primary partition table based on the
@@ -417,6 +427,12 @@ public sealed class GuidPartitionTable : PartitionTable
             if (disk.CanWrite)
             {
                 WritePrimaryHeader();
+            }
+
+            // A secondary that does not mirror the primary would keep steering writes to the wrong place.
+            if (!MirrorsPrimary(_secondaryHeader))
+            {
+                RebuildSecondary(disk);
             }
         }
 
@@ -428,25 +444,43 @@ public sealed class GuidPartitionTable : PartitionTable
 
             disk.ReadExactly(sector);
 
-            if (!_secondaryHeader.ReadFrom(sector) || !ReadEntries(_secondaryHeader))
+            if (!_secondaryHeader.ReadFrom(sector) || !MirrorsPrimary(_secondaryHeader) || !ReadEntries(_secondaryHeader))
             {
-                // Generate from the secondary table from the primary one
-                _secondaryHeader = new GptHeader(_primaryHeader);
-                _secondaryHeader.HeaderLba = _secondaryHeader.AlternateHeaderLba;
-                _secondaryHeader.AlternateHeaderLba = _secondaryHeader.HeaderLba;
-                _secondaryHeader.PartitionEntriesLba = _secondaryHeader.HeaderLba -
-                                                       MathUtilities.RoundUp(
-                                                           _secondaryHeader.PartitionEntryCount *
-                                                           _secondaryHeader.PartitionEntrySize,
-                                                           diskGeometry.BytesPerSector);
-
-                // If the disk is writeable, fix up the secondary partition table based on the
-                // (valid) primary table.
-                if (disk.CanWrite)
-                {
-                    WriteSecondaryHeader();
-                }
+                RebuildSecondary(disk);
             }
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="secondary"/> is where the primary says it is, points back to the primary, and keeps its
+    /// entry array between the primary's last usable LBA and itself (UEFI 2.10, 5.3.1 and 5.3.2).
+    /// </summary>
+    private bool MirrorsPrimary(GptHeader secondary) =>
+        secondary.HeaderLba == _primaryHeader.AlternateHeaderLba
+        && secondary.AlternateHeaderLba == _primaryHeader.HeaderLba
+        && secondary.PartitionEntriesLba > _primaryHeader.LastUsable
+        && secondary.PartitionEntriesLba + EntryArraySectors(secondary) <= secondary.HeaderLba;
+
+    private long EntryArraySectors(GptHeader header) =>
+        MathUtilities.Ceil(header.PartitionEntryCount * header.PartitionEntrySize, _diskGeometry.BytesPerSector);
+
+    /// <summary>
+    /// Generates the secondary table from the primary one, and writes it if <paramref name="disk"/> is writable: the
+    /// secondary header at the primary's AlternateLBA, pointing back to the primary, with its entry array in the
+    /// sectors just before it (UEFI 2.10, 5.3.2).
+    /// </summary>
+    private void RebuildSecondary(Stream disk)
+    {
+        _secondaryHeader = new GptHeader(_primaryHeader)
+        {
+            HeaderLba = _primaryHeader.AlternateHeaderLba,
+            AlternateHeaderLba = _primaryHeader.HeaderLba,
+            PartitionEntriesLba = _primaryHeader.AlternateHeaderLba - EntryArraySectors(_primaryHeader)
+        };
+
+        if (disk.CanWrite)
+        {
+            WriteSecondaryHeader();
         }
     }
 
@@ -592,7 +626,7 @@ public sealed class GuidPartitionTable : PartitionTable
 
         _secondaryHeader.EntriesCrc = CalcEntriesCrc(_entryBuffer);
         _secondaryHeader.WriteTo(buffer);
-        _diskData.Position = _diskData.Length - _diskGeometry.BytesPerSector;
+        _diskData.Position = _secondaryHeader.HeaderLba * _diskGeometry.BytesPerSector;
         _diskData.Write(buffer);
 
         _diskData.Position = _secondaryHeader.PartitionEntriesLba * _diskGeometry.BytesPerSector;

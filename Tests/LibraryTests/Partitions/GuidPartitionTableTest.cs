@@ -271,7 +271,6 @@ public class GuidPartitionTableTest
     public void InitializeBlanksBothEntryArrays(int sectorSize, StaleEntryArrays stale, bool earlierTable)
     {
         const long Capacity = 16 * 1024 * 1024;
-        const int EntryArrayBytes = 128 * 128;
         var geometry = Geometry.FromCapacity(Capacity, sectorSize);
         var ms = new MemoryStream();
         ms.SetLength(Capacity);
@@ -352,5 +351,285 @@ public class GuidPartitionTableTest
 
         Assert.Equal(written, block);
         Assert.Equal(new byte[sectorSize - header.HeaderSize], block.AsSpan(header.HeaderSize).ToArray());
+    }
+
+    /// <summary>Which copy of a GPT is damaged, and where.</summary>
+    public enum GptDamage
+    {
+        /// <summary>A changed byte in the backup header, so its HeaderCRC32 fails.</summary>
+        BackupHeader,
+
+        /// <summary>A changed byte in the backup entry array, so the backup's PartitionEntryArrayCRC32 fails.</summary>
+        BackupEntries,
+
+        /// <summary>A changed byte in the primary header (its fields still lead to the backup).</summary>
+        PrimaryHeader,
+
+        /// <summary>A changed byte in the primary entry array.</summary>
+        PrimaryEntries,
+    }
+
+    /// <summary>
+    /// Opening a writable disk with one damaged copy of its GPT rebuilds that copy from the other, where UEFI puts it
+    /// (UEFI 2.10, 5.3.2): the primary at LBA 1 with its entry array at LBA 2, the backup at the primary's AlternateLBA
+    /// with its array just before it, each pointing at the other. Nothing else on the disk may change. Rebuilding the
+    /// backup used to put its array 16384 sectors before the header, over the data there, or before the start of a
+    /// small disk with 4096-byte sectors, and its header pointed to itself.
+    /// </summary>
+    [Theory]
+    [InlineData(512, GptDamage.BackupHeader)]
+    [InlineData(512, GptDamage.BackupEntries)]
+    [InlineData(512, GptDamage.PrimaryHeader)]
+    [InlineData(512, GptDamage.PrimaryEntries)]
+    [InlineData(4096, GptDamage.BackupHeader)]
+    [InlineData(4096, GptDamage.BackupEntries)]
+    [InlineData(4096, GptDamage.PrimaryHeader)]
+    [InlineData(4096, GptDamage.PrimaryEntries)]
+    public void OpeningRebuildsADamagedCopyInPlace(int sectorSize, GptDamage damage)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / sectorSize) - 1;
+        var ms = PatternDisk(Capacity);
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        table.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        var intact = ms.ToArray();
+
+        var damaged = damage switch
+        {
+            GptDamage.BackupHeader => (lastLba * sectorSize) + 56,
+            GptDamage.BackupEntries => ((lastLba - (EntryArrayBytes / sectorSize)) * sectorSize) + 32,
+            GptDamage.PrimaryHeader => sectorSize + 56,
+            _ => (2 * sectorSize) + 32,
+        };
+        ms.GetBuffer()[damaged] ^= 0xFF;
+
+        Assert.Equal(2, new GuidPartitionTable(ms, geometry).Count);
+        AssertSameBytes(intact, ms.ToArray());
+        AssertMirroredHeaders(ms.GetBuffer(), sectorSize, lastLba);
+    }
+
+    /// <summary>
+    /// Writing the table keeps the backup header at its own LBA, the primary's AlternateLBA, as the entry array that
+    /// header describes. That is not the last sector of the stream on a disk grown without moving its backup (the case
+    /// opening already allows for), nor on a stream whose length is not a whole number of sectors. The header used to
+    /// be written to the end of the stream, leaving the real backup stale and the one at the end pointing elsewhere.
+    /// </summary>
+    [Theory]
+    [InlineData(512, true)]
+    [InlineData(512, false)]
+    [InlineData(4096, true)]
+    [InlineData(4096, false)]
+    public void WritesKeepTheBackupAtItsOwnLba(int sectorSize, bool grown)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / sectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var ms = PatternDisk(grown ? Capacity : Capacity + (sectorSize / 2));
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        if (grown)
+        {
+            var before = ms.ToArray();
+            ms = PatternDisk(Capacity + (8 * 1024 * 1024));
+            Array.Copy(before, ms.GetBuffer(), before.Length);
+        }
+
+        var tail = ms.ToArray().AsSpan((int)((lastLba + 1) * sectorSize)).ToArray();
+        var table = new GuidPartitionTable(ms, Geometry.FromCapacity(ms.Length, sectorSize));
+        table.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+
+        AssertMirroredHeaders(ms.GetBuffer(), sectorSize, lastLba);
+        Assert.Equal(tail, ms.ToArray().AsSpan((int)((lastLba + 1) * sectorSize)).ToArray());
+
+        // The backup copy alone: a primary header with a broken CRC (one DiskGuid byte changed) sends the reader to it.
+        var backupOnly = ms.ToArray();
+        backupOnly[sectorSize + 56] ^= 0xFF;
+        Assert.Equal(2, new GuidPartitionTable(new MemoryStream(backupOnly, false), geometry).Count);
+    }
+
+    /// <summary>How a backup GPT that is valid by its own CRCs fails to mirror the primary.</summary>
+    public enum BackupFault
+    {
+        /// <summary>What the old rebuild wrote: pointing to itself, its entry array 16384 sectors before it.</summary>
+        OldRebuild,
+
+        /// <summary>Pointing to itself, with its entry array in place.</summary>
+        PointsToItself,
+
+        /// <summary>Pointing back to the primary, its entry array 16384 sectors before it, in usable space.</summary>
+        ArrayInUsableSpace,
+    }
+
+    /// <summary>
+    /// A backup that is valid by its own CRCs but does not mirror the primary (it does not point back to it, or keeps
+    /// its entry array outside the space between the last usable LBA and itself, UEFI 2.10, 5.3.1 and 5.3.2) is rebuilt
+    /// from the primary. The old rebuild left such a backup on disks with 512-byte sectors; kept, it made every later
+    /// write put the array over the data there again, and an array in the usable space would steer writes into
+    /// partitions. When the primary is damaged too, the primary rebuilt from that backup must still be at LBA 1.
+    /// </summary>
+    [Theory]
+    [InlineData(BackupFault.OldRebuild, false)]
+    [InlineData(BackupFault.OldRebuild, true)]
+    [InlineData(BackupFault.PointsToItself, false)]
+    [InlineData(BackupFault.PointsToItself, true)]
+    [InlineData(BackupFault.ArrayInUsableSpace, false)]
+    [InlineData(BackupFault.ArrayInUsableSpace, true)]
+    public void OpeningRepairsABackupThatDoesNotMirrorThePrimary(BackupFault fault, bool primaryDamaged)
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+
+        // The faulty backup, its CRCs valid: an array copied 16384 sectors before the header, and the header pointing
+        // there, or to itself, or both.
+        var disk = ms.GetBuffer();
+        var backup = HeaderAt(disk, lastLba, SectorSize);
+        if (fault != BackupFault.PointsToItself)
+        {
+            var array = (int)((lastLba - (EntryArrayBytes / SectorSize)) * SectorSize);
+            Array.Copy(disk, array, disk, (int)((lastLba - 16384) * SectorSize), EntryArrayBytes);
+            backup.PartitionEntriesLba = lastLba - 16384;
+        }
+
+        if (fault != BackupFault.ArrayInUsableSpace)
+        {
+            backup.AlternateHeaderLba = lastLba;
+        }
+
+        backup.WriteTo(disk.AsSpan((int)(lastLba * SectorSize), SectorSize));
+        if (primaryDamaged)
+        {
+            disk[SectorSize + 56] ^= 0xFF;
+        }
+
+        var stray = disk.AsSpan((int)((lastLba - 16384) * SectorSize), EntryArrayBytes).ToArray();
+
+        var table = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(1, table.Count);
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba);
+
+        table.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba);
+        Assert.Equal(stray, ms.GetBuffer().AsSpan((int)((lastLba - 16384) * SectorSize), EntryArrayBytes).ToArray());
+        Assert.Equal(2, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>
+    /// A primary header is valid only at the LBA it names (UEFI 2.10, 5.3.2: MyLBA), and the primary is at LBA 1. The
+    /// old rebuild of a primary from a backup that pointed to itself wrote one at LBA 1 naming the last LBA, which
+    /// firmware and Linux reject; opening rebuilds it from the backup.
+    /// </summary>
+    [Fact]
+    public void OpeningRepairsAPrimaryThatIsNotAtItsOwnLba()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var intact = ms.ToArray();
+
+        var primary = HeaderAt(ms.GetBuffer(), 1, SectorSize);
+        primary.HeaderLba = lastLba;
+        primary.WriteTo(ms.GetBuffer().AsSpan(SectorSize, SectorSize));
+
+        Assert.Equal(1, new GuidPartitionTable(ms, geometry).Count);
+        AssertSameBytes(intact, ms.ToArray());
+    }
+
+    /// <summary>A read-only disk with a damaged copy is read from the other copy, and nothing is written.</summary>
+    [Theory]
+    [InlineData(GptDamage.BackupHeader)]
+    [InlineData(GptDamage.PrimaryHeader)]
+    public void OpeningReadOnlyRepairsNothing(GptDamage damage)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var bytes = ms.ToArray();
+        bytes[(damage == GptDamage.BackupHeader ? Capacity - 512 : 512) + 56] ^= 0xFF;
+        var damaged = (byte[])bytes.Clone();
+
+        Assert.Equal(1, new GuidPartitionTable(new MemoryStream(bytes, false), geometry).Count);
+        AssertSameBytes(damaged, bytes);
+    }
+
+    /// <summary>With both copies damaged there is no table to read, and opening writes nothing.</summary>
+    [Fact]
+    public void OpeningWithBothCopiesDamagedFailsWithoutWriting()
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        ms.GetBuffer()[512 + 56] ^= 0xFF;
+        ms.GetBuffer()[Capacity - 512 + 56] ^= 0xFF;
+        var damaged = ms.ToArray();
+
+        Assert.Throws<IOException>(() => new GuidPartitionTable(ms, geometry));
+        AssertSameBytes(damaged, ms.ToArray());
+    }
+
+    private const int EntryArrayBytes = 128 * 128;
+
+    /// <summary>A disk of <paramref name="length"/> bytes, filled with a pattern that writes would disturb.</summary>
+    private static MemoryStream PatternDisk(long length)
+    {
+        var ms = new MemoryStream();
+        ms.SetLength(length);
+        var bytes = ms.GetBuffer();
+        for (var i = 0; i < length; i++)
+        {
+            bytes[i] = (byte)(0x5A ^ (i * 7));
+        }
+
+        return ms;
+    }
+
+    private static GptHeader HeaderAt(byte[] disk, long lba, int sectorSize)
+    {
+        var header = new GptHeader(sectorSize);
+        var block = disk.AsSpan((int)(lba * sectorSize), sectorSize);
+        Assert.True(header.ReadFrom(block), $"No valid GPT header at LBA {lba}");
+        return header;
+    }
+
+    /// <summary>
+    /// Both headers where UEFI 2.10, 5.3.2 puts them, each pointing at the other: the primary at LBA 1 with its entry
+    /// array at LBA 2, the backup at <paramref name="lastLba"/> with its array in the sectors just before it.
+    /// </summary>
+    private static void AssertMirroredHeaders(byte[] disk, int sectorSize, long lastLba)
+    {
+        var primary = HeaderAt(disk, 1, sectorSize);
+        var backup = HeaderAt(disk, lastLba, sectorSize);
+        Assert.Equal(1, primary.HeaderLba);
+        Assert.Equal(lastLba, primary.AlternateHeaderLba);
+        Assert.Equal(2, primary.PartitionEntriesLba);
+        Assert.Equal(lastLba, backup.HeaderLba);
+        Assert.Equal(1, backup.AlternateHeaderLba);
+        Assert.Equal(lastLba - (EntryArrayBytes / sectorSize), backup.PartitionEntriesLba);
+        Assert.Equal(primary.EntriesCrc, backup.EntriesCrc);
+    }
+
+    /// <summary>Compares two disk images without the cost of element-wise comparison on .NET Framework.</summary>
+    private static void AssertSameBytes(byte[] expected, byte[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        if (!expected.AsSpan().SequenceEqual(actual))
+        {
+            var i = 0;
+            while (expected[i] == actual[i])
+            {
+                i++;
+            }
+
+            Assert.Fail($"The disk changed at byte {i}");
+        }
     }
 }
