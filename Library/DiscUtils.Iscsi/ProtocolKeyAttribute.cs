@@ -22,6 +22,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -191,14 +192,24 @@ internal sealed class ProtocolKeyAttribute : Attribute
     /// default. Declarations (such as MaxRecvDataSegmentLength) expect no answer and are not tracked.
     /// </para>
     /// </summary>
+    /// <typeparam name="T">
+    /// The type whose properties carry the keys. Taking the properties from a type parameter, rather than from
+    /// <c>owner.GetType()</c>, lets trimming and Native AOT keep exactly those properties (IL2075 otherwise).
+    /// </typeparam>
     /// <param name="owner">The session or connection that proposed the keys.</param>
     /// <param name="unanswered">The names of its proposals still unanswered; cleared.</param>
     /// <exception cref="InvalidProtocolException">A proposal that needed an answer was not answered.</exception>
-    internal static void CompleteUnanswered(object owner, ICollection<string> unanswered)
+    internal static void CompleteUnanswered<
+#if NET5_0_OR_GREATER
+        [DynamicallyAccessedMembers(
+            DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.NonPublicProperties)]
+#endif
+        T>(T owner, ICollection<string> unanswered)
+        where T : notnull
     {
         try
         {
-            foreach (var property in owner.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            foreach (var property in typeof(T).GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
             {
                 var attr = property.GetCustomAttribute<ProtocolKeyAttribute>();
                 if (attr != null && attr.Type == KeyType.Negotiated && unanswered.Contains(attr.Name))
@@ -215,7 +226,7 @@ internal sealed class ProtocolKeyAttribute : Attribute
 
     /// <summary>
     /// Settles this key, which the initiator proposed and the target did not answer (see
-    /// <see cref="CompleteUnanswered(object, ICollection{string})"/>).
+    /// <see cref="CompleteUnanswered{T}(T, ICollection{string})"/>).
     /// </summary>
     /// <param name="owner">The object with the key's property, which holds the proposal.</param>
     /// <param name="property">The property carrying this attribute.</param>
