@@ -56,6 +56,22 @@ public enum FakeBlockLimits
     OtherDeviceType,
 }
 
+/// <summary>How <see cref="FakeDisk"/> completes one READ or WRITE incompletely, with good status.</summary>
+public enum FakeShortTransfer
+{
+    /// <summary>A READ sends half its blocks, with the residual underflow RFC 7143 requires.</summary>
+    ReadHalfWithUnderflow,
+
+    /// <summary>A READ sends half its blocks without a residual.</summary>
+    ReadHalfWithoutResidual,
+
+    /// <summary>A WRITE receives all its data, then reports an underflow of half of it: half was used.</summary>
+    WriteAllThenUnderflow,
+
+    /// <summary>A WRITE asks for half its data, then reports the matching underflow.</summary>
+    WriteHalfWithUnderflow,
+}
+
 /// <summary>A READ or WRITE command as <see cref="FakeDisk"/> served it.</summary>
 internal sealed record FakeTransfer(byte OperationCode, long LogicalBlockAddress, int Blocks, int ExpectedDataTransferLength, FakeWrite? Write);
 
@@ -101,6 +117,12 @@ internal sealed class FakeDisk
 
     /// <summary>Every READ and WRITE served, in order.</summary>
     public List<FakeTransfer> Transfers { get; } = [];
+
+    /// <summary>The READ or WRITE (as an index into <see cref="Transfers"/>) to complete incompletely, if any.</summary>
+    public int? ShortTransferAt { get; set; }
+
+    /// <summary>How the transfer at <see cref="ShortTransferAt"/> is completed.</summary>
+    public FakeShortTransfer ShortTransfer { get; set; }
 
     /// <summary>The content of a block: what was written to it, or else the pattern of its LBA.</summary>
     public byte[] ReadBlock(long lba)
@@ -257,21 +279,41 @@ internal sealed class FakeDisk
             return;
         }
 
-        target.SendReadData(command, data, DataInSegmentLength, DataInSequenceLength ?? target.MaxBurstLength, statusInLastDataIn: true);
+        var sent = data.Length;
+        var signalUnderflow = true;
+        if (ShortTransferAt == Transfers.Count - 1)
+        {
+            sent = blocks / 2 * BlockSize;
+            signalUnderflow = ShortTransfer == FakeShortTransfer.ReadHalfWithUnderflow;
+        }
+
+        target.SendReadData(command, data.AsSpan(0, sent), DataInSegmentLength, DataInSequenceLength ?? target.MaxBurstLength, statusInLastDataIn: true, signalUnderflow);
     }
 
     private void Write(FakeTarget target, FakeCommand command, long lba, int blocks)
     {
         Transfer(command, lba, blocks, write: true);
-        var write = target.ReceiveWriteData(command, R2TLength ?? target.MaxBurstLength, respond: false);
+        var used = blocks;
+        int? stopAfter = null;
+        if (ShortTransferAt == Transfers.Count - 1)
+        {
+            used = blocks / 2;
+            if (ShortTransfer == FakeShortTransfer.WriteHalfWithUnderflow)
+            {
+                stopAfter = used * BlockSize;
+            }
+        }
+
+        var write = target.ReceiveWriteData(command, R2TLength ?? target.MaxBurstLength, stopAfter, respond: false);
         Transfers[^1] = Transfers[^1] with { Write = write };
-        for (var i = 0; i < blocks; i++)
+        for (var i = 0; i < used; i++)
         {
             _written[lba + i] = write.Data.AsSpan(i * BlockSize, BlockSize).ToArray();
         }
 
         // Only now: the test may look at the disk as soon as the initiator has the status.
-        target.Respond(command.Header, 0x21, DiscUtils.Iscsi.ScsiStatus.Good);
+        var underflow = (uint)((blocks - used) * BlockSize);
+        target.Respond(command.Header, 0x21, DiscUtils.Iscsi.ScsiStatus.Good, underflow != 0 ? FakeTarget.Underflow : (byte)0, underflow);
     }
 
     /// <summary>Checks a READ or WRITE as the device server would, logs it, and returns a buffer for its data.</summary>

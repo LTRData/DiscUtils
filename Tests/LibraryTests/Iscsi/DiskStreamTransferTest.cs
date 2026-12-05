@@ -137,19 +137,101 @@ public sealed class DiskStreamTransferTest : IDisposable
     }
 
     /// <summary>
-    /// FirstBurstLength must not exceed MaxBurstLength (13.14). A target that answers a MaxBurstLength below the
-    /// default FirstBurstLength without lowering that too still gets no more unsolicited data than MaxBurstLength.
+    /// FirstBurstLength must not exceed MaxBurstLength (13.14). A conforming target that answers DiscUtils' 8 MiB with
+    /// 32 KiB proposes FirstBurstLength 32 KiB along with it (as <see cref="FakeTarget"/> does by default), DiscUtils
+    /// answers by the result function, and the immediate data follows.
     /// </summary>
     [Fact]
-    public async Task ImmediateDataStaysWithinMaxBurstLength()
+    public async Task SmallerMaxBurstLengthComesWithASmallerFirstBurstLength()
     {
         var disk = new FakeDisk(512, 1 << 16);
         await WithDisk(new FakeTargetSettings { MaxBurstLength = 32768 }, disk, async (session, target) =>
         {
-            Assert.Equal(65536, target.FirstBurstLength);
+            Assert.Equal("32768", target.InitiatorAnswers["FirstBurstLength"]);
+            Assert.Equal(32768, session.MaxBurstLength);
+            Assert.Equal(32768, session.FirstBurstLength);
+
             var stream = session.OpenDisk(0).Content;
             await Write(stream, ConnectionTransferTest.Pattern(256 * 1024), useAsync: true);
             Assert.Equal(32768, disk.Transfers.Single().Write!.ImmediateLength);
+        });
+    }
+
+    /// <summary>
+    /// Interoperability policy, not conforming negotiation: a target that answers a MaxBurstLength below FirstBurstLength
+    /// but leaves FirstBurstLength as it is breaks 13.14. DiscUtils does not check this integrity rule (an initiator
+    /// may, 6.2) and logs in, but keeps its unsolicited data within MaxBurstLength as well as FirstBurstLength.
+    /// </summary>
+    [Fact]
+    public async Task InteroperabilityPolicy_FirstBurstLengthLeftAboveMaxBurstLength()
+    {
+        var disk = new FakeDisk(512, 1 << 16);
+        await WithDisk(new FakeTargetSettings { MaxBurstLength = 32768, LeaveFirstBurstLengthAboveMaxBurstLength = true }, disk, async (session, target) =>
+        {
+            Assert.Equal(65536, session.FirstBurstLength);
+            Assert.Equal(32768, session.MaxBurstLength);
+
+            var stream = session.OpenDisk(0).Content;
+            await Write(stream, ConnectionTransferTest.Pattern(256 * 1024), useAsync: true);
+            Assert.Equal(32768, disk.Transfers.Single().Write!.ImmediateLength);
+        });
+    }
+
+    /// <summary>
+    /// A READ or WRITE that the target completes with good status but without all its blocks (the second of two
+    /// commands here) fails through <c>Disk.Content</c>, whether the target signals the residual or not, and even when
+    /// every Data-Out PDU was sent. The position does not move for the failed call: a read keeps what the first command
+    /// returned, a write stays where it started (the first command's blocks are on the disk, the failed one's not all).
+    /// The connection stays usable, and repeating the call succeeds.
+    /// </summary>
+    [Theory]
+    [InlineData(false, FakeShortTransfer.ReadHalfWithUnderflow)]
+    [InlineData(true, FakeShortTransfer.ReadHalfWithUnderflow)]
+    [InlineData(false, FakeShortTransfer.ReadHalfWithoutResidual)]
+    [InlineData(true, FakeShortTransfer.ReadHalfWithoutResidual)]
+    [InlineData(false, FakeShortTransfer.WriteAllThenUnderflow)]
+    [InlineData(true, FakeShortTransfer.WriteAllThenUnderflow)]
+    [InlineData(false, FakeShortTransfer.WriteHalfWithUnderflow)]
+    [InlineData(true, FakeShortTransfer.WriteHalfWithUnderflow)]
+    public async Task IncompleteBlockTransfersFailWithoutMovingThePosition(bool useAsync, FakeShortTransfer shortTransfer)
+    {
+        const int start = 64 * 512;
+        const int length = 1024 * 512; // two commands of 512 blocks
+        var disk = new FakeDisk(512, 1 << 16) { MaximumTransferLengthBlocks = 512, ShortTransferAt = 1, ShortTransfer = shortTransfer };
+        await WithDisk(new FakeTargetSettings(), disk, async (session, target) =>
+        {
+            var stream = session.OpenDisk(0).Content;
+            stream.Position = start;
+            if (shortTransfer is FakeShortTransfer.ReadHalfWithUnderflow or FakeShortTransfer.ReadHalfWithoutResidual)
+            {
+                var buffer = new byte[length];
+                Assert.Equal(length / 2, await Read(stream, buffer, useAsync));
+                Assert.Equal(start + (length / 2), stream.Position);
+
+                var error = await Assert.ThrowsAsync<IscsiException>(() => Read(stream, buffer, useAsync));
+                Assert.Contains("not all of the blocks were read", error.Message);
+                Assert.Equal(start + (length / 2), stream.Position);
+
+                disk.ShortTransferAt = null;
+                var rest = new byte[length / 2];
+                Assert.Equal(length / 2, await Read(stream, rest, useAsync));
+                Assert.Equal(Enumerable.Range((start + (length / 2)) / 512, 512).SelectMany(i => disk.ReadBlock(i)).ToArray(), rest);
+                Assert.Equal(start + length, stream.Position);
+            }
+            else
+            {
+                var data = ConnectionTransferTest.Pattern(length);
+                var error = await Assert.ThrowsAsync<IscsiException>(() => Write(stream, data, useAsync));
+                Assert.Contains("not all of the blocks were written", error.Message);
+                Assert.Equal(start, stream.Position);
+                AssertStored(disk, start, data.AsSpan(0, length / 2).ToArray());
+                Assert.All(disk.Transfers, t => Assert.Equal(512, t.Blocks));
+
+                disk.ShortTransferAt = null;
+                await Write(stream, data, useAsync);
+                Assert.Equal(start + length, stream.Position);
+                AssertStored(disk, start, data);
+            }
         });
     }
 

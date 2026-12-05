@@ -45,6 +45,11 @@ internal class DiskStream : SparseStream
     /// The most data one READ or WRITE command of this stream moves whatever the LUN allows: a DiscUtils policy that
     /// bounds the time one command holds the connection. It also keeps the block count within READ(10)/WRITE(10)
     /// (65535 blocks) for blocks of 512 bytes or more.
+    /// <para>
+    /// One exception: a logical block larger than the cap is still transferred whole, one block per command, so a
+    /// command then exceeds the cap. A command must carry whole blocks, and at least one, to make progress; the LUN's
+    /// own limit is always at least one block.
+    /// </para>
     /// </summary>
     internal const int MaxTransferLengthCap = 16 << 20;
 
@@ -79,7 +84,8 @@ internal class DiskStream : SparseStream
     /// <summary>
     /// The bytes one READ or WRITE command of the stream moves: the LUN's MAXIMUM TRANSFER LENGTH, at most
     /// <see cref="MaxTransferLengthCap"/>, or <see cref="DefaultMaxTransferLength"/> if the LUN reports none; in whole
-    /// blocks, and at least one block, as the LUN's limit always allows (a limit is at least one block).
+    /// blocks, and at least one block, as the LUN's limit always allows (a limit is at least one block). So with a block
+    /// larger than the cap or the fallback, a command is that one block, above the cap.
     /// </summary>
     /// <param name="deviceLimitBlocks">The LUN's MAXIMUM TRANSFER LENGTH in blocks, or <see langword="null"/>.</param>
     /// <param name="blockSize">The LUN's logical block size in bytes (positive).</param>

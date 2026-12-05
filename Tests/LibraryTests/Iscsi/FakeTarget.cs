@@ -466,14 +466,21 @@ internal sealed class FakeTarget : IDisposable
     /// negotiated (the initiator's MaxRecvDataSegmentLength, MaxBurstLength). Data shorter than the command's Expected
     /// Data Transfer Length is signalled as a residual underflow, as RFC 7143 11.4.5.2 requires.
     /// </summary>
-    public void SendReadData(FakeCommand command, ReadOnlySpan<byte> data, int segmentLength, int sequenceLength, bool statusInLastDataIn)
+    /// <param name="command">The read command.</param>
+    /// <param name="data">The data the target presents.</param>
+    /// <param name="segmentLength">The data segment of each Data-In PDU.</param>
+    /// <param name="sequenceLength">The data of each sequence.</param>
+    /// <param name="statusInLastDataIn">Whether the status comes in the last Data-In rather than a SCSI Response.</param>
+    /// <param name="signalUnderflow">Whether to signal data shorter than expected as a residual underflow, as RFC 7143
+    /// requires; <see langword="false"/> to test a target that does not.</param>
+    public void SendReadData(FakeCommand command, ReadOnlySpan<byte> data, int segmentLength, int sequenceLength, bool statusInLastDataIn, bool signalUnderflow = true)
     {
         Assert.True(command.Reads);
         Assert.True(data.Length <= command.ExpectedDataTransferLength);
         Assert.InRange(segmentLength, 1, InitiatorMaxRecvDataSegmentLength);
         Assert.InRange(sequenceLength, 1, MaxBurstLength);
 
-        var underflow = command.ExpectedDataTransferLength - data.Length;
+        var underflow = signalUnderflow ? command.ExpectedDataTransferLength - data.Length : 0;
         var dataSN = 0u;
         for (var sequenceStart = 0; sequenceStart < data.Length; sequenceStart += sequenceLength)
         {

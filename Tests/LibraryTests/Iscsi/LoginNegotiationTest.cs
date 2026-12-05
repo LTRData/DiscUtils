@@ -230,9 +230,11 @@ public sealed class LoginNegotiationTest : IDisposable
             Assert.Equal(8 << 20, session.ActiveConnection.InitiatorMaxRecvDataSegmentLength);
             Assert.Equal(8192, session.ActiveConnection.TargetMaxRecvDataSegmentLength);
 
-            // Defaults of the keys nobody proposed.
-            Assert.False(target.InitiatorKeys.ContainsKey("MaxBurstLength"));
+            // DiscUtils proposes MaxBurstLength 8 MiB; this target answers with its own 256 KiB (Minimum).
+            Assert.Equal("8388608", target.InitiatorKeys["MaxBurstLength"]);
             Assert.Equal(262144, session.MaxBurstLength);
+
+            // Defaults of the keys nobody proposed.
             Assert.Equal(65536, session.FirstBurstLength);
             Assert.True(session.ImmediateData);
             Assert.True(session.InitialR2T);
@@ -271,6 +273,7 @@ public sealed class LoginNegotiationTest : IDisposable
     [Theory]
     [InlineData("DefaultTime2Retain", 20)]
     [InlineData("DefaultTime2Wait", 2)]
+    [InlineData("MaxBurstLength", 262144)]
     public void AnswerInALaterLoginResponseSettlesTheProposal(string key, int expected)
     {
         using var target = FakeTarget.Start();
@@ -278,7 +281,12 @@ public sealed class LoginNegotiationTest : IDisposable
         try
         {
             Assert.True(target.InitiatorKeys.ContainsKey(key));
-            Assert.Equal(expected, key == "DefaultTime2Retain" ? session.DefaultTime2Retain : session.DefaultTime2Wait);
+            Assert.Equal(expected, key switch
+            {
+                "DefaultTime2Retain" => session.DefaultTime2Retain,
+                "DefaultTime2Wait" => session.DefaultTime2Wait,
+                _ => session.MaxBurstLength,
+            });
         }
         finally
         {
@@ -312,6 +320,19 @@ public sealed class LoginNegotiationTest : IDisposable
             target.Disconnect();
             session.Dispose();
         }
+    }
+
+    /// <summary>
+    /// DiscUtils proposes MaxBurstLength 8 MiB. A target that ends the stage without answering has not accepted it:
+    /// the login fails (6.2, 6.2.2), and DiscUtils does not go on with 8 MiB bursts, or with the default.
+    /// </summary>
+    [Fact]
+    public void UnansweredMaxBurstLengthProposalFailsTheLogin()
+    {
+        using var target = FakeTarget.Start();
+        var error = Assert.Throws<InvalidProtocolException>(() => target.Login(new FakeTargetSettings { UnansweredKeys = ["MaxBurstLength"] }));
+        Assert.Equal("8388608", target.InitiatorKeys["MaxBurstLength"]);
+        Assert.Contains("without answering MaxBurstLength=8388608", error.Message);
     }
 
     /// <summary>
