@@ -109,20 +109,6 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <returns>An object to access the newly created partition table.</returns>
     public static GuidPartitionTable Initialize(Stream disk, Geometry diskGeometry)
     {
-        // Create the protective MBR partition record.
-        var pt = BiosPartitionTable.Initialize(disk, diskGeometry);
-
-        // The UEFI spec ("Protective MBR") requires the 0xEE record to have
-        // StartingLBA exactly 1 (the LBA of the GPT header) and SizeInLBA equal
-        // to the size of the disk minus one, capped at 0xFFFFFFFF. A cylinder
-        // aligned record starts at LBA 63 instead, which the Linux kernel
-        // (block/partitions/efi.c pmbr_part_valid, requires starting_lba == 1)
-        // and EDK2 firmware (MdeModulePkg PartitionDxe, UNPACK_UINT32(StartingLBA) == 1)
-        // reject, causing the whole GPT to be ignored. Use a sector-based record
-        // starting at LBA 1 covering the rest of the disk instead.
-        var sectorCount = disk.Length / diskGeometry.BytesPerSector;
-        pt.CreatePrimaryBySector(1, Math.Min(sectorCount - 1, uint.MaxValue), BiosPartitionTypes.GptProtective, false);
-
         // Create the GPT headers, and blank-out the entry areas
         const int EntryCount = 128;
         const int EntrySize = 128;
@@ -145,33 +131,45 @@ public sealed class GuidPartitionTable : PartitionTable
         header.PartitionEntrySize = EntrySize;
         header.EntriesCrc = CalcEntriesCrc(entriesBuffer);
 
-        // Each header's PartitionEntryArrayCRC32 covers the entry array on disk (UEFI 2.10, 5.3.2), so blank each array
-        // before writing the header that describes it. Entries left by an earlier table would otherwise fail that CRC
-        // in both copies, and the new table could not be read back.
-        disk.Position = header.PartitionEntriesLba * diskGeometry.BytesPerSector;
-        disk.Write(entriesBuffer, 0, entriesBuffer.Length);
+        // The alternate header mirrors it at the end of the disk, with its entry array just before it
+        var alternate = new GptHeader(header)
+        {
+            HeaderLba = header.AlternateHeaderLba,
+            AlternateHeaderLba = header.HeaderLba,
+            PartitionEntriesLba = header.AlternateHeaderLba - entrySectors
+        };
 
-        // Write the primary header
         var headerBuffer = diskGeometry.BytesPerSector <= 1024
             ? stackalloc byte[diskGeometry.BytesPerSector]
             : StreamUtilities.GetUninitializedArray<byte>(diskGeometry.BytesPerSector);
 
-        header.WriteTo(headerBuffer);
-        disk.Position = header.HeaderLba * diskGeometry.BytesPerSector;
-        disk.Write(headerBuffer);
+        // Write the alternate copy before the primary, as UEFI asks and gdisk does, and the protective MBR last, so
+        // that an interrupted Initialize leaves the disk's previous table readable. Each header's
+        // PartitionEntryArrayCRC32 covers the entry array on disk (UEFI 2.10, 5.3.2), so blank each array before
+        // writing the header that describes it: entries left by an earlier table would fail that CRC in both copies.
+        foreach (var copy in new[] { alternate, header })
+        {
+            disk.Position = copy.PartitionEntriesLba * diskGeometry.BytesPerSector;
+            disk.Write(entriesBuffer, 0, entriesBuffer.Length);
 
-        // Calc alternate header
-        header.HeaderLba = header.AlternateHeaderLba;
-        header.AlternateHeaderLba = 1;
-        header.PartitionEntriesLba = header.HeaderLba - entrySectors;
+            copy.WriteTo(headerBuffer);
+            disk.Position = copy.HeaderLba * diskGeometry.BytesPerSector;
+            disk.Write(headerBuffer);
+        }
 
-        disk.Position = header.PartitionEntriesLba * diskGeometry.BytesPerSector;
-        disk.Write(entriesBuffer, 0, entriesBuffer.Length);
+        // Create the protective MBR partition record.
+        var pt = BiosPartitionTable.Initialize(disk, diskGeometry);
 
-        // Write the alternate header
-        header.WriteTo(headerBuffer);
-        disk.Position = header.HeaderLba * diskGeometry.BytesPerSector;
-        disk.Write(headerBuffer);
+        // The UEFI spec ("Protective MBR") requires the 0xEE record to have
+        // StartingLBA exactly 1 (the LBA of the GPT header) and SizeInLBA equal
+        // to the size of the disk minus one, capped at 0xFFFFFFFF. A cylinder
+        // aligned record starts at LBA 63 instead, which the Linux kernel
+        // (block/partitions/efi.c pmbr_part_valid, requires starting_lba == 1)
+        // and EDK2 firmware (MdeModulePkg PartitionDxe, UNPACK_UINT32(StartingLBA) == 1)
+        // reject, causing the whole GPT to be ignored. Use a sector-based record
+        // starting at LBA 1 covering the rest of the disk instead.
+        var sectorCount = disk.Length / diskGeometry.BytesPerSector;
+        pt.CreatePrimaryBySector(1, Math.Min(sectorCount - 1, uint.MaxValue), BiosPartitionTypes.GptProtective, false);
 
         return new GuidPartitionTable(disk, diskGeometry);
     }
@@ -601,8 +599,9 @@ public sealed class GuidPartitionTable : PartitionTable
 
     private void Write()
     {
-        WritePrimaryHeader();
+        // The secondary copy first, as UEFI asks and gdisk does: an interrupted update leaves the primary intact.
         WriteSecondaryHeader();
+        WritePrimaryHeader();
     }
 
     private void WritePrimaryHeader()

@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using DiscUtils;
 using DiscUtils.Partitions;
@@ -571,6 +572,29 @@ public class GuidPartitionTableTest
         Assert.Equal(3, new GuidPartitionTable(new MemoryStream(backupOnly, false), geometry).Count);
     }
 
+    /// <summary>
+    /// Writes update the backup copy before the primary (UEFI asks for it, and gdisk's SaveGPTData does it), and
+    /// Initialize writes the protective MBR last, as gdisk does. An interrupted Initialize or partition change then
+    /// leaves the previous primary, and so the previous table, readable.
+    /// </summary>
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void WritesUpdateTheBackupBeforeThePrimary(int sectorSize)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var disk = new WriteLog();
+        disk.SetLength(Capacity);
+
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        Assert.Equal(new[] { "backup", "primary", "MBR" }, WrittenRegions(disk, sectorSize, Capacity));
+
+        disk.Writes.Clear();
+        table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        Assert.Equal(new[] { "backup", "primary" }, WrittenRegions(disk, sectorSize, Capacity));
+    }
+
     /// <summary>A read-only disk with a damaged copy is read from the other copy, and nothing is written.</summary>
     [Theory]
     [InlineData(GptDamage.BackupHeader)]
@@ -659,6 +683,50 @@ public class GuidPartitionTableTest
             }
 
             Assert.Fail($"The disk changed at byte {i}");
+        }
+    }
+
+    /// <summary>The GPT regions <paramref name="disk"/>'s writes went to, in order, repeats folded.</summary>
+    private static string[] WrittenRegions(WriteLog disk, int sectorSize, long capacity)
+    {
+        var firstBackupLba = (capacity / sectorSize) - 1 - (EntryArrayBytes / sectorSize);
+        var regions = new List<string>();
+        foreach (var position in disk.Writes)
+        {
+            var lba = position / sectorSize;
+            var region = lba == 0 ? "MBR" : lba >= firstBackupLba ? "backup" : "primary";
+            if (regions.Count == 0 || regions[regions.Count - 1] != region)
+            {
+                regions.Add(region);
+            }
+        }
+
+        return regions.ToArray();
+    }
+
+    /// <summary>A memory stream that records the position of every write.</summary>
+    private sealed class WriteLog : MemoryStream
+    {
+        public List<long> Writes { get; } = new();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes.Add(Position);
+            base.Write(buffer, offset, count);
+        }
+
+#if NETCOREAPP
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Writes.Add(Position);
+            base.Write(buffer);
+        }
+#endif
+
+        public override void WriteByte(byte value)
+        {
+            Writes.Add(Position);
+            base.WriteByte(value);
         }
     }
 }
