@@ -327,4 +327,30 @@ public class GuidPartitionTableTest
         Assert.Equal(GuidPartitionTypes.WindowsBasicData, reopened[index].GuidType);
         Assert.Equal(table[index].FirstSector, reopened[index].FirstSector);
     }
+
+    /// <summary>
+    /// The rest of a GPT header's block after HeaderSize is reserved and must be zero (UEFI 2.10, 5.3.2). A header read
+    /// back from disk caches only its HeaderSize bytes, and sectors larger than 1024 bytes were written from an
+    /// uninitialized array, so a header written after the table was read back (to create or delete a partition, or to
+    /// repair the other copy) could carry old process memory there. Writing into a buffer full of other bytes shows it
+    /// on every target framework.
+    /// </summary>
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void HeaderWritesZeroTheRestOfTheBlock(int sectorSize)
+    {
+        var written = new byte[sectorSize];
+        new GptHeader(sectorSize) { HeaderLba = 1, AlternateHeaderLba = 99, PartitionEntriesLba = 2 }.WriteTo(written);
+
+        var header = new GptHeader(sectorSize);
+        Assert.True(header.ReadFrom(written));
+
+        var block = new byte[sectorSize];
+        block.AsSpan().Fill(0xCC);
+        header.WriteTo(block);
+
+        Assert.Equal(written, block);
+        Assert.Equal(new byte[sectorSize - header.HeaderSize], block.AsSpan(header.HeaderSize).ToArray());
+    }
 }

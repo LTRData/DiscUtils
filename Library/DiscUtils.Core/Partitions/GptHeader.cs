@@ -107,6 +107,10 @@ internal class GptHeader
 
     public void WriteTo(Span<byte> buffer)
     {
+        // The rest of the block after the header is reserved and must be zero (UEFI 2.10, 5.3.2). Callers may pass an
+        // uninitialized sector buffer, and a header read from disk caches only HeaderSize bytes, so clear it first.
+        buffer.Clear();
+
         // First, copy the cached header to allow for unknown fields
         Buffer.CopyTo(buffer);
 
