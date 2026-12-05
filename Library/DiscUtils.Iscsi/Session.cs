@@ -44,6 +44,9 @@ public sealed class Session : IDisposable
     /// </summary>
     private readonly Dictionary<string, string> _negotiatedParameters;
 
+    /// <summary>The negotiated keys of the session that DiscUtils proposed and the target has not answered yet.</summary>
+    private readonly HashSet<string> _unansweredProposals = [];
+
     private ushort _nextConnectionId;
 
     internal Session(SessionType type, string targetName, params TargetAddress[] addresses)
@@ -273,23 +276,17 @@ public sealed class Session : IDisposable
     /// <param name="lun">The LUN to read from.</param>
     /// <param name="startBlock">The first block to read.</param>
     /// <param name="blockCount">The number of blocks to read.</param>
-    /// <param name="buffer">The buffer to fill.</param>
-    /// <returns>The number of bytes read.</returns>
+    /// <param name="buffer">The buffer to fill. Its length is the command's Expected Data Transfer Length, so it may be
+    /// larger than the blocks.</param>
+    /// <returns>The number of bytes the target transferred, checked against its residual where it reports one
+    /// (RFC 7143 11.4.5): fewer than the buffer if the buffer is larger than the blocks, or if the target read less.
+    /// <see cref="Disk.Content"/> treats a short read as an error.</returns>
+    /// <exception cref="ScsiCommandException">The target completed the READ with an error status.</exception>
+    /// <exception cref="InvalidProtocolException">The target broke the protocol, for example with a residual that
+    /// contradicts the data it sent; the connection is faulted.</exception>
     public int Read(long lun, long startBlock, int blockCount, Span<byte> buffer)
     {
-        checked
-        {
-            if (startBlock + blockCount >= uint.MaxValue || blockCount >= ushort.MaxValue)
-            {
-                var cmd = new ScsiRead16Command((ulong)lun, startBlock, blockCount);
-                return Send(cmd, default, buffer);
-            }
-            else
-            {
-                var cmd = new ScsiRead10Command((ulong)lun, (uint)startBlock, (ushort)blockCount);
-                return Send(cmd, default, buffer);
-            }
-        }
+        return Send(CreateReadCommand(lun, startBlock, blockCount), default, buffer);
     }
 
     /// <summary>
@@ -298,23 +295,56 @@ public sealed class Session : IDisposable
     /// <param name="lun">The LUN to read from.</param>
     /// <param name="startBlock">The first block to read.</param>
     /// <param name="blockCount">The number of blocks to read.</param>
-    /// <param name="buffer">The buffer to fill.</param>
+    /// <param name="buffer">The buffer to fill, as for <see cref="Read"/>.</param>
     /// <param name="cancellationToken"></param>
-    /// <returns>The number of bytes read.</returns>
+    /// <returns>The number of bytes the target transferred, as for <see cref="Read"/>.</returns>
+    /// <exception cref="ScsiCommandException">As for <see cref="Read"/>.</exception>
+    /// <exception cref="InvalidProtocolException">As for <see cref="Read"/>.</exception>
     public ValueTask<int> ReadAsync(long lun, long startBlock, int blockCount, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        return SendAsync(CreateReadCommand(lun, startBlock, blockCount), default, buffer, cancellationToken);
+    }
+
+    /// <summary>
+    /// Reads whole blocks from a LUN, all of them or none: the block-storage read of <see cref="DiskStream"/>.
+    /// </summary>
+    /// <param name="lun">The LUN to read from.</param>
+    /// <param name="startBlock">The first block to read.</param>
+    /// <param name="blockCount">The number of blocks to read.</param>
+    /// <param name="blockSize">The LUN's block size.</param>
+    /// <param name="buffer">The buffer to fill: at least <paramref name="blockCount"/> blocks.</param>
+    /// <returns>The number of bytes read: always all the blocks.</returns>
+    /// <exception cref="IscsiException">The target completed the READ without sending all the blocks, or with a
+    /// residual: a short read of a block device is an error, not a short count.</exception>
+    internal int ReadBlocks(long lun, long startBlock, int blockCount, int blockSize, Span<byte> buffer)
+    {
+        return Send(CreateReadCommand(lun, startBlock, blockCount), default, buffer[..checked(blockCount * blockSize)], fixedLength: true);
+    }
+
+    /// <summary>
+    /// Reads whole blocks from a LUN, all of them or none, as <see cref="ReadBlocks"/>.
+    /// </summary>
+    /// <param name="lun">The LUN to read from.</param>
+    /// <param name="startBlock">The first block to read.</param>
+    /// <param name="blockCount">The number of blocks to read.</param>
+    /// <param name="blockSize">The LUN's block size.</param>
+    /// <param name="buffer">The buffer to fill: at least <paramref name="blockCount"/> blocks.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The number of bytes read: always all the blocks.</returns>
+    /// <exception cref="IscsiException">As for <see cref="ReadBlocks"/>.</exception>
+    internal ValueTask<int> ReadBlocksAsync(long lun, long startBlock, int blockCount, int blockSize, Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        return SendAsync(CreateReadCommand(lun, startBlock, blockCount), default, buffer[..checked(blockCount * blockSize)], fixedLength: true, cancellationToken);
+    }
+
+    /// <summary>READ(10), or READ(16) for LBAs or block counts READ(10) cannot hold.</summary>
+    private static ScsiCommand CreateReadCommand(long lun, long startBlock, int blockCount)
     {
         checked
         {
-            if (startBlock + blockCount >= uint.MaxValue || blockCount >= ushort.MaxValue)
-            {
-                var cmd = new ScsiRead16Command((ulong)lun, startBlock, blockCount);
-                return SendAsync(cmd, default, buffer, cancellationToken);
-            }
-            else
-            {
-                var cmd = new ScsiRead10Command((ulong)lun, (uint)startBlock, (ushort)blockCount);
-                return SendAsync(cmd, default, buffer, cancellationToken);
-            }
+            return startBlock + blockCount >= uint.MaxValue || blockCount >= ushort.MaxValue
+                ? new ScsiRead16Command((ulong)lun, startBlock, blockCount)
+                : new ScsiRead10Command((ulong)lun, (uint)startBlock, (ushort)blockCount);
         }
     }
 
@@ -326,6 +356,11 @@ public sealed class Session : IDisposable
     /// <param name="blockCount">The number of blocks to write.</param>
     /// <param name="blockSize">The size of each block (must match the actual LUN geometry).</param>
     /// <param name="buffer">The data to write.</param>
+    /// <returns>The number of bytes written: always all the blocks.</returns>
+    /// <exception cref="IscsiException">The target completed the WRITE without receiving and using all the blocks
+    /// (it asked for less, or reported a residual): a short write is an error, not a short count.</exception>
+    /// <exception cref="ScsiCommandException">The target completed the WRITE with an error status.</exception>
+    /// <exception cref="InvalidProtocolException">The target broke the protocol; the connection is faulted.</exception>
     public int Write(long lun, long startBlock, int blockCount, int blockSize, ReadOnlySpan<byte> buffer)
     {
         checked
@@ -333,12 +368,12 @@ public sealed class Session : IDisposable
             if (startBlock + blockCount >= uint.MaxValue || blockCount >= ushort.MaxValue)
             {
                 var cmd = new ScsiWrite16Command((ulong)lun, startBlock, blockCount);
-                return Send(cmd, buffer[..(blockCount * blockSize)], default);
+                return Send(cmd, buffer[..(blockCount * blockSize)], default, fixedLength: true);
             }
             else
             {
                 var cmd = new ScsiWrite10Command((ulong)lun, (uint)startBlock, (ushort)blockCount);
-                return Send(cmd, buffer[..(blockCount * blockSize)], default);
+                return Send(cmd, buffer[..(blockCount * blockSize)], default, fixedLength: true);
             }
         }
     }
@@ -352,6 +387,11 @@ public sealed class Session : IDisposable
     /// <param name="blockSize">The size of each block (must match the actual LUN geometry).</param>
     /// <param name="buffer">The data to write.</param>
     /// <param name="cancellationToken"></param>
+    /// <returns>The number of bytes written: always all the blocks.</returns>
+    /// <exception cref="IscsiException">The target completed the WRITE without receiving and using all the blocks
+    /// (it asked for less, or reported a residual): a short write is an error, not a short count.</exception>
+    /// <exception cref="ScsiCommandException">The target completed the WRITE with an error status.</exception>
+    /// <exception cref="InvalidProtocolException">The target broke the protocol; the connection is faulted.</exception>
     public ValueTask<int> WriteAsync(long lun, long startBlock, int blockCount, int blockSize, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         checked
@@ -359,12 +399,12 @@ public sealed class Session : IDisposable
             if (startBlock + blockCount >= uint.MaxValue || blockCount >= ushort.MaxValue)
             {
                 var cmd = new ScsiWrite16Command((ulong)lun, startBlock, blockCount);
-                return SendAsync(cmd, buffer[..(blockCount * blockSize)], default, cancellationToken);
+                return SendAsync(cmd, buffer[..(blockCount * blockSize)], default, fixedLength: true, cancellationToken);
             }
             else
             {
                 var cmd = new ScsiWrite10Command((ulong)lun, (uint)startBlock, (ushort)blockCount);
-                return SendAsync(cmd, buffer[..(blockCount * blockSize)], default, cancellationToken);
+                return SendAsync(cmd, buffer[..(blockCount * blockSize)], default, fixedLength: true, cancellationToken);
             }
         }
     }
@@ -376,7 +416,12 @@ public sealed class Session : IDisposable
     /// <param name="command">The command (a SCSI Command Descriptor Block, aka CDB).</param>
     /// <param name="outBuffer">Buffer of data to send with the command (or <c>null</c>).</param>
     /// <param name="inBuffer">Buffer to receive data from the command (or <c>null</c>).</param>
-    /// <returns>The number of bytes of data received.</returns>
+    /// <returns>The number of bytes the target transferred: for a command that receives data, the bytes received; for
+    /// one that sends data, the bytes the target used (those it asked for, less any residual underflow it reports). A
+    /// command may legitimately transfer less than its buffer (RFC 7143 11.4.5.3).</returns>
+    /// <exception cref="NotSupportedException">Both buffers are non-empty: bidirectional commands are not supported.</exception>
+    /// <exception cref="ScsiCommandException">The target completed the command with an error status.</exception>
+    /// <exception cref="InvalidProtocolException">The target broke the protocol; the connection is faulted.</exception>
     /// <remarks>
     /// <para>This method permits the caller to send raw SCSI commands to a LUN.</para>
     /// <para>The command .</para>
@@ -436,6 +481,10 @@ public sealed class Session : IDisposable
                 {
                     parameters.Add(attr.Name, ProtocolKeyAttribute.GetValueAsString(value, propInfo.PropertyType));
                     _negotiatedParameters.Add(attr.Name, string.Empty);
+                    if (attr.Type == KeyType.Negotiated)
+                    {
+                        _unansweredProposals.Add(attr.Name);
+                    }
                 }
             }
         }
@@ -451,21 +500,32 @@ public sealed class Session : IDisposable
             {
                 if (inParameters[attr.Name] != null)
                 {
-                    var value = ProtocolKeyAttribute.GetValueAsObject(inParameters[attr.Name], propInfo.PropertyType);
-
-                    propInfo.GetSetMethod(true).Invoke(this, [value]);
-                    inParameters.Remove(attr.Name);
-
-                    if (attr.Type == KeyType.Negotiated && !_negotiatedParameters.ContainsKey(attr.Name))
+                    if (attr.Name == "FirstBurstLength" && !_negotiatedParameters.ContainsKey(attr.Name))
                     {
-                        value = propInfo.GetGetMethod(true).Invoke(this, null);
-                        outParameters.Add(attr.Name, ProtocolKeyAttribute.GetValueAsString(value, propInfo.PropertyType));
+                        // FirstBurstLength must not exceed MaxBurstLength (13.14), which is consumed first (properties
+                        // come in declaration order): DiscUtils never agrees to a larger FirstBurstLength itself.
+                        FirstBurstLength = Math.Min(FirstBurstLength, MaxBurstLength);
+                    }
+
+                    var answer = attr.Consume(this, propInfo, inParameters[attr.Name], _negotiatedParameters.ContainsKey(attr.Name));
+                    inParameters.Remove(attr.Name);
+                    _unansweredProposals.Remove(attr.Name);
+
+                    if (answer != null)
+                    {
+                        outParameters.Add(attr.Name, answer);
                         _negotiatedParameters.Add(attr.Name, string.Empty);
                     }
                 }
             }
         }
     }
+
+    /// <summary>
+    /// Settles the keys of the session that DiscUtils proposed and the target did not answer, at the end of the
+    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered(object, ICollection{string})"/>).
+    /// </summary>
+    internal void CompleteNegotiation() => ProtocolKeyAttribute.CompleteUnanswered(this, _unansweredProposals);
 
     #region Protocol Features
 
@@ -490,7 +550,7 @@ public sealed class Session : IDisposable
     [ProtocolKey("SessionType", null, KeyUsagePhase.SecurityNegotiation, KeySender.Initiator, KeyType.Declarative, UsedForDiscovery = true)]
     internal SessionType SessionType { get; set; }
 
-    [ProtocolKey("MaxConnections", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxConnections", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 1, MaximumValue = 65535)]
     internal int MaxConnections { get; set; }
 
     [ProtocolKey("InitiatorAlias", "", KeyUsagePhase.All, KeySender.Initiator, KeyType.Declarative)]
@@ -499,34 +559,34 @@ public sealed class Session : IDisposable
     [ProtocolKey("TargetPortalGroupTag", null, KeyUsagePhase.SecurityNegotiation, KeySender.Target, KeyType.Declarative)]
     internal int TargetPortalGroupTag { get; set; }
 
-    [ProtocolKey("InitialR2T", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("InitialR2T", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool InitialR2T { get; set; }
 
-    [ProtocolKey("ImmediateData", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("ImmediateData", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.And)]
     internal bool ImmediateData { get; set; }
 
-    [ProtocolKey("MaxBurstLength", "262144", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxBurstLength", "262144", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 512, MaximumValue = 16777215)]
     internal int MaxBurstLength { get; set; }
 
-    [ProtocolKey("FirstBurstLength", "65536", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("FirstBurstLength", "65536", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 512, MaximumValue = 16777215)]
     internal int FirstBurstLength { get; set; }
 
-    [ProtocolKey("DefaultTime2Wait", "2", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DefaultTime2Wait", "2", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Maximum, MinimumValue = 0, MaximumValue = 3600)]
     internal int DefaultTime2Wait { get; set; }
 
-    [ProtocolKey("DefaultTime2Retain", "20", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DefaultTime2Retain", "20", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 0, MaximumValue = 3600)]
     internal int DefaultTime2Retain { get; set; }
 
-    [ProtocolKey("MaxOutstandingR2T", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("MaxOutstandingR2T", "1", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 1, MaximumValue = 65535)]
     internal int MaxOutstandingR2T { get; set; }
 
-    [ProtocolKey("DataPDUInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DataPDUInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool DataPDUInOrder { get; set; }
 
-    [ProtocolKey("DataSequenceInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("DataSequenceInOrder", "Yes", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Or)]
     internal bool DataSequenceInOrder { get; set; }
 
-    [ProtocolKey("ErrorRecoveryLevel", "0", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true)]
+    [ProtocolKey("ErrorRecoveryLevel", "0", KeyUsagePhase.OperationalNegotiation, KeySender.Both, KeyType.Negotiated, LeadingConnectionOnly = true, Result = KeyResultFunction.Minimum, MinimumValue = 0, MaximumValue = 2)]
     internal int ErrorRecoveryLevel { get; set; }
 
     #endregion
@@ -540,9 +600,10 @@ public sealed class Session : IDisposable
     /// <param name="outBuffer">The data to send with the command.</param>
     /// <param name="inBuffer">The buffer to fill with returned data.</param>
     /// <returns>The number of bytes received.</returns>
-    private int Send(ScsiCommand cmd, ReadOnlySpan<byte> outBuffer, Span<byte> inBuffer)
+    /// <param name="fixedLength">Whether the command must transfer all of its data (a READ or WRITE of whole blocks).</param>
+    private int Send(ScsiCommand cmd, ReadOnlySpan<byte> outBuffer, Span<byte> inBuffer, bool fixedLength = false)
     {
-        return ActiveConnection.Send(cmd, outBuffer, inBuffer);
+        return ActiveConnection.Send(cmd, outBuffer, inBuffer, fixedLength);
     }
 
     /// <summary>
@@ -556,6 +617,20 @@ public sealed class Session : IDisposable
     private ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, CancellationToken cancellationToken)
     {
         return ActiveConnection.SendAsync(cmd, outBuffer, inBuffer, cancellationToken);
+    }
+
+    /// <summary>
+    /// Sends an SCSI command (aka task) to a LUN via the connected target.
+    /// </summary>
+    /// <param name="cmd">The command to send.</param>
+    /// <param name="outBuffer">The data to send with the command.</param>
+    /// <param name="inBuffer">The buffer to fill with returned data.</param>
+    /// <param name="fixedLength">Whether the command must transfer all of its data (a READ or WRITE of whole blocks).</param>
+    /// <param name="cancellationToken">Cancels the command.</param>
+    /// <returns>The number of bytes transferred.</returns>
+    private ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, bool fixedLength, CancellationToken cancellationToken)
+    {
+        return ActiveConnection.SendAsync(cmd, outBuffer, inBuffer, fixedLength, cancellationToken);
     }
 
     private T Send<T>(ScsiCommand cmd, ReadOnlySpan<byte> buffer, int expected)
