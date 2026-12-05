@@ -542,6 +542,35 @@ public class GuidPartitionTableTest
         AssertSameBytes(intact, ms.ToArray());
     }
 
+    /// <summary>
+    /// When both copies are valid but list different partitions, as after an interrupted update, the table is the
+    /// primary's, as EDK2 and Linux read it. The backup's entries used to replace the primary's (under the primary's
+    /// header), and the next write copied them into the primary.
+    /// </summary>
+    [Fact]
+    public void OpeningKeepsThePrimaryEntriesWhenBothCopiesAreValid()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var backupStart = (int)(Capacity - SectorSize - EntryArrayBytes);
+        var olderBackup = ms.ToArray().AsSpan(backupStart).ToArray();
+        table.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        olderBackup.CopyTo(ms.GetBuffer().AsSpan(backupStart));
+
+        var reopened = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(2, reopened.Count);
+
+        reopened.Create(1024 * 1024, WellKnownPartitionType.WindowsFat, false);
+        Assert.Equal(3, new GuidPartitionTable(ms, geometry).Count);
+        var backupOnly = ms.ToArray();
+        backupOnly[SectorSize + 56] ^= 0xFF;
+        Assert.Equal(3, new GuidPartitionTable(new MemoryStream(backupOnly, false), geometry).Count);
+    }
+
     /// <summary>A read-only disk with a damaged copy is read from the other copy, and nothing is written.</summary>
     [Theory]
     [InlineData(GptDamage.BackupHeader)]

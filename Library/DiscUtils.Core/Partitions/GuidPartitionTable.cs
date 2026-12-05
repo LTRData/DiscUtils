@@ -444,7 +444,9 @@ public sealed class GuidPartitionTable : PartitionTable
 
             disk.ReadExactly(sector);
 
-            if (!_secondaryHeader.ReadFrom(sector) || !MirrorsPrimary(_secondaryHeader) || !ReadEntries(_secondaryHeader))
+            // The primary's entries stay the table's, as EDK2 and Linux read it; the secondary's are only checked.
+            if (!_secondaryHeader.ReadFrom(sector) || !MirrorsPrimary(_secondaryHeader)
+                || _secondaryHeader.EntriesCrc != CalcEntriesCrc(ReadEntryArray(_secondaryHeader)))
             {
                 RebuildSecondary(disk);
             }
@@ -636,9 +638,7 @@ public sealed class GuidPartitionTable : PartitionTable
     [MemberNotNullWhen(true, nameof(_entryBuffer))]
     private bool ReadEntries(GptHeader header)
     {
-        _diskData.Position = header.PartitionEntriesLba * _diskGeometry.BytesPerSector;
-
-        var buffer = _diskData.ReadExactly((int)(header.PartitionEntrySize * header.PartitionEntryCount));
+        var buffer = ReadEntryArray(header);
 
         if (header.EntriesCrc != CalcEntriesCrc(buffer))
         {
@@ -647,6 +647,12 @@ public sealed class GuidPartitionTable : PartitionTable
 
         _entryBuffer = buffer;
         return true;
+    }
+
+    private byte[] ReadEntryArray(GptHeader header)
+    {
+        _diskData.Position = header.PartitionEntriesLba * _diskGeometry.BytesPerSector;
+        return _diskData.ReadExactly((int)(header.PartitionEntrySize * header.PartitionEntryCount));
     }
 
     private IEnumerable<GptEntry> GetAllEntries()
