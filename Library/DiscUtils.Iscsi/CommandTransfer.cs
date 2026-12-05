@@ -175,9 +175,14 @@ internal sealed class CommandTransfer
 
     /// <summary>
     /// The SCSI Command PDU, with the command's immediate data. As InitialR2T=Yes, no other data is sent unsolicited,
-    /// so its F bit is always set. Immediate data is at most FirstBurstLength (13.14), which must not exceed
-    /// MaxBurstLength (taken as the smaller of the two should a target have negotiated otherwise), and, as the data
-    /// segment of this PDU, at most the MaxRecvDataSegmentLength the target declared (13.12).
+    /// so its F bit is always set. Immediate data is at most FirstBurstLength (13.14) and, as the data segment of this
+    /// PDU, at most the MaxRecvDataSegmentLength the target declared (13.12).
+    /// <para>
+    /// Interoperability policy: FirstBurstLength must not exceed MaxBurstLength (13.14), and a conforming target that
+    /// negotiates a MaxBurstLength below the default FirstBurstLength proposes a smaller FirstBurstLength too. DiscUtils
+    /// does not check this integrity rule (an initiator may, 6.2) and does not fail the login over it; should a target
+    /// leave FirstBurstLength larger, the immediate data is held to MaxBurstLength as well.
+    /// </para>
     /// </summary>
     /// <param name="outBuffer">The command's output data.</param>
     /// <returns>The PDU to send.</returns>
