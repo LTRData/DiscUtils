@@ -52,7 +52,7 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         : base(type, name, id, flags)
     {
         _nonResidentFlag = 1;
-        DataRuns = [new DataRun(firstCluster, (long)numClusters, false)];
+        DataRuns = numClusters == 0 ? [] : [new DataRun(firstCluster, checked((long)numClusters), false)];
         _lastVCN = numClusters - 1;
         _dataAllocatedSize = bytesPerCluster * numClusters;
         _dataRealSize = bytesPerCluster * numClusters;
@@ -77,15 +77,15 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
             _compressionUnitSize = DefaultCompressionUnitSize;
         }
 
-        if (dataRuns != null && dataRuns.Count != 0)
+        // An extent without runs ends one cluster before it starts, so an empty
+        // attribute has HighestVcn = LowestVcn - 1 (that is -1 for the first extent).
+        _lastVCN = unchecked(_startingVCN - 1);
+        if (dataRuns != null)
         {
-            _lastVCN = _startingVCN;
             foreach (var run in dataRuns)
             {
-                _lastVCN += (ulong)run.RunLength;
+                _lastVCN = unchecked(_lastVCN + (ulong)run.RunLength);
             }
-
-            _lastVCN -= 1;
         }
     }
 
@@ -166,6 +166,17 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         }
     }
 
+    internal bool HasImplicitHighestVcn { get; private set; }
+
+    internal void ValidateImplicitCoverage(long clusterSize, int extentCount)
+    {
+        if (HasImplicitHighestVcn && (extentCount != 1 || AllocatedLength < 0 ||
+            AllocatedLength % clusterSize != 0 || AllocatedLength / clusterSize != LastVcn + 1))
+        {
+            throw new IOException("Implicit highest VCN disagrees with the single extent allocation");
+        }
+    }
+
     public override long StartVcn => (long)_startingVCN;
 
     public void ReplaceRun(DataRun oldRun, DataRun newRun)
@@ -224,6 +235,7 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
     public override IBuffer GetReadOnlyDataBuffer(INtfsContext context)
     {
+        ValidateImplicitCoverage(context.BiosParameterBlock.BytesPerCluster, 1);
         return new NonResidentDataBuffer(context, this);
     }
 
@@ -331,7 +343,10 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
         _lastVCN = (ulong)splitVcn - 1;
 
-        return new NonResidentAttributeRecord(_type, _name, 0, _flags, splitVcn, newRecordRuns);
+        return new NonResidentAttributeRecord(_type, _name, 0, _flags, splitVcn, newRecordRuns)
+        {
+            _compressionUnitSize = _compressionUnitSize,
+        };
     }
 
     public override void Dump(TextWriter writer, string indent)
@@ -363,6 +378,13 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
         DataRuns = null;
 
         base.Read(buffer, out length);
+        if (length < 0x40)
+        {
+            throw new IOException("Corrupt attribute, nonresident header outside of attribute");
+        }
+
+        // Nothing below may read past this attribute into the next one.
+        buffer = buffer[..length];
 
         _startingVCN = EndianUtilities.ToUInt64LittleEndian(buffer[0x10..]);
         _lastVCN = EndianUtilities.ToUInt64LittleEndian(buffer[0x18..]);
@@ -374,24 +396,71 @@ internal sealed class NonResidentAttributeRecord : AttributeRecord
 
         if ((Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0 && _dataRunsOffset > 0x40)
         {
+            if (length < 0x48)
+            {
+                throw new IOException("Incomplete compressed size in nonresident header");
+            }
             _compressedSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x40..]);
         }
 
+        var headerLength = (Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0 && _dataRunsOffset > 0x40
+            ? 0x48 : 0x40;
+        if (_dataRunsOffset < headerLength || _dataRunsOffset >= length)
+        {
+            throw new IOException("Corrupt attribute, mapping pairs outside of attribute");
+        }
+
+        // The pairs end with a zero header byte, which must lie inside this attribute too.
+        var pairs = buffer;
         DataRuns = [];
         int pos = _dataRunsOffset;
-        while (pos < length)
+        long vcn = StartVcn, lcn = 0;
+        if (vcn < 0)
         {
-            var run = new DataRun();
-            var len = run.Read(buffer[pos..]);
+            throw new IOException("Invalid lowest VCN");
+        }
+        while (true)
+        {
+            if (pos >= pairs.Length)
+            {
+                throw new IOException("Corrupt attribute, mapping pairs are not terminated");
+            }
 
-            // Length 1 means there was only a header byte (i.e. terminator)
-            if (len == 1)
+            if (pairs[pos] == 0)
             {
                 break;
             }
 
+            var run = new DataRun();
+            pos += run.Read(pairs[pos..]);
+            if (run.RunLength > long.MaxValue - vcn)
+            {
+                throw new IOException("Virtual run exceeds the addressable cluster range");
+            }
+            vcn += run.RunLength;
+            if (!run.IsSparse)
+            {
+                if (run.RunOffset < -lcn || run.RunOffset > long.MaxValue - lcn)
+                {
+                    throw new IOException("Invalid relative physical cluster address");
+                }
+                lcn += run.RunOffset;
+                if (run.RunLength > long.MaxValue - lcn)
+                {
+                    throw new IOException("Physical run exceeds the addressable cluster range");
+                }
+            }
             DataRuns.Add(run);
-            pos += len;
+        }
+        if (StartVcn == 0 && LastVcn == 0 && vcn != 1)
+        {
+            // Some single-extent attributes use zero for an unspecified highest VCN.
+            HasImplicitHighestVcn = true;
+            LastVcn = vcn - 1;
+        }
+        else if (LastVcn != vcn - 1)
+        {
+            throw new IOException("Mapping pairs do not cover the declared VCN interval");
         }
     }
 }

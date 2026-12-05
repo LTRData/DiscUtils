@@ -22,6 +22,7 @@
 
 using System;
 using System.Buffers;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ntfs;
@@ -57,9 +58,20 @@ internal class IndexBlock : FixupRecordBase
             stream.ReadExactly(span);
             FromBytes(span);
         }
+        catch (ArgumentOutOfRangeException e)
+        {
+            throw new InvalidDataException("Corrupt index block, entry outside of the block", e);
+        }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        // A stale or misdirected block would put the entries of another part of the tree here.
+        if (_indexBlockVcn != (ulong)parentEntry.ChildrenVirtualCluster)
+        {
+            throw new InvalidDataException(
+                $"Corrupt index block, the block at VCN {parentEntry.ChildrenVirtualCluster} identifies itself as VCN {_indexBlockVcn}");
         }
     }
 
@@ -94,7 +106,7 @@ internal class IndexBlock : FixupRecordBase
         {
             Array.Clear(buffer, 0, bufferSize);
 
-            ToBytes(buffer);
+            ToBytes(buffer.AsSpan(0, bufferSize));
 
             var stream = _index.AllocationStream;
             stream.Position = _streamPosition;
@@ -112,6 +124,11 @@ internal class IndexBlock : FixupRecordBase
         // Skip FixupRecord fields...
         _logSequenceNumber = EndianUtilities.ToUInt64LittleEndian(buffer[0x08..]);
         _indexBlockVcn = EndianUtilities.ToUInt64LittleEndian(buffer[0x10..]);
+        var firstEntry = EndianUtilities.ToUInt32LittleEndian(buffer[FieldSize..]);
+        if (UpdateSequenceOffset + UpdateSequenceSize > FieldSize + (long)firstEntry)
+        {
+            throw new InvalidDataException("Index entries overlap the update sequence array");
+        }
         Node = new IndexNode(WriteToDisk, UpdateSequenceSize, _index, _isRoot, buffer[FieldSize..]);
     }
 

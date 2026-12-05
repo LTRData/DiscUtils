@@ -41,6 +41,17 @@ internal sealed class NtfsLogAnalysis
         RestartRecord = restart;
     }
 
+    private readonly Dictionary<int, ulong> _bindingStarts = [];
+    private readonly HashSet<int> _reopenedHandles = [];
+
+    internal void RequireUndoBinding(NtfsLogRecord record)
+    {
+        if (_bindingStarts.TryGetValue(record.TargetAttribute, out var start) && record.Lsn < start)
+        {
+            throw new JournalException($"Undo at {record.Lsn:X} requires an earlier attribute binding");
+        }
+    }
+
     public LfsLog Log { get; }
 
     public NtfsRestartRecord RestartRecord { get; }
@@ -383,6 +394,17 @@ internal sealed class NtfsLogAnalysis
             throw new JournalException($"Log record {lfs.Lsn:X} names clusters beyond its dirty page");
         }
 
+        if (_reopenedHandles.Contains(record.TargetAttribute))
+        {
+            for (var i = 0; i < record.Lcns.Length; ++i)
+            {
+                var old = page.Lcns[first + i];
+                if (old != 0 && old != record.Lcns[i])
+                {
+                    throw new JournalException("A reopened dirty page has conflicting physical mappings");
+                }
+            }
+        }
         Array.Copy(record.Lcns, 0, page.Lcns, first, record.Lcns.Length);
     }
 
@@ -425,11 +447,34 @@ internal sealed class NtfsLogAnalysis
         Array.Copy(data.Array, data.Offset, buffer, 0, Math.Min(size, data.Count));
         var entry = OpenAttributeEntry.Parse(buffer, 0, version);
         var name = record.UndoData;
+        if ((name.Count & 1) != 0)
+        {
+            throw new JournalException($"Log record {record.Lsn:X} has an incomplete attribute name");
+        }
         if (name.Count > 0)
         {
             entry.Name = Encoding.Unicode.GetString(name.Array, name.Offset, name.Count);
         }
 
+        OpenAttributes.TryGetValue(record.TargetAttribute, out var previous);
+        var same = previous != null && previous.FileReference == entry.FileReference &&
+            (entry.FileReference >> 48) != 0 && previous.AttributeType == entry.AttributeType &&
+            entry.AttributeType != 0 && previous.BytesPerIndexBuffer == entry.BytesPerIndexBuffer &&
+            string.Equals(previous.Name, entry.Name, StringComparison.Ordinal);
+
+        _reopenedHandles.Add(record.TargetAttribute);
+        if (!same)
+        {
+            // A recorded cluster deletion can obsolete every LCN of the old dirty page.
+            // Reopening the numeric slot, by itself, says nothing about writeback.
+            if (DirtyPages.Any(page => page.TargetAttribute == record.TargetAttribute &&
+                                       page.Lcns.Any(lcn => lcn != 0)))
+            {
+                throw new JournalException($"Attribute handle {record.TargetAttribute:X} still has dirty pages from an unresolved binding");
+            }
+            DirtyPages.RemoveAll(page => page.TargetAttribute == record.TargetAttribute);
+            _bindingStarts[record.TargetAttribute] = record.Lsn;
+        }
         OpenAttributes[record.TargetAttribute] = entry;
     }
 }

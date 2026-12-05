@@ -37,3 +37,9 @@ The ntfs-3g read-write probe returned 0, all 120 expected files were listed,
 and the payload and raw primary/mirror records 5 and 9 matched. The paired
 native Windows observations and the implemented policy are documented in the
 [F19 investigation](ntfs-mft-mirror-maintenance.md).
+
+## Bootstrap, index and collation checks
+
+The initial physical FILE identifies an allocated, standalone MFT record zero. The mount resolves further records through the currently proven, ordinary unnamed MFT DATA extents, including low-numbered slots. Each carrier must match the full list reference, base reference, type, name, attribute ID and lowest VCN. Each extent restarts its relative LCN at zero. Checked mapping coverage and volume bounds precede use of the completed MFT. FILE and INDX update sequences protect 512-byte strides and the array fits before the first protected sector tail. Index allocation blocks have independent geometry from FILE records and clusters. A view index's value begins at the offset stored in the entry. [Multi-sector header](https://learn.microsoft.com/en-us/windows/win32/devnotes/multi-sector-header)
+
+The filename collation table supplies UTF-16 mappings. Writable mounts require the complete 65,536-entry table and validate its printable ASCII entries. A shorter even-sized table containing the entire printable ASCII range is accepted for read-only inspection. Code units beyond it compare by identity. This is a forensic fallback with bounded coverage. No host Unicode substitution participates in mounted-volume collation. The native implementation also validates the printable ASCII range. [ntfs-3g 2022.10.3 volume startup](https://github.com/tuxera/ntfs-3g/blob/2022.10.3/libntfs-3g/volume.c)

@@ -263,10 +263,45 @@ public static class NtfsJournal
             LogVersion = $"{log.Restart.MajorVersion}.{log.Restart.MinorVersion}",
         };
 
-        if (!log.Restart.RequiresRecovery)
+        if (log.Restart.InUseClientList == LfsRestartPage.NoClient)
         {
-            info.Detail = "the journal is marked cleanly closed or has no client in use";
+            info.Detail = "the journal is cleanly closed: it has no client in use";
             return info;
+        }
+
+        if (log.Restart.IsClean)
+        {
+            if (log.NtfsClient is { RestartLsn: 0 })
+            {
+                if (log.Restart.CurrentLsn != 0)
+                {
+                    info.Status = NtfsJournalStatus.Unsupported;
+                    info.Detail = "the active NTFS client has no checkpoint for the recorded history";
+                    return info;
+                }
+                info.Detail = "the journal is marked cleanly closed and has no recorded history";
+                return info;
+            }
+
+            bool closed;
+            try
+            {
+                closed = log.EndsWithCleanCheckpoint();
+            }
+            catch (JournalException e)
+            {
+                info.Status = NtfsJournalStatus.Unsupported;
+                info.Detail = e.Message;
+                return info;
+            }
+
+            if (closed)
+            {
+                info.Detail = "the journal is marked cleanly closed and ends with its checkpoint";
+                return info;
+            }
+
+            // Marked clean, but the checkpoint is not the end of the log. Windows would read on from it.
         }
 
         Dictionary<long, byte[]> clusters;

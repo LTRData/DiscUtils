@@ -115,6 +115,9 @@ public class ClusterAllocationTest
             buffer.SetCapacity(5 * ClusterBytes);
             Assert.Equal(baseline + 4 * ClusterBytes, fs.UsedSpace);
             buffer.SetCapacity(2 * ClusterBytes);
+            // The record on disk still maps the released clusters. They are freed once it has been rewritten.
+            Assert.Equal(baseline + (4 * ClusterBytes), fs.UsedSpace);
+            stream.Flush();
             Assert.Equal(baseline + ClusterBytes, fs.UsedSpace);
         }
 

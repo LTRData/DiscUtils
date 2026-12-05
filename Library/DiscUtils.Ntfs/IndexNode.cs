@@ -63,12 +63,25 @@ internal class IndexNode
         Header = new IndexHeader(buffer);
         TotalSpaceAvailable = Header.AllocatedSizeOfEntries;
 
+        if (Header.OffsetToFirstEntry < IndexHeader.Size || Header.OffsetToFirstEntry > Header.TotalSizeOfEntries ||
+            Header.TotalSizeOfEntries > Header.AllocatedSizeOfEntries || Header.AllocatedSizeOfEntries > buffer.Length)
+        {
+            throw new InvalidDataException("Corrupt index node, entries outside of the node");
+        }
+
+        // The walk stays inside the used part of the node and stops at the end entry, which must be there.
+        var entries = buffer[..(int)Header.TotalSizeOfEntries];
         _entries = [];
         var pos = (int)Header.OffsetToFirstEntry;
-        while (pos < Header.TotalSizeOfEntries)
+        while (true)
         {
+            if (pos > entries.Length - 0x10)
+            {
+                throw new InvalidDataException("The index node has no end entry");
+            }
+
             var entry = new IndexEntry(index.IsFileIndex);
-            entry.Read(buffer[pos..]);
+            var length = entry.Read(entries[pos..]);
             _entries.Add(entry);
 
             if ((entry.Flags & IndexEntryFlags.End) != 0)
@@ -76,7 +89,7 @@ internal class IndexNode
                 break;
             }
 
-            pos += entry.Size;
+            pos += length;
         }
     }
 
@@ -135,6 +148,19 @@ internal class IndexNode
     }
 
     public bool TryFindEntry(byte[] key, out IndexEntry entry, out IndexNode node)
+    {
+        _index.EnterNode();
+        try
+        {
+            return TryFindEntryInNode(key, out entry, out node);
+        }
+        finally
+        {
+            _index.LeaveNode();
+        }
+    }
+
+    private bool TryFindEntryInNode(byte[] key, out IndexEntry entry, out IndexNode node)
     {
         foreach (var focus in _entries)
         {
@@ -236,6 +262,19 @@ internal class IndexNode
     }
 
     public bool RemoveEntry(byte[] key, out IndexEntry newParentEntry)
+    {
+        _index.EnterNode();
+        try
+        {
+            return RemoveEntryInNode(key, out newParentEntry);
+        }
+        finally
+        {
+            _index.LeaveNode();
+        }
+    }
+
+    private bool RemoveEntryInNode(byte[] key, out IndexEntry newParentEntry)
     {
         var entryIndex = GetEntry(key, out var exactMatch);
         var entry = _entries[entryIndex];
@@ -420,6 +459,19 @@ internal class IndexNode
 
     private IndexEntry AddEntry(IndexEntry newEntry)
     {
+        _index.EnterNode();
+        try
+        {
+            return AddEntryInNode(newEntry);
+        }
+        finally
+        {
+            _index.LeaveNode();
+        }
+    }
+
+    private IndexEntry AddEntryInNode(IndexEntry newEntry)
+    {
         var index = GetEntry(newEntry.KeyBuffer, out var exactMatch);
 
         if (exactMatch)
@@ -479,7 +531,15 @@ internal class IndexNode
     {
         if ((_entries[_entries.Count - 1].Flags & IndexEntryFlags.Node) != 0)
         {
-            return _index.GetSubBlock(_entries[_entries.Count - 1]).Node.FindLargestLeaf();
+            _index.EnterNode();
+            try
+            {
+                return _index.GetSubBlock(_entries[^1]).Node.FindLargestLeaf();
+            }
+            finally
+            {
+                _index.LeaveNode();
+            }
         }
 
         if (_entries.Count > 1 && (_entries[_entries.Count - 2].Flags & IndexEntryFlags.Node) == 0)

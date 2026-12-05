@@ -33,12 +33,17 @@ public sealed class MasterFileTableEntry
 {
     private readonly INtfsContext _context;
     private readonly FileRecord _fileRecord;
+    private readonly FileRecordReference _reference;
 
     private FileRecord Record
     {
         get
         {
             _context.State.ThrowIfFaulted();
+            if (_fileRecord.Reference != _reference)
+            {
+                throw new IOException("The inspected FILE record has changed identity");
+            }
             return _fileRecord;
         }
     }
@@ -47,6 +52,7 @@ public sealed class MasterFileTableEntry
     {
         _context = context;
         _fileRecord = fileRecord;
+        _reference = fileRecord.Reference;
     }
 
     /// <summary>
@@ -107,7 +113,7 @@ public sealed class MasterFileTableEntry
     /// </summary>
     public ICollection<GenericAttribute> Attributes =>
         Record.Attributes
-            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr))
+            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr, IsDetached))
             .AsReadOnly();
 
     public bool HasAttributes() => Record.Attributes.Count > 0;
@@ -125,7 +131,7 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
                 catch when (!_context.State.IsFaulted)
                 {
@@ -150,7 +156,7 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
                 catch when (!_context.State.IsFaulted)
                 {
@@ -166,12 +172,21 @@ public sealed class MasterFileTableEntry
     }
 
     /// <summary>
-    /// Opens an attribute as stream
+    /// Opens an attribute stream for the specified access. Extension and unused records permit read access only.
     /// </summary>
     /// <param name="attr">Attribute to open</param>
-    /// <param name="access">Access</param>
+    /// <param name="access">The requested stream access.</param>
+    /// <returns>The attribute stream, or null if the allocated file has no directory entry.</returns>
     public SparseStream Open(IAttributeLocator attr, FileAccess access)
     {
+        if (IsDetached)
+        {
+            if (access != FileAccess.Read)
+            {
+                throw new IOException("Detached MFT record streams are read-only");
+            }
+            return new BufferStream(GetRawBuffer(attr), FileAccess.Read);
+        }
         var directoryEntry = File.DirectoryEntry;
 
         if (directoryEntry is null)
@@ -191,14 +206,43 @@ public sealed class MasterFileTableEntry
     public long? GetInitializedDataSize(IAttributeLocator attr) =>
         File.GetInitializedDataSize(attr.Identifier, attr.AttributeType);
 
-    public IBuffer GetRawBuffer(IAttributeLocator attr) =>
-        File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+    /// <summary>
+    /// Gets the attribute buffer from the owning file, or a read-only record view for an extension or unused slot.
+    /// </summary>
+    /// <param name="attr">The attribute locator from this entry.</param>
+    /// <returns>The selected attribute buffer.</returns>
+    /// <remarks>After conversion or extent replacement, reacquire the locator and buffer from the current file.
+    /// After deletion or slot reuse, acquire a new entry and verify its identity first.</remarks>
+    public IBuffer GetRawBuffer(IAttributeLocator attr)
+    {
+        if (!IsDetached)
+        {
+            return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+        }
+        var record = Record.GetAttribute(attr.Identifier);
+        if (record == null || record.AttributeType != attr.AttributeType)
+        {
+            throw new FileNotFoundException();
+        }
+        return record.GetInspectionBuffer(_context, detached: true);
+    }
+
+    private bool IsDetached => Record.BaseFile.Value != 0 || (Record.Flags & FileRecordFlags.InUse) == 0;
 
     internal File File
     {
         get
         {
-            _context.State.ThrowIfFaulted();
+            if (!IsDetached)
+            {
+                var current = _context.GetFileByRef(_reference);
+                if (current == null || current.MftReference != _reference)
+                {
+                    throw new IOException("The inspected file is no longer available");
+                }
+                return current;
+            }
+
             return field ??= new File(_context, _fileRecord);
         }
     }

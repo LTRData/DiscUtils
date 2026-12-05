@@ -46,12 +46,17 @@ internal class AttributeListRecord : IDiagnosticTraceable, IByteArraySerializabl
 
     public int ReadFrom(ReadOnlySpan<byte> data)
     {
+        if (data.Length < FixedHeaderSize)
+        {
+            throw new InvalidDataException("Incomplete attribute list record");
+        }
         Type = (AttributeType)EndianUtilities.ToUInt32LittleEndian(data);
         RecordLength = EndianUtilities.ToUInt16LittleEndian(data[0x04..]);
         NameLength = data[0x06];
         NameOffset = data[0x07];
 
-        if (RecordLength < 0x18 || (NameLength > 0 && NameOffset == 0))
+        if (RecordLength < FixedHeaderSize || RecordLength > data.Length ||
+            (NameLength != 0 && (NameOffset < FixedHeaderSize || NameOffset + 2 * NameLength > RecordLength)))
         {
             throw new InvalidDataException("Malformed AttributeList record");
         }
@@ -109,7 +114,7 @@ internal class AttributeListRecord : IDiagnosticTraceable, IByteArraySerializabl
             return val;
         }
 
-        return (int)StartVcn - (int)other.StartVcn;
+        return StartVcn.CompareTo(other.StartVcn);
     }
 
     public void Dump(TextWriter writer, string indent)

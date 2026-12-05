@@ -10,6 +10,103 @@ namespace LibraryTests.Ntfs;
 
 public class CompressionUnitTest
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DetachedResidentRecordExposesReadOnlyContent(bool extension)
+    {
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        var context = fs.GetFile(0).Context;
+        var record = new FileRecord(512, 1024, 42, context.State);
+        if (extension)
+        {
+            record.Flags = FileRecordFlags.InUse;
+            record.BaseFile = new FileRecordReference(41, 1);
+        }
+
+        var id = record.CreateAttribute(AttributeType.Data, null, false, AttributeFlags.None);
+        var resident = (ResidentAttributeRecord)record.GetAttribute(id);
+        byte[] expected = [17, 29];
+        resident.DataBuffer.Write(0, expected, 0, expected.Length);
+        var entry = new DiscUtils.Ntfs.Internals.MasterFileTableEntry(context, record);
+        var locator = entry.EnumerateAttributes(AttributeType.Data).Single();
+        foreach (var buffer in new[] { entry.GetRawBuffer(locator), locator.Content, entry.Attributes.Single().Content })
+        {
+            Assert.False(buffer.CanWrite);
+            Assert.Throws<IOException>(() => buffer.Write(0, new byte[1], 0, 1));
+            Assert.Equal(expected, buffer.ReadAll());
+        }
+        Assert.Throws<IOException>(() => entry.Open(locator, FileAccess.ReadWrite));
+        using var stream = entry.Open(locator, FileAccess.Read);
+        Assert.False(stream.CanWrite);
+        Assert.Equal(17, stream.ReadByte());
+    }
+
+    [Fact]
+    public void InspectionBufferIsInvalidatedByConversion()
+    {
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        var content = new byte[16 * 4096];
+        new Random(23).NextBytes(content);
+        fs.WriteAllBytes("sample", content);
+        var entry = fs.GetMasterFileTable()[fs.GetFileId("sample") & 0x0000FFFFFFFFFFFFL];
+        var locator = entry.EnumerateAttributes(AttributeType.Data).Single();
+        var original = entry.GetRawBuffer(locator);
+        fs.SetAttributes("sample", fs.GetAttributes("sample") | FileAttributes.Compressed);
+        Assert.False(original.CanWrite);
+        Assert.Throws<IOException>(() => original.Write(0, content, 0, 1));
+        var current = entry.GetRawBuffer(locator);
+        var read = new byte[content.Length];
+        Assert.Equal(read.Length, current.Read(0, read, 0, read.Length));
+        Assert.Equal(content, read);
+    }
+
+    [Fact]
+    public void ConversionPublishesCompressedHeadersInEveryExtent()
+    {
+        const int cluster = 4096;
+        using var image = new MemoryStream();
+        using var fs = NtfsTestVolume.Format(image);
+        using var target = fs.OpenFile("target", FileMode.Create);
+        using var donor = fs.OpenFile("donor", FileMode.Create);
+        var block = new byte[cluster];
+        new Random(73).NextBytes(block);
+        for (var i = 0; i < 1120; ++i)
+        {
+            donor.Write(block, 0, block.Length);
+        }
+        donor.Flush();
+        fs.SetAttributes("donor", fs.GetAttributes("donor") | FileAttributes.SparseFile);
+        using var filler = fs.OpenFile("filler", FileMode.Create);
+        filler.SetLength(fs.AvailableSpace - 48L * cluster);
+        filler.Flush();
+        for (var i = 0; i < 1120; i += 2)
+        {
+            donor.Position = (long)i * cluster;
+            donor.Clear(cluster);
+        }
+        donor.Flush();
+        for (var i = 0; i < 470; ++i)
+        {
+            target.Write(block, 0, block.Length);
+        }
+        target.Flush();
+
+        fs.SetAttributes("target", fs.GetAttributes("target") | FileAttributes.Compressed);
+        using var reopened = NtfsTestVolume.RemountReadOnly(image);
+        var file = reopened.GetFile(reopened.GetDirectoryEntry("target")!.Value.Reference);
+        var records = file.GetAttribute(AttributeType.Data, null).Records;
+        Assert.True(records.Count > 1);
+        Assert.All(records, record =>
+        {
+            Assert.Equal(AttributeFlags.Compressed, record.Flags);
+            Assert.Equal(16, ((NonResidentAttributeRecord)record).CompressionUnitSize);
+        });
+        Assert.Equal(Enumerable.Range(0, 470).SelectMany(_ => block), reopened.ReadAllBytes("target"));
+    }
+
     [Fact]
     public void PreparedCompressedUnitClearsTheStoredClusterPadding()
     {

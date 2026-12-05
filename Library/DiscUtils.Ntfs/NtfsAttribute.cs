@@ -96,9 +96,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
         set
         {
-            if (FirstExtent is NonResidentAttributeRecord firstExtent)
+            foreach (var extent in _extents.Values)
             {
-                firstExtent.CompressionUnitSize = value;
+                if (extent is NonResidentAttributeRecord record)
+                {
+                    record.CompressionUnitSize = value;
+                }
             }
         }
     }
@@ -136,7 +139,10 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
         set
         {
-            _primaryRecord.Flags = value;
+            foreach (var extent in _extents.Values)
+            {
+                extent.Flags = value;
+            }
             RawBuffer = null;
         }
     }
@@ -198,8 +204,14 @@ internal class NtfsAttribute : IDiagnosticTraceable
             return field;
         }
 
-        private set;
+        private set
+        {
+            field = value;
+            ++RawBufferGeneration;
+        }
     }
+
+    internal long RawBufferGeneration { get; private set; }
 
     public List<AttributeRecord> Records
     {
@@ -290,13 +302,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
     public bool ReplaceExtent(AttributeReference oldRef, AttributeReference newRef, AttributeRecord record)
     {
-        RawBuffer = null;
-
         if (!_extents.Remove(oldRef))
         {
             return false;
         }
 
+        RawBuffer = null;
         if (oldRef.Equals(Reference) || _extents.Count == 0)
         {
             _primaryRecord = record;

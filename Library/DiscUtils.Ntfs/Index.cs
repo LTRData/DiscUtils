@@ -57,11 +57,14 @@ internal class Index : IDisposable
         var stream = _file.GetStream(AttributeType.IndexRoot, _name)
             ?? throw new FileNotFoundException($"Missing stream '{_name}' in file {file.MftReference.MftIndex} ('{file.BestName}')", $"{file.BestName}:{name}");
 
-        _root = stream.GetContent<IndexRoot>();
-        _comparer = _root.GetCollator(upCase);
+        _root = new IndexRoot();
 
-        using (var s = _file.OpenStream(AttributeType.IndexRoot, _name, FileAccess.Read))
+        using (var s = stream.Open(FileAccess.Read))
         {
+            if (s.Length < IndexRoot.HeaderOffset + IndexHeader.Size || s.Length > bpb.MftRecordSize)
+            {
+                throw new InvalidDataException("Index root exceeds its resident FILE record");
+            }
             byte[] allocated = null;
 
             var buffer = s.Length <= 1024
@@ -71,6 +74,13 @@ internal class Index : IDisposable
             try
             {
                 s.ReadExactly(buffer);
+                _root.ReadFrom(buffer);
+                if (!IndexRoot.IsSupportedBlockSize(IndexBufferSize) ||
+                    _root.RawClustersPerIndexRecord != IndexRoot.GetUnitsPerBlock(bpb.BytesPerCluster, (int)IndexBufferSize))
+                {
+                    throw new InvalidDataException("Invalid index allocation block geometry");
+                }
+                _comparer = _root.GetCollator(upCase);
 
                 _rootNode = new IndexNode(WriteRootNodeToDisk, 0, this, true, buffer[IndexRoot.HeaderOffset..]);
 
@@ -348,8 +358,35 @@ internal class Index : IDisposable
         return false;
     }
 
+    // A valid tree is a few levels deep. A child pointer that leads back to an ancestor never ends.
+    internal const int MaximumDepth = 64;
+
+    private int _depth;
+
+    /// <summary>Counts one more level of recursion into the tree, to be undone with <see cref="LeaveNode"/>.</summary>
+    internal void EnterNode()
+    {
+        if (_depth >= MaximumDepth)
+        {
+            throw new InvalidDataException("Corrupt index, the tree is too deep or loops back on itself");
+        }
+
+        _depth++;
+    }
+
+    internal void LeaveNode() => _depth--;
+
+    private static void CheckDepth(int depth)
+    {
+        if (depth >= MaximumDepth)
+        {
+            throw new InvalidDataException("Corrupt index, the tree is too deep or loops back on itself");
+        }
+    }
+
     internal IndexBlock GetSubBlock(IndexEntry parentEntry)
     {
+        ValidateLookupChild(parentEntry.ChildrenVirtualCluster);
         var block = _blockCache[parentEntry.ChildrenVirtualCluster];
         if (block == null)
         {
@@ -401,17 +438,20 @@ internal class Index : IDisposable
 
     internal void Dump(TextWriter writer, string prefix)
     {
-        NodeAsString(writer, prefix, _rootNode, "R");
+        NodeAsString(writer, prefix, _rootNode, "R", 0);
     }
 
-    protected IEnumerable<IndexEntry> Enumerate(IndexNode node)
+    protected IEnumerable<IndexEntry> Enumerate(IndexNode node) => Enumerate(node, 0);
+
+    private IEnumerable<IndexEntry> Enumerate(IndexNode node, int depth)
     {
+        CheckDepth(depth);
         foreach (var focus in node.Entries)
         {
             if ((focus.Flags & IndexEntryFlags.Node) != 0)
             {
                 var block = GetSubBlock(focus);
-                foreach (var subEntry in Enumerate(block.Node))
+                foreach (var subEntry in Enumerate(block.Node, depth + 1))
                 {
                     yield return subEntry;
                 }
@@ -426,6 +466,7 @@ internal class Index : IDisposable
 
     private IEnumerable<IndexEntry> FindAllIn(IComparable<byte[]> query, IndexNode node, bool validate, int depth)
     {
+        CheckDepth(depth);
         if (validate)
         {
             ValidateLookupNode(node, depth);
@@ -456,11 +497,6 @@ internal class Index : IDisposable
 
             if (searchChildren && (focus.Flags & IndexEntryFlags.Node) != 0)
             {
-                if (validate)
-                {
-                    ValidateLookupChild(focus.ChildrenVirtualCluster);
-                }
-
                 var block = GetSubBlock(focus);
                 foreach (var entry in FindAllIn(query, block.Node, validate, depth + 1))
                 {
@@ -483,7 +519,7 @@ internal class Index : IDisposable
     private void ValidateLookupNode(IndexNode node, int depth)
     {
         var header = node.Header;
-        if (depth >= 64 || header.OffsetToFirstEntry < IndexHeader.Size ||
+        if (depth >= MaximumDepth || header.OffsetToFirstEntry < IndexHeader.Size ||
             header.OffsetToFirstEntry + (long)node.CalcEntriesSize() != header.TotalSizeOfEntries ||
             header.TotalSizeOfEntries > header.AllocatedSizeOfEntries)
         {
@@ -552,8 +588,9 @@ internal class Index : IDisposable
         }
     }
 
-    private void NodeAsString(TextWriter writer, string prefix, IndexNode node, string id)
+    private void NodeAsString(TextWriter writer, string prefix, IndexNode node, string id, int depth)
     {
+        CheckDepth(depth);
         writer.WriteLine($"{prefix}{id}:");
         foreach (var entry in node.Entries)
         {
@@ -569,7 +606,7 @@ internal class Index : IDisposable
             if ((entry.Flags & IndexEntryFlags.Node) != 0)
             {
                 NodeAsString(writer, $"{prefix}        ", GetSubBlock(entry).Node,
-                    $":i{entry.ChildrenVirtualCluster}");
+                    $":i{entry.ChildrenVirtualCluster}", depth + 1);
             }
         }
     }

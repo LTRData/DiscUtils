@@ -73,6 +73,23 @@ internal class Directory : File
         UpdateRecordInMft();
     }
 
+    /// <summary>
+    /// Refreshes the duplicated file information of an entry that is still present.
+    /// </summary>
+    /// <param name="entry">The entry, as it was when the file was opened.</param>
+    /// <remarks>The name may have been renamed, removed or given to another file since. Such an
+    /// entry is left alone: it must not be added again or redirected.</remarks>
+    internal void RefreshEntry(DirectoryEntry entry)
+    {
+        State.ThrowIfFaulted();
+        if (GetEntryByName(entry.Details.FileName) is { } current && current.Reference == entry.Reference &&
+            current.Details.FileNameNamespace == entry.Details.FileNameNamespace &&
+            string.Equals(current.Details.FileName, entry.Details.FileName, StringComparison.Ordinal))
+        {
+            UpdateEntry(entry);
+        }
+    }
+
     public override void Dump(TextWriter writer, string indent)
     {
         writer.WriteLine($"{indent}DIRECTORY ({base.ToString()})");
@@ -159,6 +176,13 @@ internal class Directory : File
         newNameRecord.FileNameNamespace = nameNamespace;
         newNameRecord.FileName = name;
         newNameRecord.ParentDirectory = MftReference;
+
+        // Assigning through the index replaces a matching key, which would redirect another
+        // name to this file and leave its $FILE_NAME attribute without an index entry.
+        if (Index.ContainsKey(newNameRecord))
+        {
+            throw new IOException($"The directory already contains an entry named '{name}'");
+        }
 
         var nameStream = file.CreateStream(AttributeType.FileName, null);
         nameStream.SetContent(newNameRecord);

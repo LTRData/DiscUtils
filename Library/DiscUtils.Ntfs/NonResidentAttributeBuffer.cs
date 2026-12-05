@@ -50,7 +50,7 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         };
     }
 
-    public override bool CanWrite => !_sourceRecord.Retired && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
+    public override bool CanWrite => IsCurrent && !_context.State.IsFaulted && _context.RawStream.CanWrite && _file != null;
 
     public override long Capacity
     {
@@ -63,12 +63,45 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
 
     private NonResidentAttributeRecord PrimaryAttributeRecord => _attribute.PrimaryRecord as NonResidentAttributeRecord;
 
+    /// <summary>
+    /// Extends the mapping of a newly sparse or compressed attribute to a whole number of compression units.
+    /// </summary>
     public void AlignVirtualClusterCount()
     {
         CheckRepresentation();
         _file.MarkMftRecordDirty();
-        _activeStream.ExpandToClusters(MathUtilities.Ceil(_attribute.Length, _bytesPerCluster),
-            (NonResidentAttributeRecord)_attribute.LastExtent, false);
+        var clusters = Math.Max(MathUtilities.Ceil(_attribute.Length, _bytesPerCluster), _cookedRuns.NextVirtualCluster);
+        _activeStream.ExpandToClusters(clusters, (NonResidentAttributeRecord)_attribute.LastExtent, false);
+
+        // The allocated length is the mapped size: the highest VCN must stay below it.
+        PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
+    }
+
+    /// <summary>
+    /// Allocates the remainder of the final compression unit of an attribute that is about to be marked compressed.
+    /// </summary>
+    /// <param name="unitClusters">The compression unit size, in clusters.</param>
+    /// <remarks>A unit that is only partly stored is read as compressed data. Existing data is uncompressed,
+    /// so the final unit must be stored in full before the compressed flag is set.</remarks>
+    public void CompleteFinalCompressionUnit(int unitClusters)
+    {
+        CheckRepresentation();
+        if (_activeStream != _rawStream)
+        {
+            throw new InvalidOperationException("Attribute is already sparse or compressed");
+        }
+
+        var current = _cookedRuns.NextVirtualCluster;
+        var aligned = MathUtilities.RoundUp(current, unitClusters);
+        if (aligned == current)
+        {
+            return;
+        }
+
+        _file.MarkMftRecordDirty();
+        _rawStream.ExpandToClusters(aligned, (NonResidentAttributeRecord)_attribute.LastExtent, true);
+        PrimaryAttributeRecord.AllocatedLength = checked(_cookedRuns.NextVirtualCluster * _bytesPerCluster);
+        _cookedRuns.CollapseRuns();
     }
 
     public override void SetCapacity(long value)

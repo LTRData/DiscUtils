@@ -134,9 +134,19 @@ internal sealed class StandardInformation : IByteArraySerializable, IDiagnosticT
         return result;
     }
 
+    /// <summary>
+    /// Attribute bits that mirror other on-disk structures (attribute flags, $REPARSE_POINT, $EFS).
+    /// </summary>
+    /// <remarks>NTFS reports a file as corrupt when the reparse bit and the reparse attribute disagree,
+    /// so these bits change only together with the structure they describe.</remarks>
+    internal const NtfsFileAttributes StructuralAttributes =
+        NtfsFileAttributes.SparseFile | NtfsFileAttributes.ReparsePoint |
+        NtfsFileAttributes.Compressed | NtfsFileAttributes.Encrypted;
+
     internal static NtfsFileAttributes SetFileAttributes(FileAttributes newAttributes, NtfsFileAttributes existing)
     {
-        return (NtfsFileAttributes)(((uint)existing & 0xFFFF0000) | ((uint)newAttributes & 0xFFFF));
+        const uint Settable = 0xFFFF & ~(uint)StructuralAttributes;
+        return (NtfsFileAttributes)(((uint)existing & ~Settable) | ((uint)newAttributes & Settable));
     }
 
     private static DateTime ReadDateTime(ReadOnlySpan<byte> buffer)

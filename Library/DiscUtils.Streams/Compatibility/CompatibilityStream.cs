@@ -2,7 +2,6 @@
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
-using LTRData.Extensions.Async;
 
 namespace DiscUtils.Streams.Compatibility;
 
@@ -77,14 +76,54 @@ public abstract class CompatibilityStream : Stream
     public override void WriteByte(byte value)
         => Write([value]);
 
+    /// <inheritdoc/>
     public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
-        => ReadAsync(buffer, offset, count, CancellationToken.None).AsAsyncResult(callback, state);
+        => BeginOperation<int>(ReadAsync(buffer, offset, count, CancellationToken.None), callback, state);
 
     public override int EndRead(IAsyncResult asyncResult)
         => ((Task<int>)asyncResult).GetAwaiter().GetResult();
 
+    /// <inheritdoc/>
     public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
-        => WriteAsync(buffer, offset, count, CancellationToken.None).AsAsyncResult(callback, state);
+        => BeginOperation<object?>(WriteAsync(buffer, offset, count, CancellationToken.None), callback, state);
+
+    // Keep the original operation (and exception) when its state already matches the caller's.
+    private static Task BeginOperation<TResult>(Task operation, AsyncCallback? callback, object? state)
+    {
+        var result = ReferenceEquals(operation.AsyncState, state)
+            ? operation
+            : WithState<TResult>(operation, state);
+
+        if (callback != null)
+        {
+            result.ConfigureAwait(false).GetAwaiter().OnCompleted(() => callback(result));
+        }
+        return result;
+    }
+
+    private static Task<TResult> WithState<TResult>(Task operation, object? state)
+    {
+        var completion = new TaskCompletionSource<TResult>(state);
+        _ = CopyCompletionAsync();
+        return completion.Task;
+
+        async Task CopyCompletionAsync()
+        {
+            try
+            {
+                await operation.ConfigureAwait(false);
+                completion.SetResult(operation is Task<TResult> typed ? typed.GetAwaiter().GetResult() : default!);
+            }
+            catch (OperationCanceledException) when (operation.IsCanceled)
+            {
+                completion.SetCanceled();
+            }
+            catch (Exception error)
+            {
+                completion.SetException(error);
+            }
+        }
+    }
 
     public override void EndWrite(IAsyncResult asyncResult)
         => ((Task)asyncResult).GetAwaiter().GetResult();

@@ -10,6 +10,12 @@ DiscUtils builds the transaction table from checkpoint entries and later records
 
 The former `LastLsn + 1` marker had no corresponding log record. It also made the second inverse on the same cached page skip its work. In-memory undo now keeps the page's historical LSN and applies the chain without using a page stamp as an undo cursor. A page LSN outside the usable history for an inverse operation causes refusal. `CanReplayPersistently` is false when the journal needs metadata undo, including when the net overlay has no changes. Explicit persistent replay refuses before writes or journal reset. An inverse already recorded in the journal can still be redone as a logged action.
 
+## Determining the end of retained history
+
+Clean classification and forward analysis test the calculated successor LSN. A complete successor continues the scan. A valid older or unused page beyond the restart horizon can terminate it. A matching record without a continuation, contradictory restart copies, sequence wrap without forward progress, or an unreadable successor with no usable copy leaves history indeterminate. Analysis reports unsupported recovery before persistent replay submits writes. Recognized interrupted-reset and hibernation rules still govern admission. The Windows checkpoint fixtures exercise recorded layouts with the clean bit clear.
+
+Reopening an attribute handle preserves outstanding dirty work for the same sequence-qualified file, type, name and index geometry. An explicit deletion of all the old physical clusters can obsolete that redo work. A different or unidentified binding with surviving dirty clusters, conflicting mappings on reopen, or an undo chain that reaches back through a different binding requires refusal. Supported metadata undo uses the existing in-memory overlay. Persistent replay follows its existing metadata, mirror and restart-page barriers.
+
 ## What the interruption tests model
 
 Tests use a live byte view and a separate persisted image. A completed barrier transfers pending writes into the persisted image. A cut can discard pending writes or retain the specified prefix of the failing write. Each retry starts from the persisted image. The tests exercise mirror and primary writes, metadata barriers, both restart-page writes, and a second cut during retry. A simulated torn primary that lacks a usable replacement is refused. A complete replacement can be redone even if the torn header already contains its LSN.
