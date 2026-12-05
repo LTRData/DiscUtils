@@ -142,6 +142,12 @@ public sealed class GuidPartitionTable : PartitionTable
         header.PartitionEntrySize = EntrySize;
         header.EntriesCrc = CalcEntriesCrc(entriesBuffer);
 
+        // Each header's PartitionEntryArrayCRC32 covers the entry array on disk (UEFI 2.10, 5.3.2), so blank each array
+        // before writing the header that describes it. Entries left by an earlier table would otherwise fail that CRC
+        // in both copies, and the new table could not be read back.
+        disk.Position = header.PartitionEntriesLba * diskGeometry.BytesPerSector;
+        disk.Write(entriesBuffer, 0, entriesBuffer.Length);
+
         // Write the primary header
         var headerBuffer = diskGeometry.BytesPerSector <= 1024
             ? stackalloc byte[diskGeometry.BytesPerSector]
@@ -155,6 +161,9 @@ public sealed class GuidPartitionTable : PartitionTable
         header.HeaderLba = header.AlternateHeaderLba;
         header.AlternateHeaderLba = 1;
         header.PartitionEntriesLba = header.HeaderLba - entrySectors;
+
+        disk.Position = header.PartitionEntriesLba * diskGeometry.BytesPerSector;
+        disk.Write(entriesBuffer, 0, entriesBuffer.Length);
 
         // Write the alternate header
         header.WriteTo(headerBuffer);

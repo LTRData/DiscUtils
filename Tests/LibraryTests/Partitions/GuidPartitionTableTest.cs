@@ -233,4 +233,98 @@ public class GuidPartitionTableTest
         Assert.Equal((uint)(ms.Length / 512 - 1), sizeInLba);
     }
 
+    /// <summary>Which partition entry arrays still hold an earlier disk's bytes when the table is initialized.</summary>
+    public enum StaleEntryArrays
+    {
+        /// <summary>Only the primary array, after LBA 1.</summary>
+        Primary,
+
+        /// <summary>Only the backup array, before the last LBA.</summary>
+        Backup,
+
+        /// <summary>Both arrays.</summary>
+        Both,
+    }
+
+    /// <summary>
+    /// <see cref="GuidPartitionTable.Initialize(Stream, Geometry)"/> writes two headers whose PartitionEntryArrayCRC32
+    /// is that of an empty entry array (UEFI 2.10, 5.3.2), so it must also blank both arrays on the disk. A disk that
+    /// held a GPT, or any other data, keeps those bytes otherwise. With both arrays stale neither header was valid:
+    /// Initialize failed reading the table back ("No valid GUID Partition Table found"), after it had overwritten the
+    /// MBR and both headers. With only one stale array, opening repaired that copy from the other, so those cases passed
+    /// before too; they pin down the result. Every case must end with an empty table whose arrays are zero, whose
+    /// backup is valid on its own, and which takes new partitions.
+    /// </summary>
+    [Theory]
+    [InlineData(512, StaleEntryArrays.Both, true)]
+    [InlineData(512, StaleEntryArrays.Primary, true)]
+    [InlineData(512, StaleEntryArrays.Backup, true)]
+    [InlineData(512, StaleEntryArrays.Both, false)]
+    [InlineData(512, StaleEntryArrays.Primary, false)]
+    [InlineData(512, StaleEntryArrays.Backup, false)]
+    [InlineData(4096, StaleEntryArrays.Both, true)]
+    [InlineData(4096, StaleEntryArrays.Primary, true)]
+    [InlineData(4096, StaleEntryArrays.Backup, true)]
+    [InlineData(4096, StaleEntryArrays.Both, false)]
+    [InlineData(4096, StaleEntryArrays.Primary, false)]
+    [InlineData(4096, StaleEntryArrays.Backup, false)]
+    public void InitializeBlanksBothEntryArrays(int sectorSize, StaleEntryArrays stale, bool earlierTable)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        const int EntryArrayBytes = 128 * 128;
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var ms = new MemoryStream();
+        ms.SetLength(Capacity);
+
+        var primaryEntries = 2L * sectorSize;
+        var backupEntries = Capacity - sectorSize - EntryArrayBytes;
+
+        if (earlierTable)
+        {
+            // An earlier table with three partitions, both entry arrays listing them.
+            var earlier = GuidPartitionTable.Initialize(ms, geometry);
+            earlier.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+            earlier.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+            earlier.Create(1024 * 1024, WellKnownPartitionType.WindowsFat, false);
+            Assert.Equal(3, new GuidPartitionTable(ms, geometry).Count);
+        }
+        else
+        {
+            // Whatever else a reused disk held.
+            var garbage = ms.GetBuffer();
+            for (var i = 0; i < Capacity; i++)
+            {
+                garbage[i] = (byte)(0xA5 ^ (i * 31));
+            }
+        }
+
+        // Keep the earlier bytes only in the arrays the case names.
+        if (stale == StaleEntryArrays.Primary)
+        {
+            Array.Clear(ms.GetBuffer(), (int)backupEntries, EntryArrayBytes);
+        }
+        else if (stale == StaleEntryArrays.Backup)
+        {
+            Array.Clear(ms.GetBuffer(), (int)primaryEntries, EntryArrayBytes);
+        }
+
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+
+        Assert.Equal(0, table.Count);
+        var blank = new byte[EntryArrayBytes];
+        Assert.Equal(blank, ms.GetBuffer().AsSpan((int)primaryEntries, EntryArrayBytes).ToArray());
+        Assert.Equal(blank, ms.GetBuffer().AsSpan((int)backupEntries, EntryArrayBytes).ToArray());
+
+        // The backup copy alone: a primary header with a broken CRC (one DiskGuid byte changed) sends the reader to it.
+        var backupOnly = ms.ToArray();
+        backupOnly[sectorSize + 56] ^= 0xFF;
+        Assert.Equal(0, new GuidPartitionTable(new MemoryStream(backupOnly), geometry).Count);
+
+        // The new table takes partitions, and a reader opening the disk afresh sees them.
+        var index = table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var reopened = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(1, reopened.Count);
+        Assert.Equal(GuidPartitionTypes.WindowsBasicData, reopened[index].GuidType);
+        Assert.Equal(table[index].FirstSector, reopened[index].FirstSector);
+    }
 }
