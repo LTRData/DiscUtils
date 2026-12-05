@@ -92,8 +92,9 @@ internal class GptHeader
         PartitionEntrySize = EndianUtilities.ToInt32LittleEndian(buffer[84..]);
         EntriesCrc = EndianUtilities.ToUInt32LittleEndian(buffer[88..]);
 
-        // Reject obviously invalid data
-        if (Signature != GptSignature || HeaderSize <= 0)
+        // Reject obviously invalid data. HeaderSize must cover the fields above and fit in the block (UEFI 2.10, 5.3.2;
+        // Linux's is_gpt_valid checks the same).
+        if (Signature != GptSignature || HeaderSize < 92 || HeaderSize > buffer.Length)
         {
             return false;
         }

@@ -46,6 +46,14 @@ public sealed class GuidPartitionTable : PartitionTable
     private GptHeader _primaryHeader;
     private GptHeader _secondaryHeader;
 
+    /// <summary>
+    /// Set when no copy yields a layout that can be written without overlapping partitions or leaving the disk: the
+    /// table is read from a valid copy, but neither repaired nor changed.
+    /// </summary>
+    private bool _layoutUnsafeToWrite;
+
+    private long SectorCount => _diskData.Length / _diskGeometry.BytesPerSector;
+
     /// <inheritdoc/>
     public override Geometry? DiskGeometry => _diskGeometry;
 
@@ -115,18 +123,30 @@ public sealed class GuidPartitionTable : PartitionTable
 
         var entrySectors = (EntryCount * EntrySize + diskGeometry.BytesPerSector - 1) / diskGeometry.BytesPerSector;
 
+        // Check the disk can hold the protective MBR, both headers, both entry arrays and at least one usable LBA
+        // before anything is written.
+        var minimumSectors = 2 * (1 + entrySectors) + 2;
+        if (diskGeometry.BytesPerSector < 512 || disk.Length / diskGeometry.BytesPerSector < minimumSectors)
+        {
+            var sectors = disk.Length / diskGeometry.BytesPerSector;
+            throw new ArgumentException(
+                $"A GUID Partition Table needs at least {minimumSectors} sectors of at least 512 bytes; "
+                + $"the disk has {sectors} of {diskGeometry.BytesPerSector} bytes",
+                nameof(disk));
+        }
+
         var entriesBuffer = new byte[EntryCount * EntrySize];
 
         // Prepare primary header
         var header = new GptHeader(diskGeometry.BytesPerSector)
         {
-            HeaderLba = 1,
+            HeaderLba = PrimaryHeaderLba,
             AlternateHeaderLba = disk.Length / diskGeometry.BytesPerSector - 1
         };
         header.FirstUsable = header.HeaderLba + entrySectors + 1;
         header.LastUsable = header.AlternateHeaderLba - entrySectors - 1;
         header.DiskGuid = Guid.NewGuid();
-        header.PartitionEntriesLba = 2;
+        header.PartitionEntriesLba = PrimaryHeaderLba + 1;
         header.PartitionEntryCount = EntryCount;
         header.PartitionEntrySize = EntrySize;
         header.EntriesCrc = CalcEntriesCrc(entriesBuffer);
@@ -143,10 +163,11 @@ public sealed class GuidPartitionTable : PartitionTable
             ? stackalloc byte[diskGeometry.BytesPerSector]
             : StreamUtilities.GetUninitializedArray<byte>(diskGeometry.BytesPerSector);
 
-        // Write the alternate copy before the primary, as UEFI asks and gdisk does, and the protective MBR last, so
-        // that an interrupted Initialize leaves the disk's previous table readable. Each header's
-        // PartitionEntryArrayCRC32 covers the entry array on disk (UEFI 2.10, 5.3.2), so blank each array before
-        // writing the header that describes it: entries left by an earlier table would fail that CRC in both copies.
+        // Write the alternate copy before the primary, as UEFI asks and gdisk does, and the protective MBR last. This
+        // is the order of the writes to the stream; whether they reach the medium in that order depends on the stream
+        // and the device. Each header's PartitionEntryArrayCRC32 covers the entry array on disk (UEFI 2.10, 5.3.2), so
+        // blank each array before writing the header that describes it: entries left by an earlier table would fail
+        // that CRC in both copies.
         foreach (var copy in new[] { alternate, header })
         {
             disk.Position = copy.PartitionEntriesLba * diskGeometry.BytesPerSector;
@@ -157,8 +178,17 @@ public sealed class GuidPartitionTable : PartitionTable
             disk.Write(headerBuffer);
         }
 
-        // Create the protective MBR partition record.
-        var pt = BiosPartitionTable.Initialize(disk, diskGeometry);
+        // Create the protective MBR partition record. It is made in a copy of the disk's first sector and written in
+        // one piece: BiosPartitionTable writes the sector once to clear its records and again to add this one, and a
+        // disk left between the two would have no protective record, and neither the old table nor the new one would be
+        // readable.
+        var sector0 = new byte[diskGeometry.BytesPerSector];
+        disk.Position = 0;
+        disk.ReadExactly(sector0, 0, sector0.Length);
+        var mbr = new SparseMemoryStream();
+        mbr.SetLength(disk.Length);
+        mbr.Write(sector0, 0, sector0.Length);
+        var pt = BiosPartitionTable.Initialize(mbr, diskGeometry);
 
         // The UEFI spec ("Protective MBR") requires the 0xEE record to have
         // StartingLBA exactly 1 (the LBA of the GPT header) and SizeInLBA equal
@@ -170,6 +200,11 @@ public sealed class GuidPartitionTable : PartitionTable
         // starting at LBA 1 covering the rest of the disk instead.
         var sectorCount = disk.Length / diskGeometry.BytesPerSector;
         pt.CreatePrimaryBySector(1, Math.Min(sectorCount - 1, uint.MaxValue), BiosPartitionTypes.GptProtective, false);
+
+        mbr.Position = 0;
+        mbr.ReadExactly(sector0, 0, sector0.Length);
+        disk.Position = 0;
+        disk.Write(sector0, 0, sector0.Length);
 
         return new GuidPartitionTable(disk, diskGeometry);
     }
@@ -325,6 +360,7 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="index">The index of the partition.</param>
     public override void Delete(int index)
     {
+        ThrowIfUnsafeToWrite();
         var offset = GetPartitionOffset(index);
         Array.Clear(_entryBuffer, offset, _primaryHeader.PartitionEntrySize);
         Write();
@@ -378,114 +414,220 @@ public sealed class GuidPartitionTable : PartitionTable
         _diskData = disk;
         _diskGeometry = diskGeometry;
 
-        disk.Position = diskGeometry.BytesPerSector;
-
-        var sector = diskGeometry.BytesPerSector <= 1024
-            ? stackalloc byte[diskGeometry.BytesPerSector]
-            : StreamUtilities.GetUninitializedArray<byte>(diskGeometry.BytesPerSector);
-
-        disk.ReadExactly(sector);
-
-        _primaryHeader = new GptHeader(diskGeometry.BytesPerSector);
-
-        // A header is valid only where it says it is (UEFI 2.10, 5.3.2: MyLBA), and the primary is at LBA 1.
-        if (!_primaryHeader.ReadFrom(sector)
-            || _primaryHeader.HeaderLba != PrimaryHeaderLba
-            || !ReadEntries(_primaryHeader))
+        // The primary at LBA 1, taken as it is only with a layout UEFI allows (UEFI 2.10, 5.3.2).
+        var primary = ReadHeader(PrimaryHeaderLba, out var parsedPrimary);
+        var primaryEntries = primary is null ? null : ReadValidEntryArray(primary);
+        if (primary is not null && primaryEntries is not null && IsPrimaryLayout(primary))
         {
-            // Since we have a valid primary header, try to read the secondary header based
-            // on where the primary header thinks it should be. This is notably not necessarily
-            // the end of the disk - an example is if the disk was recently grown by a tool
-            // that isn't partition aware.
-            var secondaryLba = _primaryHeader.AlternateHeaderLba;
-            disk.Position = secondaryLba * diskGeometry.BytesPerSector;
+            _primaryHeader = primary;
+            _entryBuffer = primaryEntries;
 
-            disk.ReadExactly(sector);
-
-            _secondaryHeader = new GptHeader(diskGeometry.BytesPerSector);
-
-            if (!_secondaryHeader.ReadFrom(sector)
-                || _secondaryHeader.HeaderLba != secondaryLba
-                || !ReadEntries(_secondaryHeader))
+            // The secondary at the primary's AlternateLBA. If only its partitions differ (an interrupted update), the
+            // primary's are the table, as EDK2 and Linux read it. A secondary that is damaged, or does not mirror the
+            // primary's structure, is rebuilt in the place the primary's validated layout reserves for it.
+            var secondary = ReadHeader(primary.AlternateHeaderLba, out _);
+            if (secondary is not null && Mirrors(primary, secondary) && ReadValidEntryArray(secondary) is not null)
             {
-                throw new IOException("No valid GUID Partition Table found");
+                _secondaryHeader = secondary;
+            }
+            else
+            {
+                _secondaryHeader = SecondaryFor(primary);
+                if (disk.CanWrite)
+                {
+                    WriteSecondaryHeader();
+                }
             }
 
-            // Generate the primary table from the secondary one: at LBA 1, pointing to the secondary, with its entry
-            // array at LBA 2.
-            _primaryHeader = new GptHeader(_secondaryHeader)
-            {
-                HeaderLba = PrimaryHeaderLba,
-                AlternateHeaderLba = _secondaryHeader.HeaderLba,
-                PartitionEntriesLba = PrimaryHeaderLba + 1
-            };
+            return;
+        }
 
-            // If the disk is writable, fix up the primary partition table based on the
-            // (valid) secondary table.
-            if (disk.CanWrite)
-            {
-                WritePrimaryHeader();
-            }
+        // The primary is damaged, or lays the disk out in a way UEFI does not allow. UEFI looks for the secondary at the
+        // last LBA; a disk grown by a tool that isn't partition aware still has it where the primary said, so that LBA
+        // is tried next if it is past the primary's usable space. A header counts only if it is valid where it is.
+        var lastLba = SectorCount - 1;
+        var candidates = new List<long> { lastLba };
+        if (parsedPrimary is not null && parsedPrimary.AlternateHeaderLba != lastLba
+            && parsedPrimary.AlternateHeaderLba > parsedPrimary.LastUsable)
+        {
+            candidates.Add(parsedPrimary.AlternateHeaderLba);
+        }
 
-            // A secondary that does not mirror the primary would keep steering writes to the wrong place.
-            if (!MirrorsPrimary(_secondaryHeader))
+        GptHeader? source = null;
+        byte[]? sourceEntries = null;
+        foreach (var lba in candidates)
+        {
+            source = ReadHeader(lba, out _);
+            sourceEntries = source is null ? null : ReadValidEntryArray(source);
+            if (sourceEntries is not null)
             {
-                RebuildSecondary(disk);
+                break;
             }
         }
 
-        if (_secondaryHeader is null)
+        if (source is not null && sourceEntries is not null)
         {
-            _secondaryHeader = new GptHeader(diskGeometry.BytesPerSector);
-
-            disk.Position = _primaryHeader.AlternateHeaderLba * diskGeometry.BytesPerSector;
-
-            disk.ReadExactly(sector);
-
-            // The primary's entries stay the table's, as EDK2 and Linux read it; the secondary's are only checked.
-            if (!_secondaryHeader.ReadFrom(sector) || !MirrorsPrimary(_secondaryHeader)
-                || _secondaryHeader.EntriesCrc != CalcEntriesCrc(ReadEntryArray(_secondaryHeader)))
+            // Rebuild the primary from it, and the secondary too unless it mirrors that primary already (an older
+            // DiscUtils could leave one pointing to itself with its entry array elsewhere: it is only read). The whole
+            // layout is checked before anything is written.
+            var rebuiltPrimary = PrimaryFor(source);
+            var secondaryToKeep = Mirrors(rebuiltPrimary, source) ? source : SecondaryFor(rebuiltPrimary);
+            if (IsPrimaryLayout(rebuiltPrimary) && Mirrors(rebuiltPrimary, secondaryToKeep))
             {
-                RebuildSecondary(disk);
+                _primaryHeader = rebuiltPrimary;
+                _secondaryHeader = secondaryToKeep;
+                _entryBuffer = sourceEntries;
+
+                if (disk.CanWrite)
+                {
+                    if (!ReferenceEquals(secondaryToKeep, source))
+                    {
+                        WriteSecondaryHeader();
+                    }
+
+                    WritePrimaryHeader();
+                }
+
+                return;
             }
         }
+
+        // No copy yields a layout that can be written safely. A copy that is valid by itself is still read, as Linux
+        // and EDK2 read it, but the table is neither repaired nor changed.
+        var (readable, entries) = primary is not null && primaryEntries is not null
+            ? (primary, primaryEntries)
+            : (source, sourceEntries);
+        if (readable is null || entries is null)
+        {
+            throw new IOException("No valid GUID Partition Table found");
+        }
+
+        _primaryHeader = readable;
+        _secondaryHeader = readable;
+        _entryBuffer = entries;
+        _layoutUnsafeToWrite = true;
     }
 
     /// <summary>
-    /// Whether <paramref name="secondary"/> is where the primary says it is, points back to the primary, and keeps its
-    /// entry array between the primary's last usable LBA and itself (UEFI 2.10, 5.3.1 and 5.3.2).
+    /// Reads the GPT header at <paramref name="lba"/>, and returns it if it is a valid one there: signature, HeaderSize
+    /// and HeaderCRC32 (in <see cref="GptHeader.ReadFrom"/>), MyLBA equal to <paramref name="lba"/>, an entry size of
+    /// 128 x 2^n bytes, and a usable range inside the disk (UEFI 2.10, 5.3.2).
     /// </summary>
-    private bool MirrorsPrimary(GptHeader secondary) =>
-        secondary.HeaderLba == _primaryHeader.AlternateHeaderLba
-        && secondary.AlternateHeaderLba == _primaryHeader.HeaderLba
-        && secondary.PartitionEntriesLba > _primaryHeader.LastUsable
-        && secondary.PartitionEntriesLba + EntryArraySectors(secondary) <= secondary.HeaderLba;
+    /// <param name="lba">The LBA to read.</param>
+    /// <param name="parsed">The header's fields if it has a GPT signature, even when it is not valid.</param>
+    private GptHeader? ReadHeader(long lba, out GptHeader? parsed)
+    {
+        parsed = null;
+        if (lba < PrimaryHeaderLba || lba >= SectorCount)
+        {
+            return null;
+        }
+
+        var sector = new byte[_diskGeometry.BytesPerSector];
+        _diskData.Position = lba * _diskGeometry.BytesPerSector;
+        _diskData.ReadExactly(sector, 0, sector.Length);
+
+        var header = new GptHeader(_diskGeometry.BytesPerSector);
+        var valid = header.ReadFrom(sector);
+        if (header.Signature == GptHeader.GptSignature)
+        {
+            parsed = header;
+        }
+
+        var entrySize = header.PartitionEntrySize;
+        return valid
+               && header.HeaderLba == lba
+               && entrySize >= 128 && (entrySize & (entrySize - 1)) == 0
+               && (long)header.PartitionEntryCount * entrySize <= int.MaxValue
+               && header.FirstUsable > PrimaryHeaderLba
+               && header.FirstUsable <= header.LastUsable
+               && header.LastUsable < SectorCount
+            ? header
+            : null;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="primary"/> lays the disk out as UEFI 2.10, 5.3.1 and 5.3.2 allow: at LBA 1, its entry
+    /// array after it and before FirstUsableLBA, and its AlternateLBA on the disk with room for the secondary's array
+    /// between LastUsableLBA and it.
+    /// </summary>
+    private bool IsPrimaryLayout(GptHeader primary)
+    {
+        var entrySectors = EntryArraySectors(primary);
+        return primary.HeaderLba == PrimaryHeaderLba
+               && primary.PartitionEntriesLba > PrimaryHeaderLba
+               && primary.PartitionEntriesLba <= primary.FirstUsable - entrySectors
+               && primary.AlternateHeaderLba > primary.LastUsable + entrySectors
+               && primary.AlternateHeaderLba < SectorCount;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="secondary"/> is the mirror of <paramref name="primary"/>: at its AlternateLBA, pointing
+    /// back to it, describing the same disk, usable range and entry array structure, with its own array between
+    /// LastUsableLBA and itself (UEFI 2.10, 5.3.1 and 5.3.2). Its partitions may differ.
+    /// </summary>
+    private bool Mirrors(GptHeader primary, GptHeader secondary) =>
+        secondary.HeaderLba == primary.AlternateHeaderLba
+        && secondary.AlternateHeaderLba == primary.HeaderLba
+        && secondary.Version == primary.Version
+        && secondary.HeaderSize == primary.HeaderSize
+        && secondary.DiskGuid == primary.DiskGuid
+        && secondary.FirstUsable == primary.FirstUsable
+        && secondary.LastUsable == primary.LastUsable
+        && secondary.PartitionEntryCount == primary.PartitionEntryCount
+        && secondary.PartitionEntrySize == primary.PartitionEntrySize
+        && secondary.PartitionEntriesLba > secondary.LastUsable
+        && secondary.PartitionEntriesLba <= secondary.HeaderLba - EntryArraySectors(secondary);
 
     private long EntryArraySectors(GptHeader header) =>
-        MathUtilities.Ceil(header.PartitionEntryCount * header.PartitionEntrySize, _diskGeometry.BytesPerSector);
+        MathUtilities.Ceil((long)header.PartitionEntryCount * header.PartitionEntrySize, _diskGeometry.BytesPerSector);
 
     /// <summary>
-    /// Generates the secondary table from the primary one, and writes it if <paramref name="disk"/> is writable: the
-    /// secondary header at the primary's AlternateLBA, pointing back to the primary, with its entry array in the
-    /// sectors just before it (UEFI 2.10, 5.3.2).
+    /// Reads the entry array <paramref name="header"/> describes, if it lies on the disk and matches the header's
+    /// PartitionEntryArrayCRC32.
     /// </summary>
-    private void RebuildSecondary(Stream disk)
+    private byte[]? ReadValidEntryArray(GptHeader header)
     {
-        _secondaryHeader = new GptHeader(_primaryHeader)
+        if (header.PartitionEntriesLba < PrimaryHeaderLba
+            || header.PartitionEntriesLba > SectorCount - EntryArraySectors(header))
         {
-            HeaderLba = _primaryHeader.AlternateHeaderLba,
-            AlternateHeaderLba = _primaryHeader.HeaderLba,
-            PartitionEntriesLba = _primaryHeader.AlternateHeaderLba - EntryArraySectors(_primaryHeader)
+            return null;
+        }
+
+        _diskData.Position = header.PartitionEntriesLba * _diskGeometry.BytesPerSector;
+        var buffer = _diskData.ReadExactly((int)(header.PartitionEntrySize * header.PartitionEntryCount));
+        return header.EntriesCrc == CalcEntriesCrc(buffer) ? buffer : null;
+    }
+
+    /// <summary>
+    /// The primary for <paramref name="secondary"/>: at LBA 1, pointing to the secondary, with its entry array at
+    /// LBA 2 (as EDK2's PartitionRestoreGptTable places it).
+    /// </summary>
+    private static GptHeader PrimaryFor(GptHeader secondary) =>
+        new(secondary)
+        {
+            HeaderLba = PrimaryHeaderLba,
+            AlternateHeaderLba = secondary.HeaderLba,
+            PartitionEntriesLba = PrimaryHeaderLba + 1
         };
 
-        if (disk.CanWrite)
+    /// <summary>
+    /// The secondary for <paramref name="primary"/>: at its AlternateLBA, pointing back to it (UEFI 2.10, 5.3.2), with
+    /// its entry array in the sectors just before it. UEFI requires the array between LastUsableLBA and the header;
+    /// just before the header is where Initialize puts it too.
+    /// </summary>
+    private GptHeader SecondaryFor(GptHeader primary) =>
+        new(primary)
         {
-            WriteSecondaryHeader();
-        }
-    }
+            HeaderLba = primary.AlternateHeaderLba,
+            AlternateHeaderLba = primary.HeaderLba,
+            PartitionEntriesLba = primary.AlternateHeaderLba - EntryArraySectors(primary)
+        };
 
     private void EstablishReservedPartition(List<GptEntry> allEntries)
     {
+        ThrowIfUnsafeToWrite();
+
         // If no MicrosoftReserved partition, and no Microsoft Data partitions, and the disk
         // has a 'reasonable' size free, create a Microsoft Reserved partition.
         if (CountEntries(allEntries, static e => e.PartitionType == GuidPartitionTypes.MicrosoftReserved) == 0
@@ -518,6 +660,8 @@ public sealed class GuidPartitionTable : PartitionTable
 
     private GptEntry CreateEntry(long startSector, long endSector, Guid type, long attributes, string? name)
     {
+        ThrowIfUnsafeToWrite();
+
         if (endSector < startSector)
         {
             throw new ArgumentException("The end sector is before the start sector");
@@ -597,61 +741,47 @@ public sealed class GuidPartitionTable : PartitionTable
         return end;
     }
 
+    private void ThrowIfUnsafeToWrite()
+    {
+        if (_layoutUnsafeToWrite)
+        {
+            throw new IOException(
+                "This GUID Partition Table can be read but not changed: neither copy describes a layout that can be "
+                + "written without overlapping partitions or leaving the disk");
+        }
+    }
+
     private void Write()
     {
-        // The secondary copy first, as UEFI asks and gdisk does: an interrupted update leaves the primary intact.
+        ThrowIfUnsafeToWrite();
+
+        // The secondary copy first, as UEFI asks and gdisk does. That orders the writes to the stream, not necessarily
+        // their arrival on the medium.
         WriteSecondaryHeader();
         WritePrimaryHeader();
     }
 
-    private void WritePrimaryHeader()
+    private void WritePrimaryHeader() => WriteCopy(_primaryHeader);
+
+    private void WriteSecondaryHeader() => WriteCopy(_secondaryHeader);
+
+    /// <summary>
+    /// Writes the entry array and then the header of one copy, each where the header says (UEFI 2.10, 5.3.2), as
+    /// gdisk does: the header that describes the array comes second.
+    /// </summary>
+    private void WriteCopy(GptHeader header)
     {
         var buffer = _diskGeometry.BytesPerSector <= 1024
             ? stackalloc byte[_diskGeometry.BytesPerSector]
             : StreamUtilities.GetUninitializedArray<byte>(_diskGeometry.BytesPerSector);
 
-        _primaryHeader.EntriesCrc = CalcEntriesCrc(_entryBuffer);
-        _primaryHeader.WriteTo(buffer);
-        _diskData.Position = _diskGeometry.BytesPerSector;
-        _diskData.Write(buffer);
-
-        _diskData.Position = 2 * _diskGeometry.BytesPerSector;
-        _diskData.Write(_entryBuffer, 0, _entryBuffer.Length);
-    }
-
-    private void WriteSecondaryHeader()
-    {
-        var buffer = _diskGeometry.BytesPerSector <= 1024
-            ? stackalloc byte[_diskGeometry.BytesPerSector]
-            : StreamUtilities.GetUninitializedArray<byte>(_diskGeometry.BytesPerSector);
-
-        _secondaryHeader.EntriesCrc = CalcEntriesCrc(_entryBuffer);
-        _secondaryHeader.WriteTo(buffer);
-        _diskData.Position = _secondaryHeader.HeaderLba * _diskGeometry.BytesPerSector;
-        _diskData.Write(buffer);
-
-        _diskData.Position = _secondaryHeader.PartitionEntriesLba * _diskGeometry.BytesPerSector;
-        _diskData.Write(_entryBuffer, 0, _entryBuffer.Length);
-    }
-
-    [MemberNotNullWhen(true, nameof(_entryBuffer))]
-    private bool ReadEntries(GptHeader header)
-    {
-        var buffer = ReadEntryArray(header);
-
-        if (header.EntriesCrc != CalcEntriesCrc(buffer))
-        {
-            return false;
-        }
-
-        _entryBuffer = buffer;
-        return true;
-    }
-
-    private byte[] ReadEntryArray(GptHeader header)
-    {
         _diskData.Position = header.PartitionEntriesLba * _diskGeometry.BytesPerSector;
-        return _diskData.ReadExactly((int)(header.PartitionEntrySize * header.PartitionEntryCount));
+        _diskData.Write(_entryBuffer, 0, _entryBuffer.Length);
+
+        header.EntriesCrc = CalcEntriesCrc(_entryBuffer);
+        header.WriteTo(buffer);
+        _diskData.Position = header.HeaderLba * _diskGeometry.BytesPerSector;
+        _diskData.Write(buffer);
     }
 
     private IEnumerable<GptEntry> GetAllEntries()

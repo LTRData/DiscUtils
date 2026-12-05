@@ -24,6 +24,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using DiscUtils;
+using DiscUtils.Internal;
 using DiscUtils.Partitions;
 using DiscUtils.Streams;
 using DiscUtils.Vdi;
@@ -573,9 +574,9 @@ public class GuidPartitionTableTest
     }
 
     /// <summary>
-    /// Writes update the backup copy before the primary (UEFI asks for it, and gdisk's SaveGPTData does it), and
-    /// Initialize writes the protective MBR last, as gdisk does. An interrupted Initialize or partition change then
-    /// leaves the previous primary, and so the previous table, readable.
+    /// Writes go to the backup copy before the primary (UEFI asks for it, and gdisk's SaveGPTData does it), and
+    /// Initialize writes the protective MBR last, as gdisk does. This is the order of the writes to the stream; what an
+    /// interruption leaves is checked in <see cref="AnInterruptedUpdateLeavesTheOldOrTheNewTable"/>.
     /// </summary>
     [Theory]
     [InlineData(512)]
@@ -593,6 +594,520 @@ public class GuidPartitionTableTest
         disk.Writes.Clear();
         table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
         Assert.Equal(new[] { "backup", "primary" }, WrittenRegions(disk, sectorSize, Capacity));
+    }
+
+    /// <summary>How a backup GPT, valid by itself, differs in structure from the primary.</summary>
+    public enum Incompatibility
+    {
+        /// <summary>It describes 64 of the primary's 128 entries.</summary>
+        EntryCount,
+
+        /// <summary>It describes 128 entries of 256 bytes, against the primary's 128 of 128.</summary>
+        EntrySize,
+
+        /// <summary>It has another revision.</summary>
+        Revision,
+
+        /// <summary>It has another HeaderSize.</summary>
+        HeaderSize,
+
+        /// <summary>It names another disk.</summary>
+        DiskGuid,
+
+        /// <summary>It has another usable range.</summary>
+        UsableRange,
+
+        /// <summary>The primary describes 256 entries (32 KiB), the backup 128 (16 KiB).</summary>
+        PrimaryHasMoreEntries,
+    }
+
+    /// <summary>
+    /// A backup that is valid by its own CRCs and in the right place, but describes another structure than the primary
+    /// (entry count or size, disk, usable range), is rebuilt from the primary. Only differing partitions are a matter
+    /// of preferring the primary. Kept, a backup describing a smaller array than the primary's would get the primary's
+    /// array written over its header and past the end of the disk.
+    /// </summary>
+    [Theory]
+    [InlineData(Incompatibility.EntryCount)]
+    [InlineData(Incompatibility.EntrySize)]
+    [InlineData(Incompatibility.Revision)]
+    [InlineData(Incompatibility.HeaderSize)]
+    [InlineData(Incompatibility.DiskGuid)]
+    [InlineData(Incompatibility.UsableRange)]
+    [InlineData(Incompatibility.PrimaryHasMoreEntries)]
+    public void OpeningRebuildsAStructurallyIncompatibleBackup(Incompatibility kind)
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        var disk = ms.GetBuffer();
+        var arrayBytes = EntryArrayBytes;
+        var partitions = 0;
+        if (kind == Incompatibility.PrimaryHasMoreEntries)
+        {
+            arrayBytes = 2 * EntryArrayBytes;
+            Array.Clear(disk, 2 * SectorSize, arrayBytes);
+            RewriteHeader(disk, 1, SectorSize, h =>
+            {
+                h.PartitionEntryCount = 256;
+                h.FirstUsable = 2 + (arrayBytes / SectorSize);
+                h.LastUsable = lastLba - (arrayBytes / SectorSize) - 1;
+                h.EntriesCrc = ArrayCrc(disk, 2, SectorSize, arrayBytes);
+            });
+            RewriteHeader(disk, lastLba, SectorSize, h =>
+            {
+                h.FirstUsable = 2 + (arrayBytes / SectorSize);
+                h.LastUsable = lastLba - (arrayBytes / SectorSize) - 1;
+            });
+        }
+        else
+        {
+            table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+            partitions = 1;
+            if (kind == Incompatibility.EntrySize)
+            {
+                // Room for the backup's larger array after the usable range, in both copies.
+                RewriteHeader(disk, 1, SectorSize, h => h.LastUsable = lastLba - (2 * EntryArrayBytes / SectorSize) - 1);
+                RewriteHeader(disk, lastLba, SectorSize, h => h.LastUsable = lastLba - (2 * EntryArrayBytes / SectorSize) - 1);
+            }
+
+            RewriteHeader(disk, lastLba, SectorSize, h =>
+            {
+                switch (kind)
+                {
+                    case Incompatibility.EntryCount:
+                        h.PartitionEntryCount = 64;
+                        h.EntriesCrc = ArrayCrc(disk, h.PartitionEntriesLba, SectorSize, 64 * 128);
+                        break;
+                    case Incompatibility.EntrySize:
+                        // A 32 KiB array before the header, after a usable range both copies share.
+                        h.PartitionEntrySize = 256;
+                        h.PartitionEntriesLba = lastLba - (2 * EntryArrayBytes / SectorSize);
+                        h.EntriesCrc = ArrayCrc(disk, h.PartitionEntriesLba, SectorSize, 2 * EntryArrayBytes);
+                        break;
+                    case Incompatibility.Revision:
+                        h.Version++;
+                        break;
+                    case Incompatibility.HeaderSize:
+                        h.HeaderSize = 96;
+                        break;
+                    case Incompatibility.DiskGuid:
+                        h.DiskGuid = Guid.NewGuid();
+                        break;
+                    default:
+                        h.LastUsable -= 8;
+                        break;
+                }
+            });
+        }
+
+        var backupRegion = (int)((lastLba - (arrayBytes / SectorSize)) * SectorSize);
+        var before = ms.ToArray();
+
+        var reopened = new GuidPartitionTable(ms, geometry);
+
+        Assert.Equal(partitions, reopened.Count);
+        Assert.Equal(Capacity, ms.Length);
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba, arrayBytes);
+        AssertSameBytes(before.AsSpan(0, backupRegion).ToArray(), ms.ToArray().AsSpan(0, backupRegion).ToArray());
+
+        reopened.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        Assert.Equal(Capacity, ms.Length);
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba, arrayBytes);
+        Assert.Equal(partitions + 1, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>Where a repair would have to write, if the damaged copy were trusted.</summary>
+    public enum RepairDestination
+    {
+        /// <summary>A primary, valid by its CRCs, whose AlternateLBA is in the usable space.</summary>
+        AlternateInUsableSpace,
+
+        /// <summary>A primary, valid by its CRCs, whose AlternateLBA is past the end of the disk.</summary>
+        AlternateBeyondTheDisk,
+
+        /// <summary>A primary, valid by its CRCs, whose AlternateLBA makes LBA arithmetic wrap around.</summary>
+        AlternateWrapsAround,
+
+        /// <summary>A damaged primary, and a backup whose FirstUsableLBA leaves no room for a primary array.</summary>
+        RestoredPrimaryArrayInUsableSpace,
+    }
+
+    /// <summary>
+    /// Every repair layout is checked before the first write (UEFI 2.10, 5.3.1 and 5.3.2): a primary whose AlternateLBA
+    /// is not past its usable space and on the disk is not taken as valid, so the backup at the last LBA restores it;
+    /// and a primary restored from a backup must have room for its array before FirstUsableLBA. When no copy yields a
+    /// safe layout, a copy valid by itself is still read, as Linux reads it, but nothing is written, and changing the
+    /// table fails. These layouts used to get a backup or primary written into partitions, or before the disk.
+    /// </summary>
+    [Theory]
+    [InlineData(512, RepairDestination.AlternateInUsableSpace, true)]
+    [InlineData(512, RepairDestination.AlternateInUsableSpace, false)]
+    [InlineData(512, RepairDestination.AlternateBeyondTheDisk, true)]
+    [InlineData(512, RepairDestination.AlternateBeyondTheDisk, false)]
+    [InlineData(512, RepairDestination.AlternateWrapsAround, true)]
+    [InlineData(512, RepairDestination.AlternateWrapsAround, false)]
+    [InlineData(512, RepairDestination.RestoredPrimaryArrayInUsableSpace, true)]
+    [InlineData(4096, RepairDestination.AlternateInUsableSpace, true)]
+    [InlineData(4096, RepairDestination.AlternateInUsableSpace, false)]
+    [InlineData(4096, RepairDestination.AlternateBeyondTheDisk, true)]
+    [InlineData(4096, RepairDestination.AlternateBeyondTheDisk, false)]
+    [InlineData(4096, RepairDestination.AlternateWrapsAround, true)]
+    [InlineData(4096, RepairDestination.AlternateWrapsAround, false)]
+    [InlineData(4096, RepairDestination.RestoredPrimaryArrayInUsableSpace, true)]
+    public void RepairsNeverWriteOutsideTheGptAreas(int sectorSize, RepairDestination destination, bool backupIntact)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / sectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var disk = ms.GetBuffer();
+        var usable = UsableSpace(disk, sectorSize);
+
+        switch (destination)
+        {
+            case RepairDestination.AlternateInUsableSpace:
+                RewriteHeader(disk, 1, sectorSize, h => h.AlternateHeaderLba = lastLba / 2);
+                break;
+            case RepairDestination.AlternateBeyondTheDisk:
+                RewriteHeader(disk, 1, sectorSize, h => h.AlternateHeaderLba = lastLba + 100);
+                break;
+            case RepairDestination.AlternateWrapsAround:
+                RewriteHeader(disk, 1, sectorSize, h => h.AlternateHeaderLba = long.MinValue);
+                break;
+            default:
+                RewriteHeader(disk, lastLba, sectorSize, h => h.FirstUsable = 3);
+                disk[sectorSize + 56] ^= 0xFF;
+                break;
+        }
+
+        if (!backupIntact)
+        {
+            disk[(lastLba * sectorSize) + 56] ^= 0xFF;
+        }
+
+        var damaged = ms.ToArray();
+        var table = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(1, table.Count);
+        Assert.Equal(Capacity, ms.Length);
+
+        if (destination == RepairDestination.RestoredPrimaryArrayInUsableSpace || !backupIntact)
+        {
+            AssertSameBytes(damaged, ms.ToArray());
+            Assert.Throws<IOException>(() => table.Create(1024 * 1024, WellKnownPartitionType.Linux, false));
+            Assert.Throws<IOException>(() => table.Delete(0));
+            AssertSameBytes(damaged, ms.ToArray());
+            Assert.Equal(1, table.Count);
+            return;
+        }
+
+        AssertMirroredHeaders(ms.GetBuffer(), sectorSize, lastLba);
+        AssertSameBytes(usable, UsableSpace(ms.GetBuffer(), sectorSize));
+
+        table.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        Assert.Equal(2, new GuidPartitionTable(ms, geometry).Count);
+        AssertMirroredHeaders(ms.GetBuffer(), sectorSize, lastLba);
+    }
+
+    /// <summary>
+    /// With the primary damaged and the backup at the last LBA too, the AlternateLBA read from the damaged primary is
+    /// followed only past that primary's usable space. A sector inside a partition that looks like a GPT header at its
+    /// own LBA (here a copy of the backup, moved) must not become the template for a new primary.
+    /// </summary>
+    [Fact]
+    public void AHeaderInsideTheUsableSpaceIsNotTrusted()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var fake = lastLba / 2;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var disk = ms.GetBuffer();
+        var arraySectors = EntryArrayBytes / SectorSize;
+        Array.Copy(disk, (lastLba - arraySectors) * SectorSize, disk, (fake - arraySectors) * SectorSize, EntryArrayBytes);
+        var moved = HeaderAt(disk, lastLba, SectorSize);
+        moved.HeaderLba = fake;
+        moved.PartitionEntriesLba = fake - arraySectors;
+        moved.LastUsable = fake - arraySectors - 1;
+        moved.WriteTo(disk.AsSpan((int)(fake * SectorSize), SectorSize));
+        disk[(lastLba * SectorSize) + 56] ^= 0xFF;
+        disk[SectorSize + 56] ^= 0xFF;
+        EndianUtilities.WriteBytesLittleEndian(fake, disk, SectorSize + 32);
+        var damaged = ms.ToArray();
+
+        Assert.Throws<IOException>(() => new GuidPartitionTable(ms, geometry));
+        AssertSameBytes(damaged, ms.ToArray());
+    }
+
+    /// <summary>How a damaged primary misleads the search for the backup.</summary>
+    public enum DamagedPrimary
+    {
+        /// <summary>Its AlternateLBA names an LBA in the usable space.</summary>
+        AlternateInUsableSpace,
+
+        /// <summary>The disk was grown without moving the backup, which is still where the primary said.</summary>
+        GrownDisk,
+
+        /// <summary>
+        /// The disk was grown and the GPT moved to the new end, leaving the old backup behind (valid at its LBA, but
+        /// stale); the damaged primary's AlternateLBA names the old one.
+        /// </summary>
+        StaleBackupBeforeTheEnd,
+
+        /// <summary>
+        /// The disk was grown, and a tool moving the GPT wrote the new backup at the new end (the backup comes first)
+        /// but stopped before updating the primary, which still names the old backup past its old usable space.
+        /// </summary>
+        BackupMovedButNotThePrimary,
+    }
+
+    /// <summary>
+    /// With the primary damaged, the backup is looked for at the last LBA, as UEFI 2.10, 5.3.2 says, and only then at
+    /// the AlternateLBA read from the header that failed its CRC. A header counts only if it is valid at the LBA it is
+    /// found at, so a disk grown without moving its backup still opens.
+    /// </summary>
+    [Theory]
+    [InlineData(DamagedPrimary.AlternateInUsableSpace)]
+    [InlineData(DamagedPrimary.GrownDisk)]
+    [InlineData(DamagedPrimary.StaleBackupBeforeTheEnd)]
+    [InlineData(DamagedPrimary.BackupMovedButNotThePrimary)]
+    public void ADamagedPrimaryIsRestoredFromTheBackupItCanFind(DamagedPrimary kind)
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var oldLastLba = (Capacity / SectorSize) - 1;
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, Geometry.FromCapacity(Capacity, SectorSize))
+            .Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        var lastLba = oldLastLba;
+        var partitions = 1;
+        if (kind != DamagedPrimary.AlternateInUsableSpace)
+        {
+            var smaller = ms.ToArray();
+            ms = PatternDisk(Capacity + (8 * 1024 * 1024));
+            Array.Copy(smaller, ms.GetBuffer(), smaller.Length);
+        }
+
+        var geometry = Geometry.FromCapacity(ms.Length, SectorSize);
+        var disk = ms.GetBuffer();
+        if (kind is DamagedPrimary.StaleBackupBeforeTheEnd or DamagedPrimary.BackupMovedButNotThePrimary)
+        {
+            // Move the GPT to the new end as a partition-aware tool would, then add a partition there. For an
+            // interrupted move, only the new backup is kept, and the primary stays as it was.
+            var original = ms.ToArray();
+            lastLba = (ms.Length / SectorSize) - 1;
+            var arraySectors = EntryArrayBytes / SectorSize;
+            Array.Copy(disk, 2 * SectorSize, disk, (lastLba - arraySectors) * SectorSize, EntryArrayBytes);
+            RewriteHeader(disk, 1, SectorSize, h =>
+            {
+                h.AlternateHeaderLba = lastLba;
+                h.LastUsable = lastLba - arraySectors - 1;
+            });
+            var moved = HeaderAt(disk, 1, SectorSize);
+            moved.HeaderLba = lastLba;
+            moved.AlternateHeaderLba = 1;
+            moved.PartitionEntriesLba = lastLba - arraySectors;
+            moved.WriteTo(disk.AsSpan((int)(lastLba * SectorSize), SectorSize));
+            new GuidPartitionTable(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+            partitions = 2;
+
+            if (kind == DamagedPrimary.BackupMovedButNotThePrimary)
+            {
+                var newBackup = (int)((lastLba - arraySectors) * SectorSize);
+                Array.Copy(original, 0, disk, 0, newBackup);
+            }
+
+            // The old backup is still valid at its LBA, and lists only the first partition.
+            var stale = HeaderAt(disk, oldLastLba, SectorSize);
+            Assert.NotEqual(stale.EntriesCrc, HeaderAt(disk, lastLba, SectorSize).EntriesCrc);
+        }
+
+        disk[SectorSize + 56] ^= 0xFF;
+        if (kind is DamagedPrimary.AlternateInUsableSpace or DamagedPrimary.StaleBackupBeforeTheEnd)
+        {
+            var alternate = kind == DamagedPrimary.AlternateInUsableSpace ? 20000L : oldLastLba;
+            EndianUtilities.WriteBytesLittleEndian(alternate, disk, SectorSize + 32);
+        }
+
+        // The usable space as the disk had it before; a repair may widen the range, but writes none of these bytes.
+        var parsed = new GptHeader(SectorSize);
+        parsed.ReadFrom(ms.GetBuffer().AsSpan(SectorSize, SectorSize));
+        var usableStart = (int)(parsed.FirstUsable * SectorSize);
+        var usableLength = (int)((parsed.LastUsable + 1) * SectorSize) - usableStart;
+        var usable = ms.ToArray().AsSpan(usableStart, usableLength).ToArray();
+        var beyond = ms.ToArray().AsSpan((int)((lastLba + 1) * SectorSize)).ToArray();
+
+        var table = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(partitions, table.Count);
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba);
+        AssertSameBytes(usable, ms.ToArray().AsSpan(usableStart, usableLength).ToArray());
+        Assert.Equal(beyond, ms.ToArray().AsSpan((int)((lastLba + 1) * SectorSize)).ToArray());
+
+        table.Create(1024 * 1024, WellKnownPartitionType.WindowsFat, false);
+        Assert.Equal(partitions + 1, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>
+    /// The primary's entry array may start anywhere after the primary header, ending before FirstUsableLBA (UEFI 2.10,
+    /// 5.3.1; gdisk's -j option moves it). Writes put it where the header says; they used to put it at LBA 2.
+    /// </summary>
+    [Fact]
+    public void WritesKeepThePrimaryArrayWhereItsHeaderSays()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        const long ArrayLba = 40;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry);
+        var disk = ms.GetBuffer();
+        Array.Copy(disk, 2 * SectorSize, disk, ArrayLba * SectorSize, EntryArrayBytes);
+        var firstUsable = ArrayLba + (EntryArrayBytes / SectorSize);
+        RewriteHeader(disk, 1, SectorSize, h =>
+        {
+            h.PartitionEntriesLba = ArrayLba;
+            h.FirstUsable = firstUsable;
+        });
+        RewriteHeader(disk, lastLba, SectorSize, h => h.FirstUsable = firstUsable);
+        var beforeArray = ms.ToArray().AsSpan(2 * SectorSize, (int)(ArrayLba - 2) * SectorSize).ToArray();
+
+        new GuidPartitionTable(ms, geometry).Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+
+        AssertMirroredHeaders(ms.GetBuffer(), SectorSize, lastLba, primaryArrayLba: ArrayLba);
+        Assert.Equal(beforeArray, ms.ToArray().AsSpan(2 * SectorSize, (int)(ArrayLba - 2) * SectorSize).ToArray());
+
+        // The primary copy alone: a backup header with a broken CRC leaves only the primary.
+        var primaryOnly = ms.ToArray();
+        primaryOnly[(lastLba * SectorSize) + 56] ^= 0xFF;
+        Assert.Equal(1, new GuidPartitionTable(new MemoryStream(primaryOnly, false), geometry).Count);
+    }
+
+    /// <summary>
+    /// Initialize checks, before writing anything, that the disk holds the protective MBR, both headers, both entry
+    /// arrays and at least one usable LBA. A smaller disk is refused and left as it was.
+    /// </summary>
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void InitializeChecksTheDiskCanHoldAGpt(int sectorSize)
+    {
+        var minimum = (2 * (1 + (EntryArrayBytes / sectorSize))) + 2;
+        foreach (var length in new[] { (minimum - 1L) * sectorSize, ((minimum - 1L) * sectorSize) + sectorSize - 1 })
+        {
+            var tooSmall = PatternDisk(length);
+            var before = tooSmall.ToArray();
+            var geometryTooSmall = Geometry.FromCapacity(length, sectorSize);
+            Assert.Throws<ArgumentException>(() => GuidPartitionTable.Initialize(tooSmall, geometryTooSmall));
+            AssertSameBytes(before, tooSmall.ToArray());
+        }
+
+        var fits = PatternDisk(minimum * (long)sectorSize);
+        var geometry = Geometry.FromCapacity(fits.Length, sectorSize);
+        var table = GuidPartitionTable.Initialize(fits, geometry);
+        Assert.Equal(table.FirstUsableSector, table.LastUsableSector);
+        AssertMirroredHeaders(fits.GetBuffer(), sectorSize, minimum - 1);
+        Assert.Equal(0, new GuidPartitionTable(fits, geometry).Count);
+    }
+
+    /// <summary>
+    /// A HeaderSize below the 92 bytes of fields or beyond the block makes a header invalid (UEFI 2.10, 5.3.2). One
+    /// beyond the block used to throw instead, which stopped the reader from trying the other copy.
+    /// </summary>
+    [Theory]
+    [InlineData(91)]
+    [InlineData(513)]
+    public void HeadersWithAnImpossibleSizeAreInvalid(int headerSize)
+    {
+        var block = new byte[512];
+        new GptHeader(512) { HeaderLba = 1, AlternateHeaderLba = 99, PartitionEntriesLba = 2 }.WriteTo(block);
+        EndianUtilities.WriteBytesLittleEndian(headerSize, block, 12);
+        if (headerSize <= block.Length)
+        {
+            // A HeaderCRC32 that matches the stated size, so only the size can make the header invalid.
+            EndianUtilities.WriteBytesLittleEndian(GptHeader.CalcCrc(block.AsSpan(0, headerSize)), block, 16);
+        }
+
+        Assert.False(new GptHeader(512).ReadFrom(block));
+    }
+
+    /// <summary>
+    /// Stopping Initialize, or a partition change, at every one of its writes leaves either the previous table or the
+    /// new one readable, with nothing outside the GPT areas written and the stream's length unchanged; opening the
+    /// disk writable then makes both copies consistent, and the table takes another partition. This checks the order
+    /// of the writes to the stream; what a device persists after a power loss is beyond what a stream can show.
+    /// </summary>
+    [Theory]
+    [InlineData(512, false)]
+    [InlineData(512, true)]
+    [InlineData(4096, false)]
+    [InlineData(4096, true)]
+    public void AnInterruptedUpdateLeavesTheOldOrTheNewTable(int sectorSize, bool initialize)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / sectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var ms = PatternDisk(Capacity);
+        var earlier = GuidPartitionTable.Initialize(ms, geometry);
+        earlier.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+        earlier.Create(1024 * 1024, WellKnownPartitionType.Linux, false);
+        var before = ms.ToArray();
+        var usable = UsableSpace(before, sectorSize);
+        var (oldCount, newCount) = initialize ? (2, 0) : (2, 3);
+
+        var sawNew = false;
+        for (var writes = 0; ; writes++)
+        {
+            var disk = new FailingDisk(before, writes);
+            var completed = true;
+            try
+            {
+                if (initialize)
+                {
+                    GuidPartitionTable.Initialize(disk, geometry);
+                }
+                else
+                {
+                    var opened = new GuidPartitionTable(disk, geometry);
+                    opened.Create(1024 * 1024, WellKnownPartitionType.WindowsFat, false);
+                }
+            }
+            catch (IOException)
+            {
+                completed = false;
+            }
+
+            var after = disk.ToArray();
+            Assert.Equal(before.Length, after.Length);
+            AssertSameBytes(usable, UsableSpace(after, sectorSize));
+
+            var count = new GuidPartitionTable(new MemoryStream(after, false), geometry).Count;
+            var expected = sawNew ? newCount : oldCount;
+            Assert.True(count == expected || count == newCount, $"{count} partitions after {writes} writes");
+            sawNew |= count == newCount;
+
+            // Both copies can be valid and list different partitions (the backup was written, the primary not); the
+            // primary's are the table, and the next write puts them in both copies.
+            var repaired = new MemoryStream();
+            repaired.Write(after, 0, after.Length);
+            var table = new GuidPartitionTable(repaired, geometry);
+            Assert.Equal(count, table.Count);
+            table.Create(512 * 1024, WellKnownPartitionType.WindowsNtfs, false);
+            AssertMirroredHeaders(repaired.GetBuffer(), sectorSize, lastLba);
+            Assert.Equal(count + 1, new GuidPartitionTable(repaired, geometry).Count);
+
+            if (completed)
+            {
+                Assert.Equal(newCount, count);
+                break;
+            }
+        }
     }
 
     /// <summary>A read-only disk with a damaged copy is read from the other copy, and nothing is written.</summary>
@@ -654,20 +1169,50 @@ public class GuidPartitionTableTest
     }
 
     /// <summary>
-    /// Both headers where UEFI 2.10, 5.3.2 puts them, each pointing at the other: the primary at LBA 1 with its entry
-    /// array at LBA 2, the backup at <paramref name="lastLba"/> with its array in the sectors just before it.
+    /// Both headers where UEFI 2.10, 5.3.2 puts them, each pointing at the other and describing the same structure: the
+    /// primary at LBA 1 with its entry array at <paramref name="primaryArrayLba"/>, the backup at
+    /// <paramref name="lastLba"/> with its array in the sectors just before it.
     /// </summary>
-    private static void AssertMirroredHeaders(byte[] disk, int sectorSize, long lastLba)
+    private static void AssertMirroredHeaders(
+        byte[] disk, int sectorSize, long lastLba, int entryArrayBytes = EntryArrayBytes, long primaryArrayLba = 2)
     {
         var primary = HeaderAt(disk, 1, sectorSize);
         var backup = HeaderAt(disk, lastLba, sectorSize);
         Assert.Equal(1, primary.HeaderLba);
         Assert.Equal(lastLba, primary.AlternateHeaderLba);
-        Assert.Equal(2, primary.PartitionEntriesLba);
+        Assert.Equal(primaryArrayLba, primary.PartitionEntriesLba);
         Assert.Equal(lastLba, backup.HeaderLba);
         Assert.Equal(1, backup.AlternateHeaderLba);
-        Assert.Equal(lastLba - (EntryArrayBytes / sectorSize), backup.PartitionEntriesLba);
+        Assert.Equal(lastLba - (entryArrayBytes / sectorSize), backup.PartitionEntriesLba);
+        Assert.Equal(entryArrayBytes, primary.PartitionEntryCount * primary.PartitionEntrySize);
+        Assert.Equal(primary.Version, backup.Version);
+        Assert.Equal(primary.HeaderSize, backup.HeaderSize);
+        Assert.Equal(primary.PartitionEntryCount, backup.PartitionEntryCount);
+        Assert.Equal(primary.PartitionEntrySize, backup.PartitionEntrySize);
+        Assert.Equal(primary.DiskGuid, backup.DiskGuid);
+        Assert.Equal(primary.FirstUsable, backup.FirstUsable);
+        Assert.Equal(primary.LastUsable, backup.LastUsable);
         Assert.Equal(primary.EntriesCrc, backup.EntriesCrc);
+    }
+
+    /// <summary>Changes the header at <paramref name="lba"/> and writes it back with a valid HeaderCRC32.</summary>
+    private static void RewriteHeader(byte[] disk, long lba, int sectorSize, Action<GptHeader> change)
+    {
+        var header = HeaderAt(disk, lba, sectorSize);
+        change(header);
+        header.WriteTo(disk.AsSpan((int)(lba * sectorSize), sectorSize));
+    }
+
+    private static uint ArrayCrc(byte[] disk, long lba, int sectorSize, int bytes) =>
+        Crc32LittleEndian.Compute(Crc32Algorithm.Common, disk, (int)(lba * sectorSize), bytes);
+
+    /// <summary>The bytes of the usable LBAs of the table in <paramref name="disk"/>.</summary>
+    private static byte[] UsableSpace(byte[] disk, int sectorSize)
+    {
+        var primary = new GptHeader(sectorSize);
+        primary.ReadFrom(disk.AsSpan(sectorSize, sectorSize));
+        var start = (int)(primary.FirstUsable * sectorSize);
+        return disk.AsSpan(start, (int)((primary.LastUsable + 1) * sectorSize) - start).ToArray();
     }
 
     /// <summary>Compares two disk images without the cost of element-wise comparison on .NET Framework.</summary>
@@ -704,7 +1249,10 @@ public class GuidPartitionTableTest
         return regions.ToArray();
     }
 
-    /// <summary>A memory stream that records the position of every write.</summary>
+    /// <summary>
+    /// A memory stream that records the position of every write. On .NET, a span write to a type derived from
+    /// MemoryStream goes through Write(byte[], int, int), so overriding that sees every write once on every framework.
+    /// </summary>
     private sealed class WriteLog : MemoryStream
     {
         public List<long> Writes { get; } = new();
@@ -715,18 +1263,46 @@ public class GuidPartitionTableTest
             base.Write(buffer, offset, count);
         }
 
-#if NETCOREAPP
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            Writes.Add(Position);
-            base.Write(buffer);
-        }
-#endif
-
         public override void WriteByte(byte value)
         {
             Writes.Add(Position);
             base.WriteByte(value);
+        }
+    }
+
+    /// <summary>
+    /// A memory stream holding <c>contents</c> whose writes fail from a given one on. Span writes reach
+    /// Write(byte[], int, int) here too (see <see cref="WriteLog"/>).
+    /// </summary>
+    private sealed class FailingDisk : MemoryStream
+    {
+        private int _writesLeft;
+
+        public FailingDisk(byte[] contents, int writesBeforeFailure)
+        {
+            base.Write(contents, 0, contents.Length);
+            Position = 0;
+            _writesLeft = writesBeforeFailure;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Fail();
+            base.Write(buffer, offset, count);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Fail();
+            base.WriteByte(value);
+        }
+
+        private void Fail()
+        {
+            if (_writesLeft-- <= 0)
+            {
+                throw new IOException("Simulated failure of a write");
+            }
         }
     }
 }
