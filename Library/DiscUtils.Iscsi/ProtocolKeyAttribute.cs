@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -83,7 +84,9 @@ internal sealed class ProtocolKeyAttribute : Attribute
     /// proposed the key, the target's value is the outcome, and must be one the result function can produce from
     /// the initiator's proposal (for example no larger than it for <see cref="KeyResultFunction.Minimum"/>); "Reject"
     /// or "Irrelevant" leave the key at its default. If the target proposed the key, the outcome is the result
-    /// function of both values, which is also the answer. This keeps the negotiated session within what the
+    /// function of both values, which is also the answer, except where the proposal alone decides the outcome (a
+    /// Boolean AND proposal of No, an OR proposal of Yes), whose answer is optional (6.2.2) and is not given. This keeps
+    /// the negotiated session within what the
     /// initiator implements, whatever the target asks for (for example ErrorRecoveryLevel stays 0 and
     /// DataSequenceInOrder stays Yes). Any other value, and NotUnderstood (every RFC 7143 key must be understood), is a
     /// protocol error. A <see cref="KeyResultFunction.List"/> key is answered with the first value of the target's list
@@ -158,7 +161,74 @@ internal sealed class ProtocolKeyAttribute : Attribute
         }
 
         property.SetValue(owner, outcome);
+
+        // When the target's proposal alone decides the outcome (AND with No, OR with Yes), the answer is optional
+        // (6.2.2). Giving none lets a target propose such a key in the Login Response that ends the stage (6.3).
+        if (IsDecidedByProposal(theirs))
+        {
+            return null;
+        }
+
         return GetValueAsString(outcome, valueType);
+    }
+
+    /// <summary>
+    /// Whether a proposal of <paramref name="value"/> decides the outcome by itself, which makes an answer optional
+    /// (RFC 7143 6.2.2): No for a Boolean AND, Yes for a Boolean OR.
+    /// </summary>
+    private bool IsDecidedByProposal(object value) =>
+        (Result == KeyResultFunction.And && value is false) || (Result == KeyResultFunction.Or && value is true);
+
+    /// <summary>
+    /// Settles the keys of <paramref name="owner"/> that the initiator proposed and the target did not answer by the end
+    /// of the login stage, and forgets them.
+    /// <para>
+    /// A negotiation is complete when the acceptor has answered (RFC 7143 6.2), and the result may only come from values
+    /// actually exchanged. For a simple-value negotiation the acceptor must answer (6.2.2), except for a Boolean AND
+    /// proposal of No or an OR proposal of Yes, whose outcome the proposal already decides; a list proposal must be
+    /// answered too (6.2.1). So those two Boolean cases keep the proposal, and any other unanswered proposal is a
+    /// protocol error that fails the login: the proposal is never taken as accepted, nor silently replaced by the
+    /// default. Declarations (such as MaxRecvDataSegmentLength) expect no answer and are not tracked.
+    /// </para>
+    /// </summary>
+    /// <param name="owner">The session or connection that proposed the keys.</param>
+    /// <param name="unanswered">The names of its proposals still unanswered; cleared.</param>
+    /// <exception cref="InvalidProtocolException">A proposal that needed an answer was not answered.</exception>
+    internal static void CompleteUnanswered(object owner, ICollection<string> unanswered)
+    {
+        try
+        {
+            foreach (var property in owner.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                var attr = property.GetCustomAttribute<ProtocolKeyAttribute>();
+                if (attr != null && attr.Type == KeyType.Negotiated && unanswered.Contains(attr.Name))
+                {
+                    attr.SettleUnanswered(owner, property);
+                }
+            }
+        }
+        finally
+        {
+            unanswered.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Settles this key, which the initiator proposed and the target did not answer (see
+    /// <see cref="CompleteUnanswered(object, ICollection{string})"/>).
+    /// </summary>
+    /// <param name="owner">The object with the key's property, which holds the proposal.</param>
+    /// <param name="property">The property carrying this attribute.</param>
+    /// <exception cref="InvalidProtocolException">The proposal needed an answer.</exception>
+    internal void SettleUnanswered(object owner, PropertyInfo property)
+    {
+        var proposal = property.GetValue(owner);
+        if (IsDecidedByProposal(proposal))
+        {
+            return;
+        }
+
+        throw new InvalidProtocolException($"Target ended the login stage without answering {Name}={GetValueAsString(proposal, property.PropertyType)}, which DiscUtils proposed: a proposal is not a result until it is answered (RFC 7143 6.2, 6.2.2)");
     }
 
     private string ConsumeList(object owner, PropertyInfo property, string received, bool proposedByInitiator)

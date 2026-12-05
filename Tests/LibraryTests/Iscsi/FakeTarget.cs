@@ -66,6 +66,25 @@ internal sealed class FakeTargetSettings
     /// <summary>Answers to send instead of what RFC 7143 calls for, by key: to test how the initiator handles an
     /// inadmissible answer.</summary>
     public IReadOnlyDictionary<string, string> AnswerOverrides { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>Keys the initiator proposes that the target leaves unanswered, although RFC 7143 6.2.2 requires an
+    /// answer: to test how the initiator completes the negotiation.</summary>
+    public IReadOnlyCollection<string> UnansweredKeys { get; init; } = [];
+
+    /// <summary>Keys the initiator proposes whose answers the target sends in its next Login Response, which ends the
+    /// stage, rather than the first.</summary>
+    public IReadOnlyCollection<string> AnswersInLaterResponse { get; init; } = [];
+
+    /// <summary>Whether the target sends its <see cref="Proposals"/> in the Login Response that ends the stage (T=1),
+    /// which RFC 7143 6.3 forbids, instead of in an earlier one.</summary>
+    public bool ProposalsInFinalResponse { get; init; }
+
+    /// <summary>
+    /// Whether the target leaves FirstBurstLength above a smaller MaxBurstLength, which RFC 7143 13.14 forbids. By
+    /// default the target keeps the dependency: when the MaxBurstLength outcome is below FirstBurstLength, it proposes
+    /// FirstBurstLength equal to it, and <see cref="FakeTarget.Login"/> checks the outcome.
+    /// </summary>
+    public bool LeaveFirstBurstLengthAboveMaxBurstLength { get; init; }
 }
 
 /// <summary>
@@ -155,12 +174,19 @@ internal sealed class FakeTarget : IDisposable
     /// <summary>MaxRecvDataSegmentLength where a side declares none (13.12).</summary>
     public const int DefaultMaxRecvDataSegmentLength = 8192;
 
+    /// <summary>The O bit of a SCSI Response or a Data-In with status: residual overflow (RFC 7143 11.4.1).</summary>
+    public const byte Overflow = 0x04;
+
+    /// <summary>The U bit of a SCSI Response or a Data-In with status: residual underflow (RFC 7143 11.4.1).</summary>
+    public const byte Underflow = 0x02;
+
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30); // generous: only guards against hangs on busy CI runners
 
     private readonly TcpListener _listener;
     private TcpClient? _client;
     private NetworkStream? _stream;
     private uint _nextTargetTransferTag = 0x1000;
+    private readonly StringBuilder _laterAnswers = new();
 
     private FakeTarget(TcpListener listener)
     {
@@ -230,17 +256,33 @@ internal sealed class FakeTarget : IDisposable
             var answers = Negotiate(InitiatorKeys);
 
             var proposals = Settings.Proposals.ToList();
+            var maxBurstLength = MaxBurstLength; // the outcome of the initiator's proposal, if it made one
             if (!InitiatorKeys.ContainsKey("MaxBurstLength") && Settings.MaxBurstLength != FakeTargetSettings.DefaultMaxBurstLength)
             {
                 proposals.Add($"MaxBurstLength={Settings.MaxBurstLength}");
+                maxBurstLength = Math.Min(maxBurstLength, Settings.MaxBurstLength);
             }
 
-            if (!InitiatorKeys.ContainsKey("FirstBurstLength") && Settings.FirstBurstLength != FakeTargetSettings.DefaultFirstBurstLength)
+            // FirstBurstLength must not exceed MaxBurstLength (13.14): a conforming target lowers it too.
+            var firstBurstLength = Settings.FirstBurstLength;
+            if (!Settings.LeaveFirstBurstLengthAboveMaxBurstLength)
             {
-                proposals.Add($"FirstBurstLength={Settings.FirstBurstLength}");
+                firstBurstLength = Math.Min(firstBurstLength, maxBurstLength);
             }
 
-            if (proposals.Count == 0)
+            if (!InitiatorKeys.ContainsKey("FirstBurstLength") && firstBurstLength != FakeTargetSettings.DefaultFirstBurstLength)
+            {
+                proposals.Add($"FirstBurstLength={firstBurstLength}");
+            }
+
+            if (Settings.ProposalsInFinalResponse)
+            {
+                Send(LoginResponse(request, flags: 0x87, text: answers + string.Concat(proposals.Select(p => p + "\0"))));
+                ApplyUnanswered(proposals);
+                return;
+            }
+
+            if (proposals.Count == 0 && _laterAnswers.Length == 0)
             {
                 Send(LoginResponse(request, flags: 0x87, text: answers));
                 return;
@@ -255,13 +297,18 @@ internal sealed class FakeTarget : IDisposable
                 Apply(answer.Key, answer.Value);
             }
 
-            Send(LoginResponse(request, flags: 0x87, text: null));
+            ApplyUnanswered(proposals);
+            Send(LoginResponse(request, flags: 0x87, text: _laterAnswers.Length == 0 ? null : _laterAnswers.ToString()));
         });
 
         var connect = Task.Run(() => new Initiator().ConnectTo(new TargetInfo("iqn.2026-11.test:target", [new TargetAddress("127.0.0.1", port, null)])));
         try
         {
             Assert.True(Task.WaitAll([accept, connect], TestTimeout), "Login did not complete");
+            if (!Settings.LeaveFirstBurstLengthAboveMaxBurstLength)
+            {
+                Assert.True(FirstBurstLength <= MaxBurstLength, $"Negotiated FirstBurstLength {FirstBurstLength} above MaxBurstLength {MaxBurstLength}");
+            }
         }
         catch (AggregateException) when (connect.Exception?.InnerException is { } failure)
         {
@@ -283,7 +330,7 @@ internal sealed class FakeTarget : IDisposable
         var text = new StringBuilder();
         foreach (var offer in offers)
         {
-            string? answer = offer.Key switch
+            var answer = offer.Key switch
             {
                 "MaxRecvDataSegmentLength" or "InitiatorAlias" => null, // declarations
                 "MaxBurstLength" => Minimum(offer.Value, Settings.MaxBurstLength),
@@ -301,6 +348,18 @@ internal sealed class FakeTarget : IDisposable
             if (Settings.AnswerOverrides.TryGetValue(offer.Key, out var forced))
             {
                 answer = forced;
+            }
+
+            if (Settings.UnansweredKeys.Contains(offer.Key))
+            {
+                answer = null;
+            }
+
+            if (answer is not null && Settings.AnswersInLaterResponse.Contains(offer.Key))
+            {
+                _laterAnswers.Append(offer.Key).Append('=').Append(answer).Append('\0');
+                Apply(offer.Key, answer);
+                continue;
             }
 
             if (offer.Key == "MaxRecvDataSegmentLength")
@@ -330,6 +389,23 @@ internal sealed class FakeTarget : IDisposable
         static string Minimum(string offer, int own) => Math.Min(int.Parse(offer, CultureInfo.InvariantCulture), own).ToString(CultureInfo.InvariantCulture);
 
         static string Maximum(string offer, int own) => Math.Max(int.Parse(offer, CultureInfo.InvariantCulture), own).ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Records the outcome of the target's own proposals that the initiator did not answer: for a Boolean AND proposal
+    /// of No or an OR proposal of Yes the answer is optional (RFC 7143 6.2.2), and the proposal is the outcome.
+    /// </summary>
+    private void ApplyUnanswered(IEnumerable<string> proposals)
+    {
+        foreach (var proposal in proposals)
+        {
+            var separator = proposal.IndexOf('=');
+            var key = proposal[..separator];
+            if (!InitiatorAnswers.ContainsKey(key))
+            {
+                Apply(key, proposal[(separator + 1)..]);
+            }
+        }
     }
 
     /// <summary>Records the outcome of a negotiated key that the target enforces.</summary>
@@ -376,6 +452,7 @@ internal sealed class FakeTarget : IDisposable
         Assert.True(command.Final, "Initiator announced unsolicited Data-Out PDUs");
         Assert.True(data.Length <= TargetMaxRecvDataSegmentLength, $"Immediate data of {data.Length} bytes, the target accepts {TargetMaxRecvDataSegmentLength}");
         Assert.True(data.Length <= FirstBurstLength, $"Immediate data of {data.Length} bytes, FirstBurstLength is {FirstBurstLength}");
+        Assert.True(data.Length <= MaxBurstLength, $"Immediate data of {data.Length} bytes, MaxBurstLength is {MaxBurstLength}");
         Assert.True(data.Length <= command.ExpectedDataTransferLength, "More immediate data than the command's length");
         Assert.True(ImmediateData || data.Length == 0, "Immediate data although ImmediateData=No");
         Assert.True(command.Writes || data.Length == 0, "Immediate data on a command that does not write");
@@ -385,8 +462,9 @@ internal sealed class FakeTarget : IDisposable
     /// <summary>
     /// The target's side of a read: sends <paramref name="data"/> in Data-In PDUs of at most
     /// <paramref name="segmentLength"/> bytes, in sequences (ended by F) of at most <paramref name="sequenceLength"/>
-    /// bytes, with the status in the last Data-In or in a SCSI Response after it. Both lengths must be within what was
-    /// negotiated (the initiator's MaxRecvDataSegmentLength, MaxBurstLength).
+    /// bytes, with GOOD status in the last Data-In or in a SCSI Response after it. Both lengths must be within what was
+    /// negotiated (the initiator's MaxRecvDataSegmentLength, MaxBurstLength). Data shorter than the command's Expected
+    /// Data Transfer Length is signalled as a residual underflow, as RFC 7143 11.4.5.2 requires.
     /// </summary>
     public void SendReadData(FakeCommand command, ReadOnlySpan<byte> data, int segmentLength, int sequenceLength, bool statusInLastDataIn)
     {
@@ -395,6 +473,7 @@ internal sealed class FakeTarget : IDisposable
         Assert.InRange(segmentLength, 1, InitiatorMaxRecvDataSegmentLength);
         Assert.InRange(sequenceLength, 1, MaxBurstLength);
 
+        var underflow = command.ExpectedDataTransferLength - data.Length;
         var dataSN = 0u;
         for (var sequenceStart = 0; sequenceStart < data.Length; sequenceStart += sequenceLength)
         {
@@ -403,14 +482,15 @@ internal sealed class FakeTarget : IDisposable
             {
                 var length = Math.Min(segmentLength, sequenceEnd - offset);
                 var endOfSequence = offset + length == sequenceEnd;
-                var last = offset + length == data.Length;
-                Send(DataIn(command.Header, dataSN++, offset, data.Slice(offset, length), final: endOfSequence, withStatus: last && statusInLastDataIn));
+                var withStatus = offset + length == data.Length && statusInLastDataIn;
+                Send(DataIn(command.Header, dataSN++, offset, data.Slice(offset, length), final: endOfSequence, withStatus,
+                    residualFlags: withStatus && underflow > 0 ? Underflow : (byte)0, residualCount: withStatus ? (uint)underflow : 0));
             }
         }
 
         if (!statusInLastDataIn || data.Length == 0)
         {
-            Respond(command.Header, 0x21, ScsiStatus.Good);
+            Respond(command.Header, 0x21, ScsiStatus.Good, underflow > 0 ? Underflow : (byte)0, (uint)underflow);
         }
     }
 
@@ -487,14 +567,19 @@ internal sealed class FakeTarget : IDisposable
 
     /// <summary>Sends a response PDU with opcode <paramref name="opcode"/> for <paramref name="request"/>, with the
     /// F bit and <paramref name="status"/>.</summary>
-    public void Respond(byte[] request, byte opcode, ScsiStatus status)
+    public void Respond(byte[] request, byte opcode, ScsiStatus status) => Respond(request, opcode, status, 0, 0);
+
+    /// <summary>Sends a response PDU as <see cref="Respond(byte[], byte, ScsiStatus)"/>, with residual flags
+    /// (<see cref="Overflow"/>, <see cref="Underflow"/>) and a Residual Count (RFC 7143 11.4.1, 11.4.5).</summary>
+    public void Respond(byte[] request, byte opcode, ScsiStatus status, byte residualFlags, uint residualCount)
     {
         var header = new byte[48];
         header[0] = opcode;
-        header[1] = 0x80;
+        header[1] = (byte)(0x80 | residualFlags);
         header[3] = (byte)status;
         Array.Copy(request, 16, header, 16, 4); // ITT
         Array.Copy(request, 28, header, 24, 4); // expected StatSN
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(44), residualCount);
         Send(header);
     }
 
@@ -604,13 +689,15 @@ internal sealed class FakeTarget : IDisposable
 
     /// <summary>
     /// SCSI Data-In for <paramref name="request"/> (RFC 7143 11.7). <paramref name="final"/> (F) ends a sequence;
-    /// <paramref name="withStatus"/> (S) also ends the command, with <paramref name="status"/>.
+    /// <paramref name="withStatus"/> (S) also ends the command, with <paramref name="status"/> and, if given, residual
+    /// flags and a Residual Count (11.7.3).
     /// </summary>
-    public static byte[] DataIn(byte[] request, uint dataSN, int offset, ReadOnlySpan<byte> data, bool final, bool withStatus, ScsiStatus status = ScsiStatus.Good)
+    public static byte[] DataIn(byte[] request, uint dataSN, int offset, ReadOnlySpan<byte> data, bool final, bool withStatus, ScsiStatus status = ScsiStatus.Good, byte residualFlags = 0, uint residualCount = 0)
     {
         var pdu = new byte[48 + ((data.Length + 3) & ~3)];
         pdu[0] = 0x25; // SCSI Data-In
-        pdu[1] = (byte)((final ? 0x80 : 0) | (withStatus ? 0x01 : 0));
+        pdu[1] = (byte)((final ? 0x80 : 0) | residualFlags | (withStatus ? 0x01 : 0));
+        BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(44), residualCount);
         SetDataSegmentLength(pdu, data.Length);
         Array.Copy(request, 16, pdu, 16, 4); // ITT
         BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(20), Reserved); // TTT
@@ -658,15 +745,29 @@ internal sealed class FakeTarget : IDisposable
         sense[12] = asc;
         sense[13] = ascq;
 
-        var pdu = new byte[48 + ((2 + sense.Length + 3) & ~3)];
+        var segment = new byte[2 + sense.Length];
+        BinaryPrimitives.WriteUInt16BigEndian(segment, (ushort)sense.Length);
+        sense.CopyTo(segment, 2);
+        return CheckConditionWithDataSegment(request, segment);
+    }
+
+    /// <summary>
+    /// SCSI Response for <paramref name="request"/> with CHECK CONDITION and <paramref name="dataSegment"/> as it is
+    /// (SenseLength and sense data, RFC 7143 11.4.7), or no data segment if <see langword="null"/>, and optionally
+    /// residual flags and a Residual Count: for tests of missing, malformed and unusual sense data, and residuals.
+    /// </summary>
+    public static byte[] CheckConditionWithDataSegment(byte[] request, byte[]? dataSegment, byte residualFlags = 0, uint residualCount = 0)
+    {
+        var length = dataSegment?.Length ?? 0;
+        var pdu = new byte[48 + ((length + 3) & ~3)];
         pdu[0] = 0x21; // SCSI Response
-        pdu[1] = 0x80;
+        pdu[1] = (byte)(0x80 | residualFlags);
+        BinaryPrimitives.WriteUInt32BigEndian(pdu.AsSpan(44), residualCount);
         pdu[3] = (byte)ScsiStatus.CheckCondition;
-        SetDataSegmentLength(pdu, 2 + sense.Length);
+        SetDataSegmentLength(pdu, length);
         Array.Copy(request, 16, pdu, 16, 4); // ITT
         Array.Copy(request, 28, pdu, 24, 4); // StatSN
-        BinaryPrimitives.WriteUInt16BigEndian(pdu.AsSpan(48), (ushort)sense.Length);
-        sense.CopyTo(pdu, 50);
+        dataSegment?.CopyTo(pdu, 48);
         return pdu;
     }
 

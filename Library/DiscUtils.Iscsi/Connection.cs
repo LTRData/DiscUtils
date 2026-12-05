@@ -45,6 +45,9 @@ internal sealed class Connection : IDisposable
     /// </summary>
     private readonly Dictionary<string, string> _negotiatedParameters;
 
+    /// <summary>The negotiated keys of this connection that DiscUtils proposed and the target has not answered yet.</summary>
+    private readonly HashSet<string> _unansweredProposals = [];
+
     private readonly NetworkStream _stream;
 
     /// <summary>
@@ -405,15 +408,26 @@ internal sealed class Connection : IDisposable
     /// <param name="cmd">The command to send.</param>
     /// <param name="outBuffer">The data to send with the command.</param>
     /// <param name="inBuffer">The buffer to fill with returned data.</param>
-    /// <returns>The number of bytes received, or for a command that sends data, the number of bytes sent.</returns>
+    /// <param name="fixedLength">Whether the command must transfer exactly its buffer, as a READ or WRITE of whole blocks
+    /// must; otherwise a legitimately shorter transfer (such as INQUIRY's) returns fewer bytes.</param>
+    /// <returns>The number of bytes the target transferred (see <see cref="CommandTransfer.Result"/>).</returns>
     /// <exception cref="NotSupportedException">Both buffers are non-empty: bidirectional commands are not supported.</exception>
+    /// <exception cref="ScsiCommandException">The target completed the command with an error status.</exception>
+    /// <exception cref="InvalidProtocolException">The target broke the protocol (RFC 7143 7.7); the connection is
+    /// faulted.</exception>
+    /// <exception cref="IscsiException">The target did not complete the command, or, with
+    /// <paramref name="fixedLength"/>, completed it without transferring all the data (the connection stays usable);
+    /// or the connection failed or had already failed. The type alone does not tell these apart (see
+    /// <see cref="CommandTransfer"/>).</exception>
     /// <remarks>
-    /// The protocol state of the command is in <see cref="CommandTransfer"/>, shared with <see cref="SendAsync"/>. A
-    /// command that ends with an error status (<see cref="ScsiCommandException"/>) leaves the connection usable. Any
-    /// other failure before the target ended the command (I/O, a protocol error) faults the connection, as the rest of
-    /// the command's PDUs may still arrive.
+    /// The protocol state of the command is in <see cref="CommandTransfer"/>, shared with
+    /// <see cref="SendAsync(ScsiCommand, ReadOnlyMemory{byte}, Memory{byte}, bool, CancellationToken)"/>. A
+    /// command the target completed, successfully or not, leaves the connection usable. A failure before the target
+    /// ended the command (I/O, cancellation), and any format error in a PDU from the target (RFC 7143 7.7, including
+    /// its final PDU), fault the connection: the rest of the command's PDUs may still arrive, or the target cannot be
+    /// trusted to keep the PDU stream in step.
     /// </remarks>
-    public int Send(ScsiCommand cmd, ReadOnlySpan<byte> outBuffer, Span<byte> inBuffer)
+    public int Send(ScsiCommand cmd, ReadOnlySpan<byte> outBuffer, Span<byte> inBuffer, bool fixedLength = false)
     {
         CommandTransfer.ThrowIfBidirectional(outBuffer.Length, inBuffer.Length);
 
@@ -426,7 +440,7 @@ internal sealed class Connection : IDisposable
 
             for (var attempt = 0; ; attempt++)
             {
-                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0);
+                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0, fixedLength);
                 try
                 {
                     var packet = transfer.GetCommandPdu(outBuffer);
@@ -485,10 +499,27 @@ internal sealed class Connection : IDisposable
     /// <param name="inBuffer">The buffer to fill with returned data.</param>
     /// <param name="cancellationToken">Cancels the command; once it has been sent, that also faults the
     /// connection, as its response is still on its way.</param>
-    /// <returns>The number of bytes received, or for a command that sends data, the number of bytes sent.</returns>
+    /// <returns>The number of bytes the target transferred (see <see cref="CommandTransfer.Result"/>).</returns>
     /// <exception cref="NotSupportedException">Both buffers are non-empty: bidirectional commands are not supported.</exception>
+    /// <exception cref="ScsiCommandException">The target completed the command with an error status.</exception>
+    /// <exception cref="IscsiException">As for <see cref="Send"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     /// <remarks>The same protocol handling as <see cref="Send"/>, with asynchronous I/O.</remarks>
-    public async ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, CancellationToken cancellationToken)
+    public ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, CancellationToken cancellationToken)
+        => SendAsync(cmd, outBuffer, inBuffer, fixedLength: false, cancellationToken);
+
+    /// <summary>
+    /// Sends an SCSI command (aka task) to a LUN via the connected target, as
+    /// <see cref="SendAsync(ScsiCommand, ReadOnlyMemory{byte}, Memory{byte}, CancellationToken)"/>.
+    /// </summary>
+    /// <param name="cmd">The command to send.</param>
+    /// <param name="outBuffer">The data to send with the command.</param>
+    /// <param name="inBuffer">The buffer to fill with returned data.</param>
+    /// <param name="fixedLength">As for <see cref="Send"/>.</param>
+    /// <param name="cancellationToken">As for
+    /// <see cref="SendAsync(ScsiCommand, ReadOnlyMemory{byte}, Memory{byte}, CancellationToken)"/>.</param>
+    /// <returns>The number of bytes the target transferred (see <see cref="CommandTransfer.Result"/>).</returns>
+    public async ValueTask<int> SendAsync(ScsiCommand cmd, ReadOnlyMemory<byte> outBuffer, Memory<byte> inBuffer, bool fixedLength, CancellationToken cancellationToken)
     {
         CommandTransfer.ThrowIfBidirectional(outBuffer.Length, inBuffer.Length);
 
@@ -502,7 +533,7 @@ internal sealed class Connection : IDisposable
 
             for (var attempt = 0; ; attempt++)
             {
-                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0);
+                transfer = new CommandTransfer(this, cmd, outBuffer.Length, inBuffer.Length, firstAttempt: attempt == 0, fixedLength);
                 try
                 {
                     var packet = transfer.GetCommandPdu(outBuffer.Span);
@@ -911,8 +942,9 @@ internal sealed class Connection : IDisposable
 
         parameters = new TextBuffer();
         ConsumeParameters(settings, parameters);
+        ThrowIfAnswersFollowTransit(resp, parameters);
 
-        while (!resp.Transit || parameters.Count != 0)
+        while (!resp.Transit)
         {
             paramBuffer = ArrayPool<byte>.Shared.Rent(parameters.Size);
             try
@@ -969,7 +1001,14 @@ internal sealed class Connection : IDisposable
 
                 ConsumeParameters(settings, parameters);
             }
+
+            ThrowIfAnswersFollowTransit(resp, parameters);
         }
+
+        // The stage is over: a proposal the target never answered has no outcome, which must not be taken for its
+        // acceptance (RFC 7143 6.2, 6.2.2).
+        Session.CompleteNegotiation();
+        CompleteNegotiation();
 
         if (resp.NextStage != NextLoginStage)
         {
@@ -1092,6 +1131,24 @@ internal sealed class Connection : IDisposable
         _stream.Flush();
     }
 
+    /// <summary>
+    /// A Login Response with the T bit, ending the stage, may not carry keys that need an answer: the initiator would
+    /// need another Login Request (RFC 7143 6.3).
+    /// </summary>
+    private static void ThrowIfAnswersFollowTransit(LoginResponse response, TextBuffer answers)
+    {
+        if (response.Transit && answers.Count != 0)
+        {
+            throw new InvalidProtocolException($"Target ended the login stage with keys that need an answer ({string.Join(", ", answers.Lines.Select(line => line.Key))}), which RFC 7143 6.3 forbids");
+        }
+    }
+
+    /// <summary>
+    /// Settles the keys of this connection that DiscUtils proposed and the target did not answer, at the end of the
+    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered(object, ICollection{string})"/>).
+    /// </summary>
+    private void CompleteNegotiation() => ProtocolKeyAttribute.CompleteUnanswered(this, _unansweredProposals);
+
     private void GetParametersToNegotiate(TextBuffer parameters, KeyUsagePhase phase, SessionType sessionType)
     {
         var properties = GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
@@ -1106,6 +1163,10 @@ internal sealed class Connection : IDisposable
                 {
                     parameters.Add(attr.Name, ProtocolKeyAttribute.GetValueAsString(value, propInfo.PropertyType));
                     _negotiatedParameters.Add(attr.Name, string.Empty);
+                    if (attr.Type == KeyType.Negotiated)
+                    {
+                        _unansweredProposals.Add(attr.Name);
+                    }
                 }
             }
         }
@@ -1123,6 +1184,7 @@ internal sealed class Connection : IDisposable
                 {
                     var answer = attr.Consume(this, propInfo, inParameters[attr.Name], _negotiatedParameters.ContainsKey(attr.Name));
                     inParameters.Remove(attr.Name);
+                    _unansweredProposals.Remove(attr.Name);
 
                     if (answer != null)
                     {
