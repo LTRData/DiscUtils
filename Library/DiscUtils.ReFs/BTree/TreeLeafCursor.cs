@@ -19,7 +19,7 @@ internal struct TreeLeafCursor(PageReader pages, MetadataPage root, Cancellation
             if (_pending is { } page)
             {
                 _pending = null;
-                NodeView node = page.Node;
+                NodeView node = page.GetNode();
 
                 if (node.IsLeaf)
                 {
@@ -39,7 +39,7 @@ internal struct TreeLeafCursor(PageReader pages, MetadataPage root, Cancellation
             }
 
             (MetadataPage parent, int next) = _parents[^1];
-            NodeView branch = parent.Node;
+            NodeView branch = parent.GetNode();
 
             if (next == branch.Count)
             {

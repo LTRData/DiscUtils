@@ -62,7 +62,7 @@ internal sealed class PageReader(IBlockSource volume, uint clusterSize, bool ver
     public MetadataPage ReadChild(PageRef pointer, byte parentHeight, bool physical = false)
     {
         MetadataPage child = Read(pointer, physical);
-        if (child.Node.Height >= parentHeight)
+        if (child.GetNode().Height >= parentHeight)
         {
             throw new ReFsFormatException($"Metadata page at cluster 0x{pointer.Lcn0:X} does not descend below parent level {parentHeight}.");
         }

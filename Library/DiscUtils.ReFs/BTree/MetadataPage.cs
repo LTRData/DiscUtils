@@ -52,5 +52,6 @@ internal sealed record MetadataPage : MetadataPageHeader
     /// <summary>Offset of the node header within <see cref="Data" />.</summary>
     public int NodeOffset { get; }
 
-    public NodeView Node => new NodeView(Data.Span, NodeOffset);
+    /// <summary>Creates and validates a view of the node within this metadata page.</summary>
+    public NodeView GetNode() => new NodeView(Data.Span, NodeOffset);
 }

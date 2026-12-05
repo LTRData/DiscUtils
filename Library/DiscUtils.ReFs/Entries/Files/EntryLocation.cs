@@ -31,7 +31,7 @@ internal readonly record struct EntryLocation(PageRef Page, int Slot, byte[]? Re
 
     private EntryView StoredRow(PageReader pages)
     {
-        var node = pages.Read(Page).Node;
+        var node = pages.Read(Page).GetNode();
         return Slot < node.Count ? node[Slot] : throw new ReFsFormatException("Directory entry location is stale.");
     }
 }

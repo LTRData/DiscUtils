@@ -70,7 +70,7 @@ internal ref struct TreeRows
             if (_hasLeaves && _leaves.MoveNext())
             {
                 Page = _leaves.Current;
-                _node = Page.Node;
+                _node = Page.GetNode();
                 _next = 0;
                 continue;
             }
