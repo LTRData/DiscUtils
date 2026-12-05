@@ -593,7 +593,7 @@ public sealed class Session : IDisposable
 
     /// <summary>
     /// Settles the keys of the session that DiscUtils proposed and the target did not answer, at the end of the
-    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered(object, ICollection{string})"/>).
+    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered{T}(T, ICollection{string})"/>).
     /// </summary>
     internal void CompleteNegotiation() => ProtocolKeyAttribute.CompleteUnanswered(this, _unansweredProposals);
 

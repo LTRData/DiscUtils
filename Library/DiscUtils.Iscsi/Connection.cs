@@ -1145,7 +1145,7 @@ internal sealed class Connection : IDisposable
 
     /// <summary>
     /// Settles the keys of this connection that DiscUtils proposed and the target did not answer, at the end of the
-    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered(object, ICollection{string})"/>).
+    /// operational stage (<see cref="ProtocolKeyAttribute.CompleteUnanswered{T}(T, ICollection{string})"/>).
     /// </summary>
     private void CompleteNegotiation() => ProtocolKeyAttribute.CompleteUnanswered(this, _unansweredProposals);
 
