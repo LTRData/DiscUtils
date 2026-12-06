@@ -43,6 +43,93 @@ public class GuidPartitionTableTest
         Assert.Equal(0, table.Count);
     }
 
+    /// <summary>
+    /// GPT names occupy 72 bytes. Valid names round-trip and clear unused bytes, while oversized names leave
+    /// the entire buffer unchanged, including adjacent entries. Supplementary characters occupy two code units.
+    /// </summary>
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, false)]
+    [InlineData(35, false)]
+    [InlineData(36, false)]
+    [InlineData(37, false)]
+    [InlineData(34, true)]
+    [InlineData(35, true)]
+    public void PartitionNameSerializationIsBounded(int asciiCount, bool supplementary)
+    {
+        var name = asciiCount < 0 ? null : new string('x', asciiCount) + (supplementary ? "\U0001F600" : string.Empty);
+        var entry = new GptEntry
+        {
+            PartitionType = GuidPartitionTypes.WindowsBasicData,
+            Identity = Guid.NewGuid(),
+            FirstUsedLogicalBlock = 100,
+            LastUsedLogicalBlock = 200,
+            Name = name,
+        };
+        var buffer = new byte[256];
+        buffer.AsSpan().Fill(0xCC);
+        var before = (byte[])buffer.Clone();
+
+        if (name is { Length: > 36 })
+        {
+            Assert.Throws<ArgumentException>(() => entry.WriteTo(buffer));
+            Assert.Equal(before, buffer);
+            return;
+        }
+
+        entry.WriteTo(buffer);
+        var actual = new GptEntry();
+        actual.ReadFrom(buffer);
+        Assert.Equal(name ?? string.Empty, actual.Name);
+        var nameBytes = (name?.Length ?? 0) * 2;
+        Assert.Equal(new byte[72 - nameBytes], buffer.AsSpan(56 + nameBytes, 72 - nameBytes).ToArray());
+        Assert.Equal(before.AsSpan(128).ToArray(), buffer.AsSpan(128).ToArray());
+    }
+
+    /// <summary>
+    /// Rejecting an oversized name in a free slot must preserve the following occupied entry, both in memory
+    /// and on disk. A subsequent valid create must still succeed, including after reopening from either copy.
+    /// </summary>
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void RejectedPartitionNameDoesNotModifyTheTable(int sectorSize)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        using var disk = new MemoryStream();
+        disk.SetLength(Capacity);
+        var geometry = Geometry.FromCapacity(Capacity, sectorSize);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        var first = table.FirstUsableSector;
+        var next = first + 100;
+        var secondType = Guid.NewGuid();
+        table.Create(first, first + 99, GuidPartitionTypes.WindowsBasicData, 0, "First");
+        table.Create(next, next + 99, secondType, 0, "Second");
+        table.Delete(0);
+        var before = disk.ToArray();
+
+        Assert.Throws<ArgumentException>(() => table.Create(first, first + 99,
+            GuidPartitionTypes.WindowsBasicData, 0, new string('x', 37)));
+        AssertSameBytes(before, disk.ToArray());
+        Assert.Equal(1, table.Count);
+        Assert.Equal(next, table[0].FirstSector);
+        Assert.Equal(secondType, table[0].GuidType);
+
+        table.Create(first, first + 99, GuidPartitionTypes.WindowsBasicData, 0, new string('x', 36));
+        Assert.Equal(2, table.Count);
+        var reopened = new GuidPartitionTable(disk, geometry);
+        Assert.Equal(2, reopened.Count);
+        Assert.Equal(next, reopened[1].FirstSector);
+        Assert.Equal(secondType, reopened[1].GuidType);
+        var backupOnly = disk.ToArray();
+        backupOnly[sectorSize + 56] ^= 0xFF;
+        using var backupStream = new MemoryStream(backupOnly, false);
+        var recovered = new GuidPartitionTable(backupStream, geometry);
+        Assert.Equal(2, recovered.Count);
+        Assert.Equal(next, recovered[1].FirstSector);
+        Assert.Equal(secondType, recovered[1].GuidType);
+    }
+
     [Fact]
     public void CreateSmallWholeDisk()
     {

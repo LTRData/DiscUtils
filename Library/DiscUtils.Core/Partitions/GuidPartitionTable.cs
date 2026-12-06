@@ -346,10 +346,11 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="endSector">The last sector of the partition.</param>
     /// <param name="type">The partition type.</param>
     /// <param name="attributes">The partition attributes.</param>
-    /// <param name="name">The name of the partition.</param>
+    /// <param name="name">The name of the partition, at most 36 UTF-16 code units, or null.</param>
     /// <returns>The index of the new partition.</returns>
-    /// <remarks>No checking is performed on the parameters, the caller is
-    /// responsible for ensuring that the partition does not overlap other partitions.</remarks>
+    /// <exception cref="ArgumentException">The partition name exceeds 36 UTF-16 code units.</exception>
+    /// <remarks>The caller is responsible for ensuring that the partition lies within the usable LBA range
+    /// and does not overlap other partitions.</remarks>
     public int Create(long startSector, long endSector, Guid type, long attributes, string? name)
     {
         var newEntry = CreateEntry(startSector, endSector, type, attributes, name);
