@@ -47,8 +47,10 @@ public sealed class GuidPartitionTable : PartitionTable
     private GptHeader _secondaryHeader;
 
     /// <summary>
-    /// Set when no copy yields a layout that can be written without overlapping partitions or leaving the disk: the
-    /// table is read from a valid copy, but neither repaired nor changed.
+    /// Set when the table is read from a valid copy but must be neither repaired nor changed: no copy yields a layout
+    /// that can be written without overlapping partitions or leaving the disk, a partition extends over the GPT's own
+    /// areas, the only readable copy is where the restored primary would go, or a secondary found away from the last
+    /// LBA has nothing to corroborate it.
     /// </summary>
     private bool _layoutUnsafeToWrite;
 
@@ -414,104 +416,199 @@ public sealed class GuidPartitionTable : PartitionTable
         _diskData = disk;
         _diskGeometry = diskGeometry;
 
-        // The primary at LBA 1, taken as it is only with a layout UEFI allows (UEFI 2.10, 5.3.2).
+        // Decide on the table and the layout it should have before writing anything. The primary at LBA 1 is taken as
+        // it is only with a layout UEFI allows (UEFI 2.10, 5.3.2).
         var primary = ReadHeader(PrimaryHeaderLba, out var parsedPrimary);
         var primaryEntries = primary is null ? null : ReadValidEntryArray(primary);
+        GptHeader? source = null;
+        byte[]? sourceEntries = null;
+        GptHeader? newPrimary = null;
+        GptHeader? newSecondary = null;
+        byte[]? entries = null;
+        var writePrimary = false;
+        var writeSecondary = false;
+        var lastLba = SectorCount - 1;
+
         if (primary is not null && primaryEntries is not null && IsPrimaryLayout(primary))
         {
-            _primaryHeader = primary;
-            _entryBuffer = primaryEntries;
-
             // The secondary at the primary's AlternateLBA. If only its partitions differ (an interrupted update), the
             // primary's are the table, as EDK2 and Linux read it. A secondary that is damaged, or does not mirror the
             // primary's structure, is rebuilt in the place the primary's validated layout reserves for it.
+            newPrimary = primary;
+            entries = primaryEntries;
             var secondary = ReadHeader(primary.AlternateHeaderLba, out _);
             if (secondary is not null && Mirrors(primary, secondary) && ReadValidEntryArray(secondary) is not null)
             {
-                _secondaryHeader = secondary;
+                newSecondary = secondary;
             }
             else
             {
-                _secondaryHeader = SecondaryFor(primary);
-                if (disk.CanWrite)
+                newSecondary = SecondaryFor(primary);
+                writeSecondary = true;
+            }
+        }
+        else
+        {
+            // The primary is damaged, or lays the disk out in a way UEFI does not allow. UEFI looks for the secondary
+            // at the last LBA; a disk grown by a tool that isn't partition aware still has it where the primary said,
+            // so that LBA is tried next if it is past the primary's usable space. A header counts only if it is valid
+            // where it is.
+            var candidates = new List<long> { lastLba };
+            if (parsedPrimary is not null && parsedPrimary.AlternateHeaderLba != lastLba
+                && parsedPrimary.AlternateHeaderLba > parsedPrimary.LastUsable)
+            {
+                candidates.Add(parsedPrimary.AlternateHeaderLba);
+            }
+
+            foreach (var lba in candidates)
+            {
+                source = ReadHeader(lba, out _);
+                sourceEntries = source is null ? null : ReadValidEntryArray(source);
+                if (sourceEntries is not null)
                 {
-                    WriteSecondaryHeader();
+                    break;
                 }
             }
 
-            return;
-        }
-
-        // The primary is damaged, or lays the disk out in a way UEFI does not allow. UEFI looks for the secondary at the
-        // last LBA; a disk grown by a tool that isn't partition aware still has it where the primary said, so that LBA
-        // is tried next if it is past the primary's usable space. A header counts only if it is valid where it is.
-        var lastLba = SectorCount - 1;
-        var candidates = new List<long> { lastLba };
-        if (parsedPrimary is not null && parsedPrimary.AlternateHeaderLba != lastLba
-            && parsedPrimary.AlternateHeaderLba > parsedPrimary.LastUsable)
-        {
-            candidates.Add(parsedPrimary.AlternateHeaderLba);
-        }
-
-        GptHeader? source = null;
-        byte[]? sourceEntries = null;
-        foreach (var lba in candidates)
-        {
-            source = ReadHeader(lba, out _);
-            sourceEntries = source is null ? null : ReadValidEntryArray(source);
-            if (sourceEntries is not null)
+            if (source is not null && sourceEntries is not null)
             {
-                break;
+                // Restore the primary from it, and the secondary too unless it mirrors that primary already (an older
+                // DiscUtils could leave one pointing to itself with its entry array elsewhere: it is only read).
+                newPrimary = PrimaryFor(source);
+                writePrimary = true;
+                if (Mirrors(newPrimary, source))
+                {
+                    newSecondary = source;
+                }
+                else
+                {
+                    newSecondary = SecondaryFor(newPrimary);
+                    writeSecondary = true;
+                }
+
+                entries = sourceEntries;
             }
         }
 
-        if (source is not null && sourceEntries is not null)
+        if (newPrimary is not null && newSecondary is not null && entries is not null)
         {
-            // Rebuild the primary from it, and the secondary too unless it mirrors that primary already (an older
-            // DiscUtils could leave one pointing to itself with its entry array elsewhere: it is only read). The whole
-            // layout is checked before anything is written.
-            var rebuiltPrimary = PrimaryFor(source);
-            var secondaryToKeep = Mirrors(rebuiltPrimary, source) ? source : SecondaryFor(rebuiltPrimary);
-            if (IsPrimaryLayout(rebuiltPrimary) && Mirrors(rebuiltPrimary, secondaryToKeep))
-            {
-                _primaryHeader = rebuiltPrimary;
-                _secondaryHeader = secondaryToKeep;
-                _entryBuffer = sourceEntries;
+            _primaryHeader = newPrimary;
+            _secondaryHeader = newSecondary;
+            _entryBuffer = entries;
 
+            // Write only a complete, valid layout whose metadata overlaps no partition. When restoring from the only
+            // readable copy, the primary is written first, so the surviving copy stays intact until an independent
+            // valid copy exists; if the primary's place overlaps the survivor, nothing is repaired. A secondary found
+            // away from the last LBA is trusted for a repair only if a primary header that passed its CRC names the
+            // same table, or if the damaged primary's own entry array matches it: the fields of a header that failed
+            // its CRC can't vouch for it by themselves.
+            if (IsPrimaryLayout(newPrimary)
+                && Mirrors(newPrimary, newSecondary)
+                && !PartitionsOverlapMetadata()
+                && (source is null || !Overlap(CopyRegions(newPrimary), CopyRegions(source)))
+                && (source is null
+                    || source.HeaderLba == lastLba
+                    || (primary is not null && primary.EntriesCrc == source.EntriesCrc)
+                    || PrimaryArrayMatches(parsedPrimary, source)))
+            {
                 if (disk.CanWrite)
                 {
-                    if (!ReferenceEquals(secondaryToKeep, source))
+                    if (writePrimary)
                     {
-                        WriteSecondaryHeader();
+                        WritePrimaryHeader();
                     }
 
-                    WritePrimaryHeader();
+                    if (writeSecondary)
+                    {
+                        // When the primary was just restored, let it reach the device before the survivor may be
+                        // overwritten, as far as the stream honors a flush.
+                        if (writePrimary)
+                        {
+                            disk.Flush();
+                        }
+
+                        WriteSecondaryHeader();
+                    }
                 }
 
                 return;
             }
         }
 
-        // No copy yields a layout that can be written safely. A copy that is valid by itself is still read, as Linux
-        // and EDK2 read it, but the table is neither repaired nor changed.
-        var (readable, entries) = primary is not null && primaryEntries is not null
+        // No layout that can be written safely. A copy that is valid by itself is still read, as Linux and EDK2 read
+        // it, but the table is neither repaired nor changed.
+        var (readable, readableEntries) = primary is not null && primaryEntries is not null
             ? (primary, primaryEntries)
             : (source, sourceEntries);
-        if (readable is null || entries is null)
+        if (readable is null || readableEntries is null)
         {
             throw new IOException("No valid GUID Partition Table found");
         }
 
         _primaryHeader = readable;
         _secondaryHeader = readable;
-        _entryBuffer = entries;
+        _entryBuffer = readableEntries;
         _layoutUnsafeToWrite = true;
+    }
+
+    /// <summary>
+    /// Whether the damaged primary's entry array, where its header says it is (if that is a place a primary array may
+    /// be) or at LBA 2, matches <paramref name="secondary"/>'s PartitionEntryArrayCRC32: two copies of one table.
+    /// </summary>
+    private bool PrimaryArrayMatches(GptHeader? damagedPrimary, GptHeader secondary)
+    {
+        var entrySectors = EntryArraySectors(secondary);
+        var places = new List<long> { PrimaryHeaderLba + 1 };
+        if (damagedPrimary is not null
+            && damagedPrimary.PartitionEntriesLba > PrimaryHeaderLba + 1
+            && damagedPrimary.PartitionEntriesLba <= secondary.FirstUsable - entrySectors)
+        {
+            places.Add(damagedPrimary.PartitionEntriesLba);
+        }
+
+        foreach (var lba in places)
+        {
+            _diskData.Position = lba * _diskGeometry.BytesPerSector;
+            var array = _diskData.ReadExactly((int)(secondary.PartitionEntrySize * secondary.PartitionEntryCount));
+            if (CalcEntriesCrc(array) == secondary.EntriesCrc)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The LBA ranges a copy occupies: its header, and its entry array.</summary>
+    private (long First, long Last)[] CopyRegions(GptHeader header) =>
+    [
+        (header.HeaderLba, header.HeaderLba),
+        (header.PartitionEntriesLba, header.PartitionEntriesLba + EntryArraySectors(header) - 1)
+    ];
+
+    /// <summary>
+    /// Whether any range of <paramref name="a"/> overlaps any of <paramref name="b"/>, the bounds inclusive and, as
+    /// LBAs are in UEFI, unsigned.
+    /// </summary>
+    private static bool Overlap((long First, long Last)[] a, (long First, long Last)[] b) =>
+        a.Any(x => b.Any(y => (ulong)x.First <= (ulong)y.Last && (ulong)y.First <= (ulong)x.Last));
+
+    /// <summary>
+    /// Whether a partition in the table extends over either copy's header or entry array. UEFI keeps partitions in the
+    /// usable range, but a table may not (an older DiscUtils could place one over the secondary array), and writing
+    /// the GPT there would overwrite the partition's data.
+    /// </summary>
+    private bool PartitionsOverlapMetadata()
+    {
+        var metadata = CopyRegions(_primaryHeader).Concat(CopyRegions(_secondaryHeader)).ToArray();
+        return GetAllEntries().Any(e => Overlap([(e.FirstUsedLogicalBlock, e.LastUsedLogicalBlock)], metadata));
     }
 
     /// <summary>
     /// Reads the GPT header at <paramref name="lba"/>, and returns it if it is a valid one there: signature, HeaderSize
     /// and HeaderCRC32 (in <see cref="GptHeader.ReadFrom"/>), MyLBA equal to <paramref name="lba"/>, an entry size of
-    /// 128 x 2^n bytes, and a usable range inside the disk (UEFI 2.10, 5.3.2).
+    /// at least 128 bytes and a multiple of 8 (UEFI 2.10 asks for 128 x 2^n, and notes that earlier revisions allowed
+    /// any multiple of 8), and a usable range inside the disk (UEFI 2.10, 5.3.2).
     /// </summary>
     /// <param name="lba">The LBA to read.</param>
     /// <param name="parsed">The header's fields if it has a GPT signature, even when it is not valid.</param>
@@ -537,7 +634,7 @@ public sealed class GuidPartitionTable : PartitionTable
         var entrySize = header.PartitionEntrySize;
         return valid
                && header.HeaderLba == lba
-               && entrySize >= 128 && (entrySize & (entrySize - 1)) == 0
+               && entrySize >= 128 && entrySize % 8 == 0
                && (long)header.PartitionEntryCount * entrySize <= int.MaxValue
                && header.FirstUsable > PrimaryHeaderLba
                && header.FirstUsable <= header.LastUsable
@@ -667,6 +764,13 @@ public sealed class GuidPartitionTable : PartitionTable
             throw new ArgumentException("The end sector is before the start sector");
         }
 
+        // A partition over either copy's header or entry array would be overwritten by the next GPT write.
+        var metadata = CopyRegions(_primaryHeader).Concat(CopyRegions(_secondaryHeader)).ToArray();
+        if (Overlap([(startSector, endSector)], metadata))
+        {
+            throw new ArgumentException("A partition can't overlap the GUID Partition Table's headers or entry arrays");
+        }
+
         var offset = GetFreeEntryOffset();
         var newEntry = new GptEntry
         {
@@ -746,8 +850,8 @@ public sealed class GuidPartitionTable : PartitionTable
         if (_layoutUnsafeToWrite)
         {
             throw new IOException(
-                "This GUID Partition Table can be read but not changed: neither copy describes a layout that can be "
-                + "written without overlapping partitions or leaving the disk");
+                "This GUID Partition Table can be read but not changed: writing it could overwrite partitions, the "
+                + "only readable copy, or data outside the disk, or its secondary copy can't be confirmed");
         }
     }
 
