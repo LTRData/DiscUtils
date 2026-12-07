@@ -1,6 +1,9 @@
 ---
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "37 7 * * *"
+  skip-if-match: 'is:pr is:open author:app/github-actions in:body "gh-aw-workflow-id: docs-maintenance"'
 
 permissions:
   contents: read
