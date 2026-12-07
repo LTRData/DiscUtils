@@ -230,8 +230,9 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="type">The partition type.</param>
     /// <param name="active">Whether the partition is active (bootable).</param>
     /// <returns>The index of the partition.</returns>
-    /// <remarks>The partition table must be empty before this method is called,
-    /// otherwise IOException is thrown.</remarks>
+    /// <remarks>The partition fills the usable LBAs after the last partition in them. On a larger disk with neither
+    /// a Microsoft Reserved nor a Windows basic data partition, a Microsoft Reserved partition is created first.
+    /// IOException is thrown if no usable LBAs are left.</remarks>
     public override int Create(WellKnownPartitionType type, bool active)
     {
         var allEntries = GetAllEntries().ToList();
@@ -240,7 +241,12 @@ public sealed class GuidPartitionTable : PartitionTable
 
         // Fill the rest of the disk with the requested partition
         var start = FirstAvailableSector(allEntries);
-        var end = FindLastFreeSector(start, allEntries);
+        var end = _primaryHeader.LastUsable;
+
+        if (end < start)
+        {
+            throw new IOException("No available space");
+        }
 
         return Create(start, end, GuidPartitionTypes.Convert(type), 0, "Data Partition");
     }
@@ -272,8 +278,9 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="active">Whether the partition is active (bootable).</param>
     /// <param name="alignment">The alignment (in bytes).</param>
     /// <returns>The index of the partition.</returns>
-    /// <remarks>The partition table must be empty before this method is called,
-    /// otherwise IOException is thrown.</remarks>
+    /// <remarks>The partition fills the usable LBAs after the last partition in them. On a larger disk with neither
+    /// a Microsoft Reserved nor a Windows basic data partition, a Microsoft Reserved partition is created first.
+    /// IOException is thrown if no usable LBAs are left.</remarks>
     /// <remarks>
     /// Traditionally partitions were aligned to the physical structure of the underlying disk,
     /// however with modern storage greater efficiency is acheived by aligning partitions on
@@ -292,8 +299,7 @@ public sealed class GuidPartitionTable : PartitionTable
 
         // Fill the rest of the disk with the requested partition
         var start = MathUtilities.RoundUp(FirstAvailableSector(allEntries), alignment / _diskGeometry.BytesPerSector);
-        var end = MathUtilities.RoundDown(FindLastFreeSector(start, allEntries) + 1,
-            alignment / _diskGeometry.BytesPerSector);
+        var end = MathUtilities.RoundDown(_primaryHeader.LastUsable + 1, alignment / _diskGeometry.BytesPerSector);
 
         if (end <= start)
         {
@@ -348,9 +354,11 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="attributes">The partition attributes.</param>
     /// <param name="name">The name of the partition, at most 36 UTF-16 code units, or null.</param>
     /// <returns>The index of the new partition.</returns>
-    /// <exception cref="ArgumentException">The partition name exceeds 36 UTF-16 code units.</exception>
-    /// <remarks>The caller is responsible for ensuring that the partition lies within the usable LBA range
-    /// and does not overlap other partitions.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The partition doesn't lie within the usable LBAs,
+    /// <see cref="FirstUsableSector"/> to <see cref="LastUsableSector"/>.</exception>
+    /// <exception cref="ArgumentException">The end sector is before the start sector, the partition overlaps another
+    /// partition, or the partition name exceeds 36 UTF-16 code units.</exception>
+    /// <exception cref="IOException">The table can be read but not changed, or has no free partition entry.</exception>
     public int Create(long startSector, long endSector, Guid type, long attributes, string? name)
     {
         var newEntry = CreateEntry(startSector, endSector, type, attributes, name);
@@ -735,7 +743,7 @@ public sealed class GuidPartitionTable : PartitionTable
             && _diskGeometry.Capacity > 512 * 1024 * 1024)
         {
             var reservedStart = FirstAvailableSector(allEntries);
-            var reservedEnd = FindLastFreeSector(reservedStart, allEntries);
+            var reservedEnd = _primaryHeader.LastUsable;
 
             if ((reservedEnd - reservedStart + 1) * _diskGeometry.BytesPerSector > 512 * 1024 * 1024)
             {
@@ -767,11 +775,26 @@ public sealed class GuidPartitionTable : PartitionTable
             throw new ArgumentException("The end sector is before the start sector");
         }
 
-        // A partition over either copy's header or entry array would be overwritten by the next GPT write.
-        var metadata = CopyRegions(_primaryHeader).Concat(CopyRegions(_secondaryHeader)).ToArray();
-        if (Overlap([(startSector, endSector)], metadata))
+        // UEFI 2.10, 5.3.1 and 5.3.2: a partition lies within FirstUsableLBA and LastUsableLBA. In a table that can
+        // be written, that range holds neither copy's header nor entry array (checked when it was opened), so the next
+        // GPT write can't overwrite the partition.
+        if (startSector < _primaryHeader.FirstUsable)
         {
-            throw new ArgumentException("A partition can't overlap the GUID Partition Table's headers or entry arrays");
+            throw new ArgumentOutOfRangeException(nameof(startSector), startSector,
+                $"A partition can't start before the first usable LBA, {_primaryHeader.FirstUsable}");
+        }
+
+        if (endSector > _primaryHeader.LastUsable)
+        {
+            throw new ArgumentOutOfRangeException(nameof(endSector), endSector,
+                $"A partition can't end after the last usable LBA, {_primaryHeader.LastUsable}");
+        }
+
+        // UEFI 2.10, 5.3.1: no partition overlaps another.
+        var partitions = GetAllEntries().Select(e => (e.FirstUsedLogicalBlock, e.LastUsedLogicalBlock)).ToArray();
+        if (Overlap([(startSector, endSector)], partitions))
+        {
+            throw new ArgumentException("A partition can't overlap another partition");
         }
 
         var offset = GetFreeEntryOffset();
@@ -792,60 +815,72 @@ public sealed class GuidPartitionTable : PartitionTable
         return newEntry;
     }
 
+    /// <summary>
+    /// The first start, a multiple of <paramref name="alignmentSectors"/>, of <paramref name="numSectors"/> LBAs that
+    /// are usable and in no partition. UEFI 2.10 keeps partitions within FirstUsableLBA and LastUsableLBA (5.3.1 and
+    /// 5.3.2) and apart (5.3.1), each from its StartingLBA to its EndingLBA inclusive (5.3.3). LBAs are compared
+    /// unsigned, as in <see cref="Overlap"/>.
+    /// </summary>
     private long FindGap(long numSectors, long alignmentSectors)
     {
-        var list = GetAllEntries().ToList();
-        list.Sort();
+        var lastUsable = (ulong)_primaryHeader.LastUsable;
+        var start = (ulong)MathUtilities.RoundUp(_primaryHeader.FirstUsable, alignmentSectors);
 
-        var startSector = MathUtilities.RoundUp(_primaryHeader.FirstUsable, alignmentSectors);
-        foreach (var entry in list)
+        var partitions = GetAllEntries()
+            .Select(e => (First: (ulong)e.FirstUsedLogicalBlock, Last: (ulong)e.LastUsedLogicalBlock))
+            .OrderBy(p => p.First);
+        foreach (var (first, last) in partitions)
         {
-            if (
-                !BufferUtilities.RangesOverlap(startSector, startSector + numSectors - 1, entry.FirstUsedLogicalBlock,
-                    entry.LastUsedLogicalBlock))
+            if (last < start)
             {
+                // Before the candidate, like a partition in the LBAs alignment skips: a later one may still be in the
+                // way.
+                continue;
+            }
+
+            if (first > start && first - start >= (ulong)numSectors)
+            {
+                // The candidate ends before this partition, and so before every later one.
                 break;
             }
 
-            startSector = MathUtilities.RoundUp(entry.LastUsedLogicalBlock + 1, alignmentSectors);
+            if (last >= lastUsable)
+            {
+                start = lastUsable + 1;
+                break;
+            }
+
+            start = (ulong)MathUtilities.RoundUp((long)last + 1, alignmentSectors);
         }
 
-        if (_diskGeometry.TotalSectorsLong - startSector < numSectors)
+        if (start > lastUsable || lastUsable - start + 1 < (ulong)numSectors)
         {
             throw new IOException($"Unable to find free space of {numSectors} sectors");
         }
 
-        return startSector;
+        return (long)start;
     }
 
+    /// <summary>
+    /// The first LBA from which the rest of the usable range overlaps no partition, as <see cref="Overlap"/> compares
+    /// them (unsigned, bounds inclusive); LastUsableLBA + 1 if there is none. A partition that starts past
+    /// LastUsableLBA leaves the usable range free.
+    /// </summary>
     private long FirstAvailableSector(List<GptEntry> allEntries)
     {
-        var start = _primaryHeader.FirstUsable;
-
+        var lastUsable = (ulong)_primaryHeader.LastUsable;
+        var start = (ulong)_primaryHeader.FirstUsable;
         foreach (var entry in allEntries)
         {
-            if (entry.LastUsedLogicalBlock >= start)
+            var first = (ulong)entry.FirstUsedLogicalBlock;
+            var last = (ulong)entry.LastUsedLogicalBlock;
+            if (first <= lastUsable && last >= start)
             {
-                start = entry.LastUsedLogicalBlock + 1;
+                start = Math.Min(last, lastUsable) + 1;
             }
         }
 
-        return start;
-    }
-
-    private long FindLastFreeSector(long start, List<GptEntry> allEntries)
-    {
-        var end = _primaryHeader.LastUsable;
-
-        foreach (var entry in allEntries)
-        {
-            if (entry.LastUsedLogicalBlock > start && entry.FirstUsedLogicalBlock <= end)
-            {
-                end = entry.FirstUsedLogicalBlock - 1;
-            }
-        }
-
-        return end;
+        return (long)start;
     }
 
     private void ThrowIfUnsafeToWrite()
