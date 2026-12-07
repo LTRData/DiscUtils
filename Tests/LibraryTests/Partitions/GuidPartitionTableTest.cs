@@ -23,6 +23,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using DiscUtils;
 using DiscUtils.Internal;
 using DiscUtils.Partitions;
@@ -1933,6 +1934,199 @@ public class GuidPartitionTableTest
         Assert.Equal(1, table.Count);
     }
 
+    /// <summary>Why a whole-disk partition can't be created after a Microsoft Reserved partition was planned.</summary>
+    public enum WholeDiskFailure
+    {
+        /// <summary>
+        /// No aligned room is left: 512 MiB alignment on a 1 GiB disk, where a reserved partition is planned first.
+        /// </summary>
+        NoAlignedRoom,
+
+        /// <summary>The table has one free entry, and the two partitions need two.</summary>
+        OneFreeEntry,
+
+        /// <summary>The partition type has no GPT equivalent.</summary>
+        UnknownType,
+    }
+
+    /// <summary>
+    /// A whole-disk partition on a disk that gets a Microsoft Reserved partition first adds both or neither: when the
+    /// second can't be created, the table is unchanged in memory and on disk, and a valid creation afterwards works.
+    /// </summary>
+    [Theory]
+    [InlineData(WholeDiskFailure.NoAlignedRoom, true)]
+    [InlineData(WholeDiskFailure.OneFreeEntry, false)]
+    [InlineData(WholeDiskFailure.OneFreeEntry, true)]
+    [InlineData(WholeDiskFailure.UnknownType, false)]
+    [InlineData(WholeDiskFailure.UnknownType, true)]
+    public void AFailedWholeDiskCreateAddsNeitherPartition(WholeDiskFailure failure, bool aligned)
+    {
+        const long Capacity = 1L << 30;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var disk = new WriteCounter(new SparseMemoryStream());
+        disk.SetLength(Capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        if (failure == WholeDiskFailure.OneFreeEntry)
+        {
+            // 127 one-sector partitions of a type that doesn't stop the reserved partition.
+            for (var i = 0; i < 127; i++)
+            {
+                table.Create(table.FirstUsableSector + i, table.FirstUsableSector + i, GuidPartitionTypes.LinuxLvm, 0, null);
+            }
+        }
+
+        var count = table.Count;
+        var partitions = Describe(table);
+        var writes = disk.Writes;
+
+        // On a 1 GiB disk, 512 MiB alignment leaves no aligned room (the start rounds up to 1 GiB, the end down to 512 MiB).
+        var alignment = failure == WholeDiskFailure.NoAlignedRoom ? 512 * 1024 * 1024 : 1024 * 1024;
+        var type = failure == WholeDiskFailure.UnknownType ? (WellKnownPartitionType)99 : WellKnownPartitionType.WindowsNtfs;
+        int Create() => aligned ? table.CreateAligned(type, false, alignment) : table.Create(type, false);
+        if (failure == WholeDiskFailure.UnknownType)
+        {
+            Assert.Throws<ArgumentException>(() => Create());
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => Create());
+        }
+
+        Assert.Equal(writes, disk.Writes);
+        Assert.Equal(partitions, Describe(table));
+        Assert.Equal(partitions, Describe(new GuidPartitionTable(disk, geometry)));
+
+        if (failure == WholeDiskFailure.OneFreeEntry)
+        {
+            table.Create(1024 * 1024, WellKnownPartitionType.LinuxLvm, false);
+            Assert.Equal(count + 1, new GuidPartitionTable(disk, geometry).Count);
+        }
+        else
+        {
+            var index = table.Create(WellKnownPartitionType.WindowsNtfs, false);
+            var reopened = new GuidPartitionTable(disk, geometry);
+            Assert.Equal(2, reopened.Count);
+            Assert.Equal(GuidPartitionTypes.MicrosoftReserved, reopened[0].GuidType);
+            Assert.Equal(reopened.LastUsableSector, reopened[index].LastSector);
+        }
+    }
+
+    /// <summary>
+    /// Both aligned creation methods refuse a zero or negative alignment before changing anything. The disk is 1 GiB,
+    /// so the whole-disk method would plan a Microsoft Reserved partition first.
+    /// </summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(-512, false)]
+    [InlineData(0, true)]
+    [InlineData(-512, true)]
+    public void AlignmentMustBePositive(int alignment, bool wholeDisk)
+    {
+        const long Capacity = 1L << 30;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var disk = new WriteCounter(new SparseMemoryStream());
+        disk.SetLength(Capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        var writes = disk.Writes;
+
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => wholeDisk
+            ? table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, alignment)
+            : table.CreateAligned(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false, alignment));
+        Assert.Equal("alignment", error.ParamName);
+        Assert.Equal(writes, disk.Writes);
+        Assert.Empty(Describe(table));
+        Assert.Empty(Describe(new GuidPartitionTable(disk, geometry)));
+
+        var index = wholeDisk
+            ? table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024)
+            : table.CreateAligned(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024);
+        Assert.Equal(0, table[index].FirstSector % 2048);
+        Assert.Equal(wholeDisk ? 2 : 1, new GuidPartitionTable(disk, geometry).Count);
+    }
+
+    /// <summary>
+    /// A disk the stream can't write to is refused before the table changes: creating a partition fails, and the table
+    /// in memory still lists what the disk holds.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamThatCantBeWrittenLeavesTheTableUnchanged(bool wholeDisk)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry);
+        var readOnly = new MemoryStream(ms.ToArray(), writable: false);
+        var table = new GuidPartitionTable(readOnly, geometry);
+
+        Assert.Throws<NotSupportedException>(() => wholeDisk
+            ? table.Create(WellKnownPartitionType.WindowsNtfs, false)
+            : table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false));
+        Assert.Empty(Describe(table));
+    }
+
+    /// <summary>How a disk's BIOS geometry is chosen for <see cref="TheReservedPartitionFollowsTheDiskNotItsGeometry"/>.</summary>
+    public enum ReservedPartitionDisk
+    {
+        /// <summary>1 GiB, with the geometry of a 16 MiB disk: a 32 MiB reserved partition.</summary>
+        LargerThanItsGeometry,
+
+        /// <summary>20 GiB, with the LBA-assisted geometry DiscUtils reports for it (7.8 GiB): 128 MiB.</summary>
+        OverSixteenGiBWithAGeometryUnder,
+
+        /// <summary>600 MiB, with the geometry of a 20 GiB disk: 32 MiB.</summary>
+        SmallerThanItsGeometry,
+
+        /// <summary>
+        /// 400 MiB, with the geometry of a 1 GiB disk: none, as before (a disk of 512 MiB or less can't have more than
+        /// 512 MiB free).
+        /// </summary>
+        TooSmall,
+    }
+
+    /// <summary>
+    /// The Microsoft Reserved partition a whole-disk partition gets first follows the disk's size, not its BIOS
+    /// geometry: none up to 512 MiB, 32 MiB under 16 GiB, 128 MiB from 16 GiB.
+    /// </summary>
+    [Theory]
+    [InlineData(ReservedPartitionDisk.LargerThanItsGeometry)]
+    [InlineData(ReservedPartitionDisk.OverSixteenGiBWithAGeometryUnder)]
+    [InlineData(ReservedPartitionDisk.SmallerThanItsGeometry)]
+    [InlineData(ReservedPartitionDisk.TooSmall)]
+    public void TheReservedPartitionFollowsTheDiskNotItsGeometry(ReservedPartitionDisk kind)
+    {
+        const long MiB = 1024 * 1024;
+        var (capacity, geometry, reservedMiB) = kind switch
+        {
+            ReservedPartitionDisk.LargerThanItsGeometry => (1024 * MiB, Geometry.FromCapacity(16 * MiB, 512), 32),
+            ReservedPartitionDisk.OverSixteenGiBWithAGeometryUnder => (20 * 1024 * MiB, Geometry.LbaAssistedBiosGeometry(20 * 1024 * MiB, 512), 128),
+            ReservedPartitionDisk.SmallerThanItsGeometry => (600 * MiB, Geometry.FromCapacity(20 * 1024 * MiB, 512), 32),
+            _ => (400 * MiB, Geometry.FromCapacity(1024 * MiB, 512), 0),
+        };
+        var disk = new SparseMemoryStream();
+        disk.SetLength(capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+
+        var index = table.Create(WellKnownPartitionType.WindowsNtfs, false);
+
+        var reopened = new GuidPartitionTable(disk, geometry);
+        if (reservedMiB == 0)
+        {
+            Assert.Equal(1, reopened.Count);
+            Assert.Equal(reopened.FirstUsableSector, reopened[index].FirstSector);
+        }
+        else
+        {
+            Assert.Equal(2, reopened.Count);
+            Assert.Equal(GuidPartitionTypes.MicrosoftReserved, reopened[0].GuidType);
+            Assert.Equal(reservedMiB * MiB, reopened[0].SectorCount * 512);
+            Assert.Equal(reopened[0].LastSector + 1, reopened[index].FirstSector);
+        }
+
+        Assert.Equal(reopened.LastUsableSector, reopened[index].LastSector);
+    }
+
     /// <summary>
     /// The damaged primary's entry array corroborates a backup found away from the last LBA where the damaged header
     /// says the array is, if that is a place a primary array may be (here LBA 40, as gdisk -j can place it): the disk
@@ -2197,6 +2391,50 @@ public class GuidPartitionTableTest
         }
 
         return regions.ToArray();
+    }
+
+    /// <summary>The partitions of a table as text, to compare tables (types, ranges and names).</summary>
+    private static List<string> Describe(GuidPartitionTable table) =>
+        table.Partitions.OfType<GuidPartitionInfo>()
+            .Select(p => $"{p.GuidType} {p.FirstSector}-{p.LastSector} {p.Name}")
+            .ToList();
+
+    /// <summary>A stream over another that counts the writes made through it, for sparse disks too big for memory.</summary>
+    private sealed class WriteCounter(Stream inner) : Stream
+    {
+        public int Writes { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => true;
+
+        public override bool CanWrite => true;
+
+        public override long Length => inner.Length;
+
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value)
+        {
+            Writes++;
+            inner.SetLength(value);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes++;
+            inner.Write(buffer, offset, count);
+        }
     }
 
     /// <summary>

@@ -232,24 +232,9 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <returns>The index of the partition.</returns>
     /// <remarks>The partition fills the usable LBAs after the last partition in them. On a larger disk with neither
     /// a Microsoft Reserved nor a Windows basic data partition, a Microsoft Reserved partition is created first.
-    /// IOException is thrown if no usable LBAs are left.</remarks>
-    public override int Create(WellKnownPartitionType type, bool active)
-    {
-        var allEntries = GetAllEntries().ToList();
-
-        EstablishReservedPartition(allEntries);
-
-        // Fill the rest of the disk with the requested partition
-        var start = FirstAvailableSector(allEntries);
-        var end = _primaryHeader.LastUsable;
-
-        if (end < start)
-        {
-            throw new IOException("No available space");
-        }
-
-        return Create(start, end, GuidPartitionTypes.Convert(type), 0, "Data Partition");
-    }
+    /// IOException is thrown if no usable LBAs are left. When a check fails (no room, no free entry, an unknown type),
+    /// neither partition is added.</remarks>
+    public override int Create(WellKnownPartitionType type, bool active) => CreateWholeDisk(type, alignmentSectors: 1);
 
     /// <summary>
     /// Creates a new primary partition with a target size.
@@ -278,9 +263,11 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="active">Whether the partition is active (bootable).</param>
     /// <param name="alignment">The alignment (in bytes).</param>
     /// <returns>The index of the partition.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The alignment isn't positive.</exception>
     /// <remarks>The partition fills the usable LBAs after the last partition in them. On a larger disk with neither
     /// a Microsoft Reserved nor a Windows basic data partition, a Microsoft Reserved partition is created first.
-    /// IOException is thrown if no usable LBAs are left.</remarks>
+    /// IOException is thrown if no usable LBAs are left. When a check fails (no room, no free entry, an unknown type),
+    /// neither partition is added.</remarks>
     /// <remarks>
     /// Traditionally partitions were aligned to the physical structure of the underlying disk,
     /// however with modern storage greater efficiency is acheived by aligning partitions on
@@ -288,25 +275,8 @@ public sealed class GuidPartitionTable : PartitionTable
     /// </remarks>
     public override int CreateAligned(WellKnownPartitionType type, bool active, int alignment)
     {
-        if (alignment % _diskGeometry.BytesPerSector != 0)
-        {
-            throw new ArgumentException("Alignment is not a multiple of the sector size");
-        }
-
-        var allEntries = GetAllEntries().ToList();
-
-        EstablishReservedPartition(allEntries);
-
-        // Fill the rest of the disk with the requested partition
-        var start = MathUtilities.RoundUp(FirstAvailableSector(allEntries), alignment / _diskGeometry.BytesPerSector);
-        var end = MathUtilities.RoundDown(_primaryHeader.LastUsable + 1, alignment / _diskGeometry.BytesPerSector);
-
-        if (end <= start)
-        {
-            throw new IOException("No available space");
-        }
-
-        return Create(start, end - 1, GuidPartitionTypes.Convert(type), 0, "Data Partition");
+        CheckAlignment(alignment);
+        return CreateWholeDisk(type, alignment / _diskGeometry.BytesPerSector);
     }
 
     /// <summary>
@@ -317,6 +287,8 @@ public sealed class GuidPartitionTable : PartitionTable
     /// <param name="active">Whether the partition is active (bootable).</param>
     /// <param name="alignment">The alignment (in bytes).</param>
     /// <returns>The index of the new partition.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The size is less than a sector, or the alignment isn't
+    /// positive.</exception>
     /// <remarks>
     /// Traditionally partitions were aligned to the physical structure of the underlying disk,
     /// however with modern storage greater efficiency is achieved by aligning partitions on
@@ -329,10 +301,7 @@ public sealed class GuidPartitionTable : PartitionTable
             throw new ArgumentOutOfRangeException(nameof(size), size, "size must be at least one sector");
         }
 
-        if (alignment % _diskGeometry.BytesPerSector != 0)
-        {
-            throw new ArgumentException("Alignment is not a multiple of the sector size");
-        }
+        CheckAlignment(alignment);
 
         if (size % alignment != 0)
         {
@@ -732,44 +701,142 @@ public sealed class GuidPartitionTable : PartitionTable
             PartitionEntriesLba = primary.AlternateHeaderLba - EntryArraySectors(primary)
         };
 
-    private void EstablishReservedPartition(List<GptEntry> allEntries)
+    /// <summary>
+    /// Creates the whole-disk partition, after a Microsoft Reserved partition when one is due (see
+    /// <see cref="PlanReservedPartition"/>). Both are planned and checked, entry slots included, before the table
+    /// changes, so a failure leaves it as it was, in memory and on disk.
+    /// </summary>
+    private int CreateWholeDisk(WellKnownPartitionType type, long alignmentSectors)
     {
         ThrowIfUnsafeToWrite();
+        var partitionType = GuidPartitionTypes.Convert(type);
 
-        // If no MicrosoftReserved partition, and no Microsoft Data partitions, and the disk
-        // has a 'reasonable' size free, create a Microsoft Reserved partition.
-        if (CountEntries(allEntries, static e => e.PartitionType == GuidPartitionTypes.MicrosoftReserved) == 0
-            && CountEntries(allEntries, static e => e.PartitionType == GuidPartitionTypes.WindowsBasicData) == 0
-            && _diskGeometry.Capacity > 512 * 1024 * 1024)
+        var existing = GetAllEntries().ToList();
+        var added = new List<GptEntry>();
+        var start = FirstAvailableSector(existing);
+        if (PlanReservedPartition(existing, start) is { } reserved)
         {
-            var reservedStart = FirstAvailableSector(allEntries);
-            var reservedEnd = _primaryHeader.LastUsable;
+            added.Add(reserved);
+            start = reserved.LastUsedLogicalBlock + 1;
+        }
 
-            if ((reservedEnd - reservedStart + 1) * _diskGeometry.BytesPerSector > 512 * 1024 * 1024)
-            {
-                long size = (_diskGeometry.Capacity < 16 * 1024L * 1024 * 1024 ? 32 : 128) * 1024 * 1024;
-                reservedEnd = reservedStart + size / _diskGeometry.BytesPerSector - 1;
+        // Fill the rest of the disk with the requested partition
+        start = MathUtilities.RoundUp(start, alignmentSectors);
+        var end = MathUtilities.RoundDown(_primaryHeader.LastUsable + 1, alignmentSectors) - 1;
+        if (end < start)
+        {
+            throw new IOException("No available space");
+        }
 
-                var reservedOffset = GetFreeEntryOffset();
-                var newReservedEntry = new GptEntry
-                {
-                    PartitionType = GuidPartitionTypes.MicrosoftReserved,
-                    Identity = Guid.NewGuid(),
-                    FirstUsedLogicalBlock = reservedStart,
-                    LastUsedLogicalBlock = reservedEnd,
-                    Attributes = 0,
-                    Name = "Microsoft reserved partition"
-                };
-                newReservedEntry.WriteTo(_entryBuffer.AsSpan(reservedOffset));
-                allEntries.Add(newReservedEntry);
-            }
+        var data = new GptEntry
+        {
+            PartitionType = partitionType,
+            Identity = Guid.NewGuid(),
+            FirstUsedLogicalBlock = start,
+            LastUsedLogicalBlock = end,
+            Attributes = 0,
+            Name = "Data Partition"
+        };
+        added.Add(data);
+
+        // Both ranges are free usable LBAs by construction (FirstAvailableSector and LastUsableLBA), so they need
+        // none of the checks an explicit range gets.
+        AddEntries(added);
+        return GetEntryIndex(data.Identity);
+    }
+
+    /// <summary>
+    /// The Microsoft Reserved partition Windows expects on a GPT disk, planned but not added: when the table has
+    /// neither one nor a Windows basic data partition, and more than 512 MiB are free from <paramref name="start"/>
+    /// (so the disk is larger than 512 MiB). It is 32 MiB on a disk under 16 GiB, 128 MiB on a larger one. The disk's
+    /// size is its length, not its BIOS geometry (which <see cref="BiosPartitionTable.DetectGeometry"/> caps at
+    /// 7.8 GiB for a GPT disk with 512-byte sectors).
+    /// </summary>
+    private GptEntry? PlanReservedPartition(List<GptEntry> existing, long start)
+    {
+        const long HalfGiB = 512 * 1024 * 1024;
+        var diskBytes = _diskData.Length;
+        if (CountEntries(existing, static e => e.PartitionType == GuidPartitionTypes.MicrosoftReserved) != 0
+            || CountEntries(existing, static e => e.PartitionType == GuidPartitionTypes.WindowsBasicData) != 0
+            || (_primaryHeader.LastUsable - start + 1) * _diskGeometry.BytesPerSector <= HalfGiB)
+        {
+            return null;
+        }
+
+        long size = (diskBytes < 16 * 1024L * 1024 * 1024 ? 32 : 128) * 1024 * 1024;
+        return new GptEntry
+        {
+            PartitionType = GuidPartitionTypes.MicrosoftReserved,
+            Identity = Guid.NewGuid(),
+            FirstUsedLogicalBlock = start,
+            LastUsedLogicalBlock = start + size / _diskGeometry.BytesPerSector - 1,
+            Attributes = 0,
+            Name = "Microsoft reserved partition"
+        };
+    }
+
+    /// <summary>An alignment (in bytes) must be positive and a multiple of the sector size.</summary>
+    private void CheckAlignment(int alignment)
+    {
+        if (alignment <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "The alignment must be positive");
+        }
+
+        if (alignment % _diskGeometry.BytesPerSector != 0)
+        {
+            throw new ArgumentException("Alignment is not a multiple of the sector size");
         }
     }
 
     private GptEntry CreateEntry(long startSector, long endSector, Guid type, long attributes, string? name)
     {
         ThrowIfUnsafeToWrite();
+        CheckNewPartition(startSector, endSector, GetAllEntries());
 
+        var newEntry = new GptEntry
+        {
+            PartitionType = type,
+            Identity = Guid.NewGuid(),
+            FirstUsedLogicalBlock = startSector,
+            LastUsedLogicalBlock = endSector,
+            Attributes = (ulong)attributes,
+            Name = name
+        };
+        AddEntries([newEntry]);
+        return newEntry;
+    }
+
+    /// <summary>
+    /// Adds <paramref name="entries"/> to free slots of a copy of the entry array; only when all of them fit does the
+    /// copy become the table, and the table is written. A failure before that (a disk that can't be written, no free
+    /// slot, a name that doesn't fit) leaves the table as it was, in memory and on disk.
+    /// </summary>
+    private void AddEntries(IReadOnlyList<GptEntry> entries)
+    {
+        if (!_diskData.CanWrite)
+        {
+            throw new NotSupportedException("The disk can't be written to");
+        }
+
+        var buffer = (byte[])_entryBuffer.Clone();
+        foreach (var entry in entries)
+        {
+            entry.WriteTo(buffer.AsSpan(FreeEntryOffset(buffer)));
+        }
+
+        _entryBuffer = buffer;
+
+        // Commit changes to disk
+        Write();
+    }
+
+    /// <summary>
+    /// The checks a new partition must pass: its end not before its start, within the usable LBAs, and over no other
+    /// partition in <paramref name="others"/>.
+    /// </summary>
+    private void CheckNewPartition(long startSector, long endSector, IEnumerable<GptEntry> others)
+    {
         if (endSector < startSector)
         {
             throw new ArgumentException("The end sector is before the start sector");
@@ -791,28 +858,11 @@ public sealed class GuidPartitionTable : PartitionTable
         }
 
         // UEFI 2.10, 5.3.1: no partition overlaps another.
-        var partitions = GetAllEntries().Select(e => (e.FirstUsedLogicalBlock, e.LastUsedLogicalBlock)).ToArray();
+        var partitions = others.Select(e => (e.FirstUsedLogicalBlock, e.LastUsedLogicalBlock)).ToArray();
         if (Overlap([(startSector, endSector)], partitions))
         {
             throw new ArgumentException("A partition can't overlap another partition");
         }
-
-        var offset = GetFreeEntryOffset();
-        var newEntry = new GptEntry
-        {
-            PartitionType = type,
-            Identity = Guid.NewGuid(),
-            FirstUsedLogicalBlock = startSector,
-            LastUsedLogicalBlock = endSector,
-            Attributes = (ulong)attributes,
-            Name = name
-        };
-        newEntry.WriteTo(_entryBuffer.AsSpan(offset));
-
-        // Commit changes to disk
-        Write();
-
-        return newEntry;
     }
 
     /// <summary>
@@ -994,12 +1044,13 @@ public sealed class GuidPartitionTable : PartitionTable
         throw new IOException("No such partition");
     }
 
-    private int GetFreeEntryOffset()
+    /// <summary>The offset of the first unused entry in <paramref name="entries"/>, an entry array of this table.</summary>
+    private int FreeEntryOffset(byte[] entries)
     {
         for (var i = 0; i < _primaryHeader.PartitionEntryCount; ++i)
         {
             var entry = new GptEntry();
-            entry.ReadFrom(_entryBuffer.AsSpan(i * _primaryHeader.PartitionEntrySize));
+            entry.ReadFrom(entries.AsSpan(i * _primaryHeader.PartitionEntrySize));
 
             if (entry.PartitionType == Guid.Empty)
             {
