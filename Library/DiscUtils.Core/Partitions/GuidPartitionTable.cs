@@ -553,31 +553,33 @@ public sealed class GuidPartitionTable : PartitionTable
     }
 
     /// <summary>
-    /// Whether the damaged primary's entry array, where its header says it is (if that is a place a primary array may
-    /// be) or at LBA 2, matches <paramref name="secondary"/>'s PartitionEntryArrayCRC32: two copies of one table.
+    /// Whether the damaged primary's own entry array matches <paramref name="secondary"/>'s PartitionEntryArrayCRC32:
+    /// two copies of one table. Where the damaged header places its array is the credible location if it is one a
+    /// primary array may have (after the header, ending before that header's FirstUsableLBA); then only that location
+    /// counts, and an older array at LBA 2 can't outweigh a mismatch there. LBA 2, where DiscUtils and most tools put
+    /// the array, is tried only when the damaged header names no such location.
     /// </summary>
     private bool PrimaryArrayMatches(GptHeader? damagedPrimary, GptHeader secondary)
     {
         var entrySectors = EntryArraySectors(secondary);
-        var places = new List<long> { PrimaryHeaderLba + 1 };
+        var place = PrimaryHeaderLba + 1;
         if (damagedPrimary is not null
-            && damagedPrimary.PartitionEntriesLba > PrimaryHeaderLba + 1
-            && damagedPrimary.PartitionEntriesLba <= secondary.FirstUsable - entrySectors)
+            && damagedPrimary.FirstUsable > PrimaryHeaderLba
+            && damagedPrimary.FirstUsable < SectorCount
+            && damagedPrimary.PartitionEntriesLba > PrimaryHeaderLba
+            && damagedPrimary.PartitionEntriesLba <= damagedPrimary.FirstUsable - entrySectors)
         {
-            places.Add(damagedPrimary.PartitionEntriesLba);
+            place = damagedPrimary.PartitionEntriesLba;
         }
 
-        foreach (var lba in places)
+        if (place > SectorCount - entrySectors)
         {
-            _diskData.Position = lba * _diskGeometry.BytesPerSector;
-            var array = _diskData.ReadExactly((int)(secondary.PartitionEntrySize * secondary.PartitionEntryCount));
-            if (CalcEntriesCrc(array) == secondary.EntriesCrc)
-            {
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        _diskData.Position = place * _diskGeometry.BytesPerSector;
+        var array = _diskData.ReadExactly((int)(secondary.PartitionEntrySize * secondary.PartitionEntryCount));
+        return CalcEntriesCrc(array) == secondary.EntriesCrc;
     }
 
     /// <summary>The LBA ranges a copy occupies: its header, and its entry array.</summary>

@@ -1542,6 +1542,52 @@ public class GuidPartitionTableTest
     }
 
     /// <summary>
+    /// A damaged primary that names a plausible array location of its own (LBA 40, before its own FirstUsableLBA) holds
+    /// a newer table there, while an older empty array is still at LBA 2 and an old empty backup is still where the
+    /// damaged primary points on a grown disk. The array at LBA 2 matches that backup, but the primary's own location
+    /// is the credible evidence and contradicts it: nothing is repaired, and the backup is only read.
+    /// </summary>
+    [Fact]
+    public void AnOlderArrayAtLba2DoesNotOutweighThePrimarysOwnLocation()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        const long ArrayLba = 40;
+        var arraySectors = EntryArrayBytes / SectorSize;
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, Geometry.FromCapacity(Capacity, SectorSize));
+        var smaller = ms.ToArray();
+        ms = PatternDisk(Capacity + (8 * 1024 * 1024));
+        Array.Copy(smaller, ms.GetBuffer(), smaller.Length);
+        var geometry = Geometry.FromCapacity(ms.Length, SectorSize);
+        var disk = ms.GetBuffer();
+
+        // The newer table: the primary's array at LBA 40 with a partition in it; the backup at the old end is older.
+        Array.Copy(disk, 2 * SectorSize, disk, ArrayLba * SectorSize, EntryArrayBytes);
+        new GptEntry
+        {
+            PartitionType = GuidPartitionTypes.WindowsBasicData,
+            Identity = Guid.NewGuid(),
+            FirstUsedLogicalBlock = 2048,
+            LastUsedLogicalBlock = 4095,
+            Name = "newer",
+        }.WriteTo(disk.AsSpan((int)(ArrayLba * SectorSize), 128));
+        RewriteHeader(disk, 1, SectorSize, h =>
+        {
+            h.PartitionEntriesLba = ArrayLba;
+            h.FirstUsable = ArrayLba + arraySectors;
+            h.EntriesCrc = ArrayCrc(disk, ArrayLba, SectorSize, EntryArrayBytes);
+        });
+        disk[SectorSize + 56] ^= 0xFF;
+        var damaged = ms.ToArray();
+
+        var table = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(0, table.Count);
+        Assert.Throws<IOException>(() => table.Create(1024 * 1024, WellKnownPartitionType.Linux, false));
+        AssertSameBytes(damaged, ms.ToArray());
+    }
+
+    /// <summary>
     /// Entry sizes are read as any multiple of 8 from 128 bytes: UEFI 2.10 asks for 128 x 2^n, and notes that earlier
     /// revisions allowed multiples of 8. A table of 136-byte entries is read and changed like any other; with 4096-byte
     /// sectors its 17 KiB array ends a quarter of the way into its last sector.
