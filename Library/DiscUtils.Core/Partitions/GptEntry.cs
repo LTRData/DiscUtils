@@ -120,15 +120,20 @@ internal class GptEntry : IComparable<GptEntry>
 
     public void WriteTo(Span<byte> buffer)
     {
+        // The name occupies exactly 36 UTF-16 code units. Validate before changing any entry fields.
+        var name = Name.AsSpan();
+        if (name.Length > 36)
+        {
+            throw new ArgumentException("GPT partition names must not exceed 36 UTF-16 code units.");
+        }
+
+        var nameBuffer = buffer.Slice(56, 72);
         EndianUtilities.WriteBytesLittleEndian(PartitionType, buffer);
         EndianUtilities.WriteBytesLittleEndian(Identity, buffer[16..]);
         EndianUtilities.WriteBytesLittleEndian(FirstUsedLogicalBlock, buffer[32..]);
         EndianUtilities.WriteBytesLittleEndian(LastUsedLogicalBlock, buffer[40..]);
         EndianUtilities.WriteBytesLittleEndian(Attributes, buffer[48..]);
-        var nameBytes = Encoding.Unicode.GetBytes(Name.AsSpan(), buffer[56..]);
-        if (nameBytes < 36 * 2)
-        {
-            buffer.Slice(56 + nameBytes, 36 * 2 - nameBytes).Clear();
-        }
+        var nameBytes = Encoding.Unicode.GetBytes(name, nameBuffer);
+        nameBuffer[nameBytes..].Clear();
     }
 }
