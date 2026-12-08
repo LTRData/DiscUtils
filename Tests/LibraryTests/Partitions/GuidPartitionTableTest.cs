@@ -23,6 +23,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using DiscUtils;
 using DiscUtils.Internal;
 using DiscUtils.Partitions;
@@ -1486,7 +1487,8 @@ public class GuidPartitionTableTest
 
         if (way == NewPartitionOverTheGpt.ExplicitRange)
         {
-            Assert.Throws<ArgumentException>(() => table.Create(
+            // It ends past LastUsableLBA.
+            Assert.Throws<ArgumentOutOfRangeException>(() => table.Create(
                 lastLba - arraySectors - 10, lastLba - arraySectors + 5, GuidPartitionTypes.WindowsBasicData, 0, "x"));
         }
         else
@@ -1495,12 +1497,634 @@ public class GuidPartitionTableTest
             var room = geometry.TotalSectorsLong - table.FirstUsableSector;
             Assert.True(room >= reach, "Allocation would stop at the disk end");
             var size = reach * SectorSize;
-            Assert.Throws<ArgumentException>(() => table.Create(size, WellKnownPartitionType.WindowsNtfs, false));
+
+            // The usable LBAs have no room for it.
+            Assert.Throws<IOException>(() => table.Create(size, WellKnownPartitionType.WindowsNtfs, false));
         }
 
         AssertSameBytes(before, ms.ToArray());
         table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false);
         Assert.Equal(1, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>How a disk's BIOS geometry compares with its size.</summary>
+    public enum GeometryCoverage
+    {
+        /// <summary>The geometry has half the disk's sectors.</summary>
+        HalfTheDisk,
+
+        /// <summary>The geometry has exactly the disk's sectors.</summary>
+        TheWholeDisk,
+
+        /// <summary>The geometry has twice the disk's sectors.</summary>
+        TwiceTheDisk,
+    }
+
+    /// <summary>
+    /// A partition created by size may use any of the usable LBAs (UEFI 2.10, 5.3.1 and 5.3.2), whatever the disk's
+    /// BIOS geometry says: the largest one that fits starts at the first aligned usable LBA and ends inside the usable
+    /// range, and one sector, or alignment unit, more fails with IOException and writes nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(512, GeometryCoverage.HalfTheDisk, 1)]
+    [InlineData(512, GeometryCoverage.TheWholeDisk, 1)]
+    [InlineData(512, GeometryCoverage.TwiceTheDisk, 1)]
+    [InlineData(512, GeometryCoverage.HalfTheDisk, 128)]
+    [InlineData(512, GeometryCoverage.TheWholeDisk, 128)]
+    [InlineData(512, GeometryCoverage.TwiceTheDisk, 128)]
+    [InlineData(4096, GeometryCoverage.HalfTheDisk, 1)]
+    [InlineData(4096, GeometryCoverage.TheWholeDisk, 1)]
+    [InlineData(4096, GeometryCoverage.TwiceTheDisk, 1)]
+    [InlineData(4096, GeometryCoverage.HalfTheDisk, 16)]
+    [InlineData(4096, GeometryCoverage.TheWholeDisk, 16)]
+    [InlineData(4096, GeometryCoverage.TwiceTheDisk, 16)]
+    public void SizedPartitionsUseTheUsableRangeWhateverTheGeometry(
+        int sectorSize, GeometryCoverage coverage, int alignmentSectors)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var cylinders = (int)(Capacity / sectorSize / (16 * 32));
+        cylinders = coverage switch
+        {
+            GeometryCoverage.HalfTheDisk => cylinders / 2,
+            GeometryCoverage.TwiceTheDisk => cylinders * 2,
+            _ => cylinders,
+        };
+        var geometry = new Geometry(cylinders, 16, 32, sectorSize);
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        var start = MathUtilities.RoundUp(table.FirstUsableSector, alignmentSectors);
+        var largest = MathUtilities.RoundDown(table.LastUsableSector + 1 - start, alignmentSectors);
+        int Create(long sectors) => alignmentSectors == 1
+            ? table.Create(sectors * sectorSize, WellKnownPartitionType.WindowsNtfs, false)
+            : table.CreateAligned(
+                sectors * sectorSize, WellKnownPartitionType.WindowsNtfs, false, alignmentSectors * sectorSize);
+
+        var before = ms.ToArray();
+        Assert.Throws<IOException>(() => Create(largest + alignmentSectors));
+        AssertSameBytes(before, ms.ToArray());
+
+        var index = Create(largest);
+        Assert.Equal(start, table[index].FirstSector);
+        Assert.Equal(start + largest - 1, table[index].LastSector);
+        var reopened = new GuidPartitionTable(ms, geometry);
+        Assert.Equal(start + largest - 1, reopened[0].LastSector);
+    }
+
+    /// <summary>
+    /// DiscUtils gives a GPT disk the LBA-assisted BIOS geometry (BiosPartitionTable.DetectGeometry), which has at most
+    /// 1024 cylinders: about 7.8 GiB with 512-byte sectors. A partition created by size still goes past that.
+    /// </summary>
+    [Fact]
+    public void SizedPartitionsGoPastTheBiosGeometryOfALargeDisk()
+    {
+        const long Capacity = 16L * 1024 * 1024 * 1024;
+        const long Size = 12L * 1024 * 1024 * 1024;
+        var stream = new SparseMemoryStream();
+        using (var blank = DiscUtils.Raw.Disk.Initialize(stream, Ownership.None, Capacity))
+        {
+            GuidPartitionTable.Initialize(blank);
+        }
+
+        using var disk = new DiscUtils.Raw.Disk(stream, Ownership.None);
+        Assert.True(disk.Geometry!.Value.Capacity < Size, "The geometry is smaller than the partition");
+        var table = new GuidPartitionTable(disk);
+
+        var index = table.Create(Size, WellKnownPartitionType.WindowsNtfs, false);
+        Assert.Equal(table.FirstUsableSector, table[index].FirstSector);
+        Assert.Equal(table.FirstUsableSector + (Size / 512) - 1, table[index].LastSector);
+        Assert.Equal(1, new GuidPartitionTable(disk).Count);
+    }
+
+    /// <summary>A partition that lies in the LBAs an aligned partition skips.</summary>
+    public enum PaddingPartition
+    {
+        /// <summary>A BIOS boot partition in LBAs 34 to 2047, where gdisk and GRUB put one, before LBA 2048.</summary>
+        BeforeTheFirstAlignedLba,
+
+        /// <summary>A small unaligned partition right after an aligned one.</summary>
+        AfterAnAlignedPartition,
+    }
+
+    /// <summary>
+    /// An aligned partition goes in the first aligned gap that is free: a partition in the LBAs before an aligned
+    /// start doesn't end the search, since a later partition may still be in the way (UEFI 2.10, 5.3.1: partitions
+    /// must not overlap).
+    /// </summary>
+    [Theory]
+    [InlineData(PaddingPartition.BeforeTheFirstAlignedLba)]
+    [InlineData(PaddingPartition.AfterAnAlignedPartition)]
+    public void AlignedPartitionsSkipPartitionsInTheAlignmentPadding(PaddingPartition layout)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        const int Alignment = 1024 * 1024;
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, Geometry.FromCapacity(Capacity, 512));
+        long expectedStart;
+        if (layout == PaddingPartition.BeforeTheFirstAlignedLba)
+        {
+            Assert.Equal(34, table.FirstUsableSector);
+            table.Create(34, 2047, GuidPartitionTypes.BiosBoot, 0, "BIOS boot");
+            table.Create(2048, 4095, GuidPartitionTypes.WindowsBasicData, 0, "Data");
+            expectedStart = 4096;
+        }
+        else
+        {
+            // Created out of LBA order: the search takes them in LBA order.
+            table.Create(4096, 6143, GuidPartitionTypes.WindowsBasicData, 0, "Next");
+            table.Create(2048, 4000, GuidPartitionTypes.WindowsBasicData, 0, "Aligned");
+            table.Create(4001, 4050, GuidPartitionTypes.WindowsBasicData, 0, "Unaligned");
+            expectedStart = 6144;
+        }
+
+        var index = table.CreateAligned(Alignment, WellKnownPartitionType.WindowsNtfs, false, Alignment);
+        Assert.Equal(expectedStart, table[index].FirstSector);
+        Assert.Equal(expectedStart + 2047, table[index].LastSector);
+        AssertPartitionsApart(table);
+    }
+
+    /// <summary>Where an existing partition is relative to the first place a new one could go.</summary>
+    public enum Neighbour
+    {
+        /// <summary>The existing partition starts at the new one's last LBA.</summary>
+        StartsAtTheLastLba,
+
+        /// <summary>The existing partition ends at the new one's first LBA.</summary>
+        EndsAtTheFirstLba,
+
+        /// <summary>The new partition fits exactly before the existing one.</summary>
+        FitsExactlyBefore,
+    }
+
+    /// <summary>
+    /// A partition is all the LBAs from its StartingLBA to its EndingLBA, both included (UEFI 2.10, 5.3.3). A new
+    /// partition created by size shares none of them with another (5.3.1), and still uses a gap it fits exactly.
+    /// </summary>
+    [Theory]
+    [InlineData(Neighbour.StartsAtTheLastLba)]
+    [InlineData(Neighbour.EndsAtTheFirstLba)]
+    [InlineData(Neighbour.FitsExactlyBefore)]
+    public void SizedPartitionsShareNoLbaWithOthers(Neighbour neighbour)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, Geometry.FromCapacity(Capacity, 512));
+        Assert.Equal(34, table.FirstUsableSector);
+        int index;
+        long expectedStart;
+        long expectedEnd;
+        switch (neighbour)
+        {
+            case Neighbour.StartsAtTheLastLba:
+                // LBAs 34 to 1000 would end on the existing partition's first LBA.
+                table.Create(1000, 1999, GuidPartitionTypes.WindowsBasicData, 0, "Existing");
+                index = table.Create((1000 - 34 + 1) * 512, WellKnownPartitionType.WindowsNtfs, false);
+                (expectedStart, expectedEnd) = (2000, 2000 + 1000 - 34);
+                break;
+
+            case Neighbour.EndsAtTheFirstLba:
+                // The first 64 KiB-aligned start, LBA 128, is the existing partition's last LBA.
+                table.Create(34, 128, GuidPartitionTypes.WindowsBasicData, 0, "Existing");
+                index = table.CreateAligned(64 * 1024, WellKnownPartitionType.WindowsNtfs, false, 64 * 1024);
+                (expectedStart, expectedEnd) = (256, 383);
+                break;
+
+            default:
+                table.Create(1000, 1999, GuidPartitionTypes.WindowsBasicData, 0, "Existing");
+                index = table.Create((1000 - 34) * 512, WellKnownPartitionType.WindowsNtfs, false);
+                (expectedStart, expectedEnd) = (34, 999);
+                break;
+        }
+
+        Assert.Equal(expectedStart, table[index].FirstSector);
+        Assert.Equal(expectedEnd, table[index].LastSector);
+        AssertPartitionsApart(table);
+    }
+
+    /// <summary>
+    /// An entry past the end of the disk doesn't overlap the GPT, so the table can still be written. If it ends at LBA
+    /// 0xFFFFFFFFFFFFFFFF, the search for room doesn't wrap around past it: a size that reaches it fails with
+    /// IOException and writes nothing, and a size that fits before it is placed there.
+    /// </summary>
+    [Fact]
+    public void AnEntryEndingAtTheLastPossibleLbaEndsTheSearch()
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        var lastUsable = table.LastUsableSector;
+        table.Create(table.FirstUsableSector, lastUsable - 2, GuidPartitionTypes.WindowsBasicData, 0, "Data");
+        AddRawPartition(ms.GetBuffer(), SectorSize, lastLba, lastLba + 5, -1);
+        table = new GuidPartitionTable(ms, geometry);
+        var before = ms.ToArray();
+
+        // Two usable LBAs are left; 50 would reach the entry.
+        Assert.Throws<IOException>(() => table.Create(50 * SectorSize, WellKnownPartitionType.WindowsNtfs, false));
+        AssertSameBytes(before, ms.ToArray());
+
+        var index = table.Create(2 * SectorSize, WellKnownPartitionType.WindowsNtfs, false);
+        Assert.Equal(lastUsable - 1, table[index].FirstSector);
+        Assert.Equal(3, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>An explicit range a new partition can't have.</summary>
+    public enum ForbiddenRange
+    {
+        /// <summary>Between the primary's entry array and FirstUsableLBA.</summary>
+        BeforeFirstUsable,
+
+        /// <summary>Between LastUsableLBA and the backup's entry array.</summary>
+        AfterLastUsable,
+
+        /// <summary>Past the end of the disk.</summary>
+        PastTheDisk,
+
+        /// <summary>A negative start, an LBA past the end of any disk when read unsigned.</summary>
+        NegativeStart,
+
+        /// <summary>Over another partition's last LBA.</summary>
+        OverALastLba,
+
+        /// <summary>Over another partition's first LBA.</summary>
+        OverAFirstLba,
+
+        /// <summary>Inside another partition.</summary>
+        InsideAPartition,
+
+        /// <summary>Around another partition.</summary>
+        AroundAPartition,
+    }
+
+    /// <summary>
+    /// A partition created from an explicit range must lie within FirstUsableLBA and LastUsableLBA (UEFI 2.10, 5.3.1
+    /// and 5.3.2) and overlap no other partition (5.3.1). Otherwise creating it fails and writes nothing; partitions
+    /// that touch the usable range's ends or each other are allowed.
+    /// </summary>
+    [Theory]
+    [InlineData(ForbiddenRange.BeforeFirstUsable)]
+    [InlineData(ForbiddenRange.AfterLastUsable)]
+    [InlineData(ForbiddenRange.PastTheDisk)]
+    [InlineData(ForbiddenRange.NegativeStart)]
+    [InlineData(ForbiddenRange.OverALastLba)]
+    [InlineData(ForbiddenRange.OverAFirstLba)]
+    [InlineData(ForbiddenRange.InsideAPartition)]
+    [InlineData(ForbiddenRange.AroundAPartition)]
+    public void ExplicitPartitionsStayInTheUsableRangeAndApart(ForbiddenRange range)
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        const long FirstUsable = 64;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var lastUsable = lastLba - (EntryArrayBytes / SectorSize) - 1 - 30;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry);
+
+        // 30 LBAs at each end that are neither GPT nor usable, as a table can have.
+        foreach (var lba in new[] { 1L, lastLba })
+        {
+            RewriteHeader(ms.GetBuffer(), lba, SectorSize, h =>
+            {
+                h.FirstUsable = FirstUsable;
+                h.LastUsable = lastUsable;
+            });
+        }
+
+        var table = new GuidPartitionTable(ms, geometry);
+        table.Create(FirstUsable, 999, GuidPartitionTypes.WindowsBasicData, 0, "First");
+        table.Create(2000, 2999, GuidPartitionTypes.WindowsBasicData, 0, "Second");
+        table.Create(10000, lastUsable, GuidPartitionTypes.WindowsBasicData, 0, "Last");
+        var before = ms.ToArray();
+
+        void Create(long first, long last) =>
+            table.Create(first, last, GuidPartitionTypes.WindowsBasicData, 0, "New");
+        switch (range)
+        {
+            case ForbiddenRange.BeforeFirstUsable:
+                Assert.Throws<ArgumentOutOfRangeException>(() => Create(40, 50));
+                break;
+            case ForbiddenRange.AfterLastUsable:
+                Assert.Throws<ArgumentOutOfRangeException>(() => Create(lastUsable + 1, lastUsable + 10));
+                break;
+            case ForbiddenRange.PastTheDisk:
+                Assert.Throws<ArgumentOutOfRangeException>(() => Create(lastLba + 1, lastLba + 10));
+                break;
+            case ForbiddenRange.NegativeStart:
+                Assert.Throws<ArgumentOutOfRangeException>(() => Create(-5, 50));
+                break;
+            case ForbiddenRange.OverALastLba:
+                Assert.Throws<ArgumentException>(() => Create(999, 1500));
+                break;
+            case ForbiddenRange.OverAFirstLba:
+                Assert.Throws<ArgumentException>(() => Create(1500, 2000));
+                break;
+            case ForbiddenRange.InsideAPartition:
+                Assert.Throws<ArgumentException>(() => Create(2100, 2200));
+                break;
+            default:
+                Assert.Throws<ArgumentException>(() => Create(1500, 3500));
+                break;
+        }
+
+        AssertSameBytes(before, ms.ToArray());
+        Assert.Equal(3, table.Count);
+        Create(1000, 1999);
+        Assert.Equal(4, new GuidPartitionTable(ms, geometry).Count);
+        AssertPartitionsApart(table);
+    }
+
+    /// <summary>A partition entry that holds none of the usable LBAs.</summary>
+    public enum EntryOutsideTheUsableLbas
+    {
+        /// <summary>LBAs 5 to 10 past the end of the disk.</summary>
+        PastTheDisk,
+
+        /// <summary>From 5 LBAs past the end of the disk to 0x7FFFFFFFFFFFFFFF, the largest signed value.</summary>
+        PastTheDiskToTheLargestSignedLba,
+
+        /// <summary>From LBA 0xFFFFFFFFFFFFFFFF, -1 when read as signed, to LBA 1000: its start is past its end.</summary>
+        StartingPastItsEnd,
+    }
+
+    /// <summary>A way to create a partition.</summary>
+    public enum Creation
+    {
+        /// <summary><c>Create(size, ...)</c>, 1 MiB.</summary>
+        BySize,
+
+        /// <summary><c>Create(type, active)</c>.</summary>
+        WholeDisk,
+
+        /// <summary><c>CreateAligned(type, active, alignment)</c>, aligned to 1 MiB.</summary>
+        WholeDiskAligned,
+    }
+
+    /// <summary>
+    /// An entry that holds none of the usable LBAs, with LBAs compared unsigned and bounds inclusive as in UEFI 2.10
+    /// (5.3.3), leaves them free whichever way a partition is created: the new one goes right after the last partition
+    /// in the usable range. Such an entry doesn't overlap the GPT either, so the table can be written.
+    /// </summary>
+    [Theory]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDisk, Creation.BySize)]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDisk, Creation.WholeDisk)]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDisk, Creation.WholeDiskAligned)]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDiskToTheLargestSignedLba, Creation.BySize)]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDiskToTheLargestSignedLba, Creation.WholeDisk)]
+    [InlineData(EntryOutsideTheUsableLbas.PastTheDiskToTheLargestSignedLba, Creation.WholeDiskAligned)]
+    [InlineData(EntryOutsideTheUsableLbas.StartingPastItsEnd, Creation.BySize)]
+    [InlineData(EntryOutsideTheUsableLbas.StartingPastItsEnd, Creation.WholeDisk)]
+    [InlineData(EntryOutsideTheUsableLbas.StartingPastItsEnd, Creation.WholeDiskAligned)]
+    public void EntriesOutsideTheUsableLbasLeaveThemFree(EntryOutsideTheUsableLbas entry, Creation how)
+    {
+        const int SectorSize = 512;
+        const long Capacity = 16 * 1024 * 1024;
+        var lastLba = (Capacity / SectorSize) - 1;
+        var geometry = Geometry.FromCapacity(Capacity, SectorSize);
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, geometry);
+        table.Create(table.FirstUsableSector, 999, GuidPartitionTypes.WindowsBasicData, 0, "Data");
+        var (first, last) = entry switch
+        {
+            EntryOutsideTheUsableLbas.PastTheDisk => (lastLba + 5, lastLba + 10),
+            EntryOutsideTheUsableLbas.PastTheDiskToTheLargestSignedLba => (lastLba + 5, long.MaxValue),
+            _ => (-1L, 1000L),
+        };
+        AddRawPartition(ms.GetBuffer(), SectorSize, lastLba, first, last);
+        table = new GuidPartitionTable(ms, geometry);
+        var lastUsable = table.LastUsableSector;
+
+        var index = how switch
+        {
+            Creation.BySize => table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false),
+            Creation.WholeDisk => table.Create(WellKnownPartitionType.WindowsNtfs, false),
+            _ => table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024),
+        };
+        var (start, end) = how switch
+        {
+            Creation.BySize => (1000L, 1000L + 2047),
+            Creation.WholeDisk => (1000L, lastUsable),
+            _ => (2048L, MathUtilities.RoundDown(lastUsable + 1, 2048) - 1),
+        };
+        Assert.Equal(start, table[index].FirstSector);
+        Assert.Equal(end, table[index].LastSector);
+        Assert.Equal(3, new GuidPartitionTable(ms, geometry).Count);
+    }
+
+    /// <summary>
+    /// A whole-disk partition goes after the last partition in the usable LBAs. When none are left, both methods fail
+    /// with IOException and write nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWholeDiskPartitionOnAFullTableReportsNoSpace(bool aligned)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var ms = PatternDisk(Capacity);
+        var table = GuidPartitionTable.Initialize(ms, Geometry.FromCapacity(Capacity, 512));
+        table.Create(table.FirstUsableSector, table.LastUsableSector, GuidPartitionTypes.WindowsBasicData, 0, "All");
+        var before = ms.ToArray();
+
+        Assert.Throws<IOException>(() => aligned
+            ? table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024)
+            : table.Create(WellKnownPartitionType.WindowsNtfs, false));
+        AssertSameBytes(before, ms.ToArray());
+        Assert.Equal(1, table.Count);
+    }
+
+    /// <summary>Why a whole-disk partition can't be created after a Microsoft Reserved partition was planned.</summary>
+    public enum WholeDiskFailure
+    {
+        /// <summary>
+        /// No aligned room is left: 512 MiB alignment on a 1 GiB disk, where a reserved partition is planned first.
+        /// </summary>
+        NoAlignedRoom,
+
+        /// <summary>The table has one free entry, and the two partitions need two.</summary>
+        OneFreeEntry,
+
+        /// <summary>The partition type has no GPT equivalent.</summary>
+        UnknownType,
+    }
+
+    /// <summary>
+    /// A whole-disk partition on a disk that gets a Microsoft Reserved partition first adds both or neither: when the
+    /// second can't be created, the table is unchanged in memory and on disk, and a valid creation afterwards works.
+    /// </summary>
+    [Theory]
+    [InlineData(WholeDiskFailure.NoAlignedRoom, true)]
+    [InlineData(WholeDiskFailure.OneFreeEntry, false)]
+    [InlineData(WholeDiskFailure.OneFreeEntry, true)]
+    [InlineData(WholeDiskFailure.UnknownType, false)]
+    [InlineData(WholeDiskFailure.UnknownType, true)]
+    public void AFailedWholeDiskCreateAddsNeitherPartition(WholeDiskFailure failure, bool aligned)
+    {
+        const long Capacity = 1L << 30;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var disk = new WriteCounter(new SparseMemoryStream());
+        disk.SetLength(Capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        if (failure == WholeDiskFailure.OneFreeEntry)
+        {
+            // 127 one-sector partitions of a type that doesn't stop the reserved partition.
+            for (var i = 0; i < 127; i++)
+            {
+                table.Create(table.FirstUsableSector + i, table.FirstUsableSector + i, GuidPartitionTypes.LinuxLvm, 0, null);
+            }
+        }
+
+        var count = table.Count;
+        var partitions = Describe(table);
+        var writes = disk.Writes;
+
+        // On a 1 GiB disk, 512 MiB alignment leaves no aligned room (the start rounds up to 1 GiB, the end down to 512 MiB).
+        var alignment = failure == WholeDiskFailure.NoAlignedRoom ? 512 * 1024 * 1024 : 1024 * 1024;
+        var type = failure == WholeDiskFailure.UnknownType ? (WellKnownPartitionType)99 : WellKnownPartitionType.WindowsNtfs;
+        int Create() => aligned ? table.CreateAligned(type, false, alignment) : table.Create(type, false);
+        if (failure == WholeDiskFailure.UnknownType)
+        {
+            Assert.Throws<ArgumentException>(() => Create());
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => Create());
+        }
+
+        Assert.Equal(writes, disk.Writes);
+        Assert.Equal(partitions, Describe(table));
+        Assert.Equal(partitions, Describe(new GuidPartitionTable(disk, geometry)));
+
+        if (failure == WholeDiskFailure.OneFreeEntry)
+        {
+            table.Create(1024 * 1024, WellKnownPartitionType.LinuxLvm, false);
+            Assert.Equal(count + 1, new GuidPartitionTable(disk, geometry).Count);
+        }
+        else
+        {
+            var index = table.Create(WellKnownPartitionType.WindowsNtfs, false);
+            var reopened = new GuidPartitionTable(disk, geometry);
+            Assert.Equal(2, reopened.Count);
+            Assert.Equal(GuidPartitionTypes.MicrosoftReserved, reopened[0].GuidType);
+            Assert.Equal(reopened.LastUsableSector, reopened[index].LastSector);
+        }
+    }
+
+    /// <summary>
+    /// Both aligned creation methods refuse a zero or negative alignment before changing anything. The disk is 1 GiB,
+    /// so the whole-disk method would plan a Microsoft Reserved partition first.
+    /// </summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(-512, false)]
+    [InlineData(0, true)]
+    [InlineData(-512, true)]
+    public void AlignmentMustBePositive(int alignment, bool wholeDisk)
+    {
+        const long Capacity = 1L << 30;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var disk = new WriteCounter(new SparseMemoryStream());
+        disk.SetLength(Capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+        var writes = disk.Writes;
+
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => wholeDisk
+            ? table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, alignment)
+            : table.CreateAligned(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false, alignment));
+        Assert.Equal("alignment", error.ParamName);
+        Assert.Equal(writes, disk.Writes);
+        Assert.Empty(Describe(table));
+        Assert.Empty(Describe(new GuidPartitionTable(disk, geometry)));
+
+        var index = wholeDisk
+            ? table.CreateAligned(WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024)
+            : table.CreateAligned(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false, 1024 * 1024);
+        Assert.Equal(0, table[index].FirstSector % 2048);
+        Assert.Equal(wholeDisk ? 2 : 1, new GuidPartitionTable(disk, geometry).Count);
+    }
+
+    /// <summary>
+    /// A disk the stream can't write to is refused before the table changes: creating a partition fails, and the table
+    /// in memory still lists what the disk holds.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamThatCantBeWrittenLeavesTheTableUnchanged(bool wholeDisk)
+    {
+        const long Capacity = 16 * 1024 * 1024;
+        var geometry = Geometry.FromCapacity(Capacity, 512);
+        var ms = PatternDisk(Capacity);
+        GuidPartitionTable.Initialize(ms, geometry);
+        var readOnly = new MemoryStream(ms.ToArray(), writable: false);
+        var table = new GuidPartitionTable(readOnly, geometry);
+
+        Assert.Throws<NotSupportedException>(() => wholeDisk
+            ? table.Create(WellKnownPartitionType.WindowsNtfs, false)
+            : table.Create(1024 * 1024, WellKnownPartitionType.WindowsNtfs, false));
+        Assert.Empty(Describe(table));
+    }
+
+    /// <summary>How a disk's BIOS geometry is chosen for <see cref="TheReservedPartitionFollowsTheDiskNotItsGeometry"/>.</summary>
+    public enum ReservedPartitionDisk
+    {
+        /// <summary>1 GiB, with the geometry of a 16 MiB disk: a 32 MiB reserved partition.</summary>
+        LargerThanItsGeometry,
+
+        /// <summary>20 GiB, with the LBA-assisted geometry DiscUtils reports for it (7.8 GiB): 128 MiB.</summary>
+        OverSixteenGiBWithAGeometryUnder,
+
+        /// <summary>600 MiB, with the geometry of a 20 GiB disk: 32 MiB.</summary>
+        SmallerThanItsGeometry,
+
+        /// <summary>
+        /// 400 MiB, with the geometry of a 1 GiB disk: none, as before (a disk of 512 MiB or less can't have more than
+        /// 512 MiB free).
+        /// </summary>
+        TooSmall,
+    }
+
+    /// <summary>
+    /// The Microsoft Reserved partition a whole-disk partition gets first follows the disk's size, not its BIOS
+    /// geometry: none up to 512 MiB, 32 MiB under 16 GiB, 128 MiB from 16 GiB.
+    /// </summary>
+    [Theory]
+    [InlineData(ReservedPartitionDisk.LargerThanItsGeometry)]
+    [InlineData(ReservedPartitionDisk.OverSixteenGiBWithAGeometryUnder)]
+    [InlineData(ReservedPartitionDisk.SmallerThanItsGeometry)]
+    [InlineData(ReservedPartitionDisk.TooSmall)]
+    public void TheReservedPartitionFollowsTheDiskNotItsGeometry(ReservedPartitionDisk kind)
+    {
+        const long MiB = 1024 * 1024;
+        var (capacity, geometry, reservedMiB) = kind switch
+        {
+            ReservedPartitionDisk.LargerThanItsGeometry => (1024 * MiB, Geometry.FromCapacity(16 * MiB, 512), 32),
+            ReservedPartitionDisk.OverSixteenGiBWithAGeometryUnder => (20 * 1024 * MiB, Geometry.LbaAssistedBiosGeometry(20 * 1024 * MiB, 512), 128),
+            ReservedPartitionDisk.SmallerThanItsGeometry => (600 * MiB, Geometry.FromCapacity(20 * 1024 * MiB, 512), 32),
+            _ => (400 * MiB, Geometry.FromCapacity(1024 * MiB, 512), 0),
+        };
+        var disk = new SparseMemoryStream();
+        disk.SetLength(capacity);
+        var table = GuidPartitionTable.Initialize(disk, geometry);
+
+        var index = table.Create(WellKnownPartitionType.WindowsNtfs, false);
+
+        var reopened = new GuidPartitionTable(disk, geometry);
+        if (reservedMiB == 0)
+        {
+            Assert.Equal(1, reopened.Count);
+            Assert.Equal(reopened.FirstUsableSector, reopened[index].FirstSector);
+        }
+        else
+        {
+            Assert.Equal(2, reopened.Count);
+            Assert.Equal(GuidPartitionTypes.MicrosoftReserved, reopened[0].GuidType);
+            Assert.Equal(reservedMiB * MiB, reopened[0].SectorCount * 512);
+            Assert.Equal(reopened[0].LastSector + 1, reopened[index].FirstSector);
+        }
+
+        Assert.Equal(reopened.LastUsableSector, reopened[index].LastSector);
     }
 
     /// <summary>
@@ -1769,6 +2393,50 @@ public class GuidPartitionTableTest
         return regions.ToArray();
     }
 
+    /// <summary>The partitions of a table as text, to compare tables (types, ranges and names).</summary>
+    private static List<string> Describe(GuidPartitionTable table) =>
+        table.Partitions.OfType<GuidPartitionInfo>()
+            .Select(p => $"{p.GuidType} {p.FirstSector}-{p.LastSector} {p.Name}")
+            .ToList();
+
+    /// <summary>A stream over another that counts the writes made through it, for sparse disks too big for memory.</summary>
+    private sealed class WriteCounter(Stream inner) : Stream
+    {
+        public int Writes { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => true;
+
+        public override bool CanWrite => true;
+
+        public override long Length => inner.Length;
+
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value)
+        {
+            Writes++;
+            inner.SetLength(value);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Writes++;
+            inner.Write(buffer, offset, count);
+        }
+    }
+
     /// <summary>
     /// A memory stream that records the position of every write. On .NET, a span write to a type derived from
     /// MemoryStream goes through Write(byte[], int, int), so overriding that sees every write once on every framework.
@@ -1853,6 +2521,24 @@ public class GuidPartitionTableTest
             var arrayBytes = (int)(header.PartitionEntryCount * header.PartitionEntrySize);
             header.EntriesCrc = ArrayCrc(disk, header.PartitionEntriesLba, sectorSize, arrayBytes);
             header.WriteTo(disk.AsSpan((int)(lba * sectorSize), sectorSize));
+        }
+    }
+
+    /// <summary>Asserts that every partition lies in the usable range and shares no LBA with another.</summary>
+    private static void AssertPartitionsApart(GuidPartitionTable table)
+    {
+        var partitions = table.Partitions;
+        for (var i = 0; i < partitions.Count; i++)
+        {
+            Assert.InRange(partitions[i].FirstSector, table.FirstUsableSector, partitions[i].LastSector);
+            Assert.InRange(partitions[i].LastSector, partitions[i].FirstSector, table.LastUsableSector);
+            for (var j = i + 1; j < partitions.Count; j++)
+            {
+                Assert.True(
+                    partitions[i].LastSector < partitions[j].FirstSector
+                    || partitions[j].LastSector < partitions[i].FirstSector,
+                    $"Partitions {i} and {j} overlap");
+            }
         }
     }
 
