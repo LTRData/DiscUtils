@@ -12,7 +12,8 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Include all library projects, not just the transitive closure of a meta-package. -->
-    <ValidationLibrary Include="../../Library/*/*.csproj" />
+    <ValidationLibrary Include="../../Library/*/*.csproj" Condition="'$(IncludeInvalidIlProbe)' != 'true'" />
+    <!-- The opt-in historical probe is published alone, never with the ordinary library set. -->
     <ValidationLibrary Include="../NativeAotValidationProbe/NativeAotValidationProbe.csproj"
                        Condition="'$(IncludeInvalidIlProbe)' == 'true'" />
     <ProjectReference Include="@(ValidationLibrary)" />

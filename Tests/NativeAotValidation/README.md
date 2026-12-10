@@ -15,6 +15,10 @@ From the repository root, use a fresh results directory for each run:
 ```sh
 bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/il-net10
 bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/il-net11
+
+# Independent checks (the default above runs both):
+bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/aot-net10 --native-aot
+bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/verify-net11 --ilverify
 ```
 
 The current workflow uses the newest installed SDK for both target frameworks,
@@ -38,7 +42,7 @@ conditional implementation nor all platforms can be guaranteed by rooting.
 ILVerify is complementary, and unverifiable unsafe code or verifier defects
 are not necessarily invalid runtime IL.
 
-Both stages run even if an earlier stage reports findings. Full output, a
+In the default combined mode both stages run even if an earlier stage reports findings. Independent modes execute only the selected stage. Full output, a
 project inventory, per-assembly verifier logs, native diagnostic excerpts and
 a summary are preserved. The temporary published binaries and tool installation
 are removed. The script returns nonzero for tool failures, verification findings,
@@ -52,24 +56,42 @@ itself succeeds. Existing findings are intentionally not suppressed.
 bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/il-probe --probe
 ```
 
-This opt-in run references and roots a separate library containing the
-minimal Roslyn #86722 reproduction; nothing calls its generated PrintMembers.
-The expected result on an affected compiler is a nonzero exit and a specific
-ILC diagnostic naming the probe's PrintMembers in native-findings.log.
-The summary explicitly reports whether that diagnostic was observed.
-If the compiler is fixed, the probe may no longer be valid as a negative
-control; reassess it rather than silently accepting missing coverage.
-The probe is never compiled into or distributed with the production libraries.
+The historical probe mode publishes only a separate library containing the
+minimal Roslyn #86722 reproduction through the same rooting mechanism. Nothing
+calls its generated PrintMembers. It succeeds only if native publication and
+launch succeed and ILC reports the expected invalid PrintMembers diagnostic;
+other diagnostics or tool failures still fail. It is not a production library
+and is not included in ordinary validation or the solution.
+
+[Roslyn PR #86779](https://github.com/dotnet/roslyn/pull/86779) proposes rejecting
+this source with CS9404 during compilation. The change depends on the selected
+C# compiler, not the target framework. Once an SDK containing the fix is
+identified, restrict this historical probe to affected compiler/toolset versions
+and document the threshold; do not guess a release cutoff. If CS9404 occurs
+before that adjustment, the probe fails explicitly with a message that the ILC
+negative control was not exercised. Keep the original source for historical
+reproduction with an affected compiler. Normal library validation never
+compiles it.
 
 ## CI and follow-up
 
-The independent workflow runs weekly, on manual dispatch, and for changes to
-the validation harness itself. It does not need the external disk fixtures
-or Git LFS downloads. It runs both modern TFMs sequentially on Ubuntu x64,
-retaining logs even on failure. Manual dispatch is available after the
-workflow definition reaches the default branch. The first runs establish
-resource costs and a baseline; investigate findings individually in separate
-PRs before considering a required check or broader runner matrix.
+- [NativeAOT](../../.github/workflows/native-aot-validation.yml): every PR and
+  default-branch push, weekly and manual. Both modern TFMs run on Ubuntu x64.
+  Warnings and invalid-IL diagnostics fail this independent check; it remains
+  non-required until the known iSCSI warnings in #121 are resolved. No
+  allowlist or warning suppression is introduced.
+- [ILVerify](../../.github/workflows/il-validation.yml): weekly, manual and
+  PR changes to the harness. A separate non-required check reports all
+  diagnostics and tool failures with a nonzero result. Investigate and
+  classify the baseline in #123 before adopting a regression gate.
+- The historical probe is an independent job for harness-changing PRs or
+  explicit manual opt-in, not part of ordinary NativeAOT or ILVerify runs.
+
+No disk fixtures or Git LFS downloads are needed. Both modern framework
+stages run even when the first reports findings. Full logs and summaries are
+uploaded for seven days; manual dispatch is available after the workflows
+reach the default branch. Distinguish tool failures from diagnostic findings;
+do not claim a green functional test run establishes AOT or IL validity.
 
 Official references:
 [Native AOT](https://learn.microsoft.com/dotnet/core/deploying/native-aot/),

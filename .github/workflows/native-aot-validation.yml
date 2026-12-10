@@ -1,0 +1,68 @@
+name: Whole-library NativeAOT validation
+
+on:
+  pull_request:
+  push:
+    branches:
+      - LTRData.DiscUtils-initial
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_NOLOGO: true
+
+jobs:
+  native-aot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+          lfs: false
+          persist-credentials: false
+      - run: git fetch --tags
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Install NativeAOT prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+      - name: Validate net10.0
+        id: net10
+        timeout-minutes: 25
+        run: bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/NativeAotValidation/net10.0 --native-aot
+      - name: Validate net11.0
+        if: ${{ !cancelled() && (steps.net10.outcome == 'success' || steps.net10.outcome == 'failure') }}
+        timeout-minutes: 25
+        run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/NativeAotValidation/net11.0 --native-aot
+      - name: Summarize validation
+        if: ${{ !cancelled() }}
+        run: |
+          for summary in TestResults/NativeAotValidation/*/summary.txt; do
+            if [[ -f "$summary" ]]; then
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: Upload diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-aot-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/NativeAotValidation/
+          if-no-files-found: warn
+          retention-days: 7
