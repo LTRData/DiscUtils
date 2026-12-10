@@ -44,6 +44,21 @@ Check runner assignment and step timestamps before retrying. A macOS job with no
 
 In **Actions → CI macOS → Run workflow**, select a standard ARM64 (`macos-15`, `macos-26`) or Intel (`macos-15-intel`, `macos-26-intel`) image. Automatic jobs use `macos-15`. Treat each architecture as separate evidence. Manual dispatch becomes available once the workflow definition exists on the default branch.
 
+### Whole-library NativeAOT and ILVerify validation
+
+The independent [NativeAOT workflow](.github/workflows/native-aot-validation.yml)
+roots all library projects and publishes a minimal application on net10.0 and
+net11.0. It runs on PRs, default-branch pushes, weekly and on demand. The
+[ILVerify workflow](.github/workflows/il-validation.yml) separately verifies
+untrimmed implementation assemblies weekly, on demand and for changes to the
+harness. Both preserve diagnostic logs and fail on findings or tool errors;
+neither is a required merge check initially. The known iSCSI trimming
+warnings are tracked in #121 and ILVerify classification in #123. Do not
+suppress diagnostics merely to obtain a green check. A historical compiler
+probe is isolated from ordinary publication. See the [validation harness
+README](Tests/NativeAotValidation/README.md) for local commands, scope and
+compiler-version considerations.
+
 ### External reference fixtures
 
 Large independently generated storage fixtures are maintained separately in [LTRData/Test-Fixtures](https://github.com/LTRData/Test-Fixtures). For the existing NTFS fixture tests, point `DISCUTILS_DATASET` at the directory containing the provider folders (for example `/path/to/Test-Fixtures/dataset`). Check the current test resolver for additional supported forms and provider-specific options. Do not assume CI has this dataset.

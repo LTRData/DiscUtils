@@ -1,0 +1,117 @@
+name: Whole-library ILVerify validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: Also exercise the isolated historical Roslyn negative control
+        type: boolean
+        default: false
+  schedule:
+    - cron: '41 3 * * 1'
+  # Advisory diagnostic work; do not run the full verifier on every library PR yet.
+  pull_request:
+    paths:
+      - '.github/workflows/il-validation.yml'
+      - '.github/workflows/native-aot-validation.yml'
+      - 'Tests/NativeAotValidation/**'
+      - 'Tests/NativeAotValidationProbe/**'
+      - 'tools/Invoke-IlValidation.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_NOLOGO: true
+
+jobs:
+  ilverify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+          lfs: false
+          persist-credentials: false
+      - run: git fetch --tags
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Validate net10.0
+        id: net10
+        timeout-minutes: 25
+        run: bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/ILVerify/net10.0 --ilverify
+      - name: Validate net11.0
+        if: ${{ !cancelled() && (steps.net10.outcome == 'success' || steps.net10.outcome == 'failure') }}
+        timeout-minutes: 25
+        run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/ILVerify/net11.0 --ilverify
+      - name: Summarize validation
+        if: ${{ !cancelled() }}
+        run: |
+          for summary in TestResults/ILVerify/*/summary.txt; do
+            if [[ -f "$summary" ]]; then
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: Upload diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ilverify-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/ILVerify/
+          if-no-files-found: warn
+          retention-days: 7
+
+  historical-probe:
+    # Validate harness changes, or explicitly opt in on manual dispatch.
+    # This currently uses an affected SDK. Revisit eligibility when the Roslyn fix ships.
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.probe) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+          lfs: false
+          persist-credentials: false
+      - run: git fetch --tags
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Install NativeAOT prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+      - name: Verify the historical invalid-IL negative control
+        timeout-minutes: 20
+        run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/HistoricalProbe/net11.0 --probe
+      - name: Summarize validation
+        if: ${{ !cancelled() }}
+        run: |
+          for summary in TestResults/HistoricalProbe/*/summary.txt; do
+            if [[ -f "$summary" ]]; then
+              echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: Upload diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: historical-il-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/HistoricalProbe/
+          if-no-files-found: warn
+          retention-days: 7
