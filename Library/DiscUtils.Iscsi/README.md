@@ -20,7 +20,9 @@ dotnet add package LTRData.DiscUtils.Iscsi
 
 ## Usage notes
 
-Initiator and Session provide explicit connections and LUN access. The package also supplies an iscsi transport for generic disk opening. This is a client library, not an iSCSI server or an operating-system initiator driver. Registration is AOT-compatible; protocol-key reflection elsewhere in iSCSI is outside that guarantee.
+Initiator and Session provide explicit connections and LUN access. The package also supplies an iscsi transport for generic disk opening. This is a client library, not an iSCSI server or an operating-system initiator driver.
+
+The built-in login keys retain their iSCSI wire names with trimming and Native AOT. Target discovery, normal login and digest negotiation have been tested on Linux x64 with .NET 10 and 11. The initiator negotiates only `None` for header and data digests.
 
 ### Write-cache synchronization
 

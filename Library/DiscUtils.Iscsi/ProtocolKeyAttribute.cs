@@ -357,11 +357,43 @@ internal sealed class ProtocolKeyAttribute : Attribute
         _ => throw new NotSupportedException($"Result function {Result}"),
     };
 
+    // PropertyInfo.PropertyType doesn't preserve enum fields, nor does it identify a nullable
+    // argument to the trimmer. Reflect once on the concrete key types and share their wire names.
+    private static readonly (object Value, string Name)[] DigestValues = ReadEnumValues(typeof(Digest).GetFields());
+    private static readonly (object Value, string Name)[] SessionTypeValues = ReadEnumValues(typeof(SessionType).GetFields());
+
+    private static (object Value, string Name)[] ReadEnumValues(FieldInfo[] fields) =>
+        fields.Where(field => field.IsLiteral)
+              .Select(field => (field.GetValue(null), field.GetCustomAttribute<ProtocolKeyValueAttribute>().Name))
+              .ToArray();
+
+    private static (object Value, string Name)[] GetEnumValues(Type valueType)
+    {
+        var enumType = Nullable.GetUnderlyingType(valueType) ?? valueType;
+        if (enumType == typeof(Digest))
+        {
+            return DigestValues;
+        }
+
+        if (enumType == typeof(SessionType))
+        {
+            return SessionTypeValues;
+        }
+
+        if (enumType.IsEnum)
+        {
+            // An enum without protocol mappings has no matching wire value.
+            return [];
+        }
+
+        throw new NotSupportedException($"Unknown property type: {valueType}");
+    }
+
     internal static string GetValueAsString(object value, Type valueType)
     {
         if (value == null)
         {
-            return "NotUnderstood";
+            return NotUnderstoodValue;
         }
 
         if (valueType == typeof(bool) || valueType == typeof(bool?))
@@ -379,34 +411,20 @@ internal sealed class ProtocolKeyAttribute : Attribute
             return ((int)value).ToString(CultureInfo.InvariantCulture);
         }
 
-        if (valueType.IsEnum
-            || (valueType.IsGenericType && valueType.GetGenericTypeDefinition() == typeof(Nullable<>) && valueType.GetGenericArguments()[0].IsEnum))
+        foreach (var (literal, name) in GetEnumValues(valueType))
         {
-            var infos = valueType.IsEnum ? valueType.GetFields()
-                : valueType.GetGenericArguments()[0].GetFields();
-
-            foreach (var info in infos)
+            if (literal.Equals(value))
             {
-                if (info.IsLiteral)
-                {
-                    var literalValue = info.GetValue(null);
-                    if (literalValue.Equals(value))
-                    {
-                        var attr = info.GetCustomAttribute<ProtocolKeyValueAttribute>();
-                        return attr.Name;
-                    }
-                }
+                return name;
             }
-
-            throw new NotImplementedException();
         }
 
-        throw new NotSupportedException($"Unknown property type: {valueType}");
+        throw new NotImplementedException();
     }
 
     internal static object GetValueAsObject(string value, Type valueType)
     {
-        if (value == "NotUnderstood")
+        if (value == NotUnderstoodValue)
         {
             return null;
         }
@@ -426,52 +444,30 @@ internal sealed class ProtocolKeyAttribute : Attribute
             return int.Parse(value, CultureInfo.InvariantCulture);
         }
 
-        if (valueType.IsEnum
-            || (valueType.IsGenericType && valueType.GetGenericTypeDefinition() == typeof(Nullable<>) && valueType.GetGenericArguments()[0].IsEnum))
+        var mappings = GetEnumValues(valueType);
+        var candidates = value.Split(',');
+
+        // Only direct conversion of Digest prefers None. Digest? uses the first exact match,
+        // and negotiated lists are filtered independently by ConsumeList.
+        if (valueType == typeof(Digest)
+            && candidates.Any(candidate => candidate.Trim().Equals("None", StringComparison.OrdinalIgnoreCase)))
         {
-            // Handle comma-separated values (e.g., "CRC32C,None")
-            var valuesToTry = value.Split(',');
-
-            var infos = valueType.IsEnum ? valueType.GetFields()
-                : valueType.GetGenericArguments()[0].GetFields();
-
-            // Special case for Digest: prefer "None" if available to avoid CRC32C complexity
-            if (valueType.Name == "Digest" && valuesToTry.Any(v => v.Trim().Equals("None", StringComparison.OrdinalIgnoreCase)))
-            {
-                foreach (var info in infos)
-                {
-                    if (info.IsLiteral)
-                    {
-                        var attr = info.GetCustomAttribute<ProtocolKeyValueAttribute>();
-                        if (attr != null && attr.Name.Equals("None", StringComparison.OrdinalIgnoreCase))
-                        {
-                            return info.GetValue(null);
-                        }
-                    }
-                }
-            }
-
-            // Try each value in the comma-separated list
-            foreach (var valueToTry in valuesToTry)
-            {
-                var trimmedValue = valueToTry.Trim();
-                foreach (var info in infos)
-                {
-                    if (info.IsLiteral)
-                    {
-                        var attr = info.GetCustomAttribute<ProtocolKeyValueAttribute>();
-                        if (attr != null && attr.Name == trimmedValue)
-                        {
-                            return info.GetValue(null);
-                        }
-                    }
-                }
-            }
-
-            throw new NotImplementedException($"Could not find enum value '{value}' in type {valueType.Name}");
+            return Digest.None;
         }
 
-        throw new NotSupportedException($"Unknown property type: {valueType}");
+        foreach (var candidate in candidates)
+        {
+            var trimmed = candidate.Trim();
+            foreach (var (literal, name) in mappings)
+            {
+                if (name == trimmed)
+                {
+                    return literal;
+                }
+            }
+        }
+
+        throw new NotImplementedException($"Could not find enum value '{value}' in type {valueType.Name}");
     }
 
     internal bool ShouldTransmit(object currentValue, Type valueType, KeyUsagePhase phase, bool discoverySession)
