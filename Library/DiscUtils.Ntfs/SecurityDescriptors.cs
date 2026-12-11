@@ -120,7 +120,10 @@ internal sealed class SecurityDescriptors : IDiagnosticTraceable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(allocated);
+            if (allocated is not null)
+            {
+                ArrayPool<byte>.Shared.Return(allocated);
+            }
         }
     }
 
