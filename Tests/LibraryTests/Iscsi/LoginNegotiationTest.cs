@@ -91,6 +91,11 @@ public sealed class LoginNegotiationTest : IDisposable
                 ["DataDigest"] = "None",
             };
             Assert.Equal(expected, target.InitiatorAnswers);
+            Assert.Equal("Normal", target.SecurityKeys["SessionType"]);
+            Assert.DoesNotContain("HeaderDigest", target.InitiatorKeys.Keys);
+            Assert.DoesNotContain("DataDigest", target.InitiatorKeys.Keys);
+            Assert.Equal(Digest.None, session.ActiveConnection.HeaderDigest);
+            Assert.Equal(Digest.None, session.ActiveConnection.DataDigest);
 
             // The immediate data of a 64 KiB write is now 16 KiB (FakeTarget.ReadCommand checks FirstBurstLength).
             var data = ConnectionTransferTest.Pattern(64 * 1024);

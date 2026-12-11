@@ -196,6 +196,9 @@ internal sealed class FakeTarget : IDisposable
     /// <summary>The settings of the last <see cref="Login"/>.</summary>
     public FakeTargetSettings Settings { get; private set; } = new();
 
+    /// <summary>The keys of the initiator's first Login Request in the security stage.</summary>
+    public IReadOnlyDictionary<string, string> SecurityKeys { get; private set; } = new Dictionary<string, string>();
+
     /// <summary>The keys of the initiator's first Login Request in the operational stage.</summary>
     public IReadOnlyDictionary<string, string> InitiatorKeys { get; private set; } = new Dictionary<string, string>();
 
@@ -247,7 +250,8 @@ internal sealed class FakeTarget : IDisposable
             _stream.WriteTimeout = (int)TestTimeout.TotalMilliseconds;
 
             // Security stage -> operational stage
-            var request = ReadPdu();
+            var request = ReadPdu(out var securityText);
+            SecurityKeys = ParseKeys(securityText);
             Send(LoginResponse(request, flags: 0x81, text: "AuthMethod=None\0"));
 
             // Operational stage -> Full Feature Phase
