@@ -30,6 +30,31 @@ namespace LibraryTests.Iscsi;
 
 public sealed class ProtocolKeyConversionTest
 {
+    // New enum key types must be visible to the trimmer as well as carrying the wire attributes.
+    [Theory]
+    [InlineData(typeof(Session))]
+    [InlineData(typeof(Connection))]
+    public void EveryDeclaredEnumKeyUsesItsFieldMappings(Type owner)
+    {
+        foreach (var property in owner.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            var type = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+            if (!type.IsEnum || !property.IsDefined(typeof(ProtocolKeyAttribute), false))
+            {
+                continue;
+            }
+
+            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                var mapping = field.GetCustomAttribute<ProtocolKeyValueAttribute>();
+                Assert.NotNull(mapping);
+                var value = field.GetValue(null);
+                Assert.Equal(mapping.Name, ProtocolKeyAttribute.GetValueAsString(value, property.PropertyType));
+                Assert.Equal(value, ProtocolKeyAttribute.GetValueAsObject(mapping.Name, property.PropertyType));
+            }
+        }
+    }
+
     // Wire spellings from RFC 7143 sections 13.1 and 13.21, independent of the enum member names.
     [Theory]
     [InlineData(typeof(Digest), Digest.None, "None")]
