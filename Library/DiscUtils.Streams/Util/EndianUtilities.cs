@@ -200,12 +200,20 @@ public static class EndianUtilities
         return ToUInt32LittleEndian(buffer);
     }
 
+    /// <summary>
+    /// Asynchronously reads exactly four bytes as an unsigned little-endian 32-bit integer.
+    /// </summary>
+    /// <param name="stream">The stream to read from.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation.</param>
+    /// <returns>The decoded integer.</returns>
+    /// <exception cref="EndOfStreamException">The stream ends before all four bytes are read.</exception>
+    /// <exception cref="OperationCanceledException">The read was canceled.</exception>
     public static async ValueTask<uint> ReadUInt32LittleEndianAsync(Stream stream, CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(sizeof(uint));
         try
         {
-            await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, sizeof(uint)), cancellationToken).ConfigureAwait(false);
             return ToUInt32LittleEndian(buffer);
         }
         finally
@@ -246,12 +254,20 @@ public static class EndianUtilities
         return ToInt32LittleEndian(buffer);
     }
 
+    /// <summary>
+    /// Asynchronously reads exactly four bytes as a signed little-endian 32-bit integer.
+    /// </summary>
+    /// <param name="stream">The stream to read from.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation.</param>
+    /// <returns>The decoded integer.</returns>
+    /// <exception cref="EndOfStreamException">The stream ends before all four bytes are read.</exception>
+    /// <exception cref="OperationCanceledException">The read was canceled.</exception>
     public static async ValueTask<int> ReadInt32LittleEndianAsync(Stream stream, CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(sizeof(int));
         try
         {
-            await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, sizeof(int)), cancellationToken).ConfigureAwait(false);
             return ToInt32LittleEndian(buffer);
         }
         finally
