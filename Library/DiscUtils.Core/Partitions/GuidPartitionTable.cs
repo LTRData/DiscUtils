@@ -338,10 +338,15 @@ public sealed class GuidPartitionTable : PartitionTable
     /// Deletes a partition at a given index.
     /// </summary>
     /// <param name="index">The index of the partition.</param>
+    /// <exception cref="IOException">
+    /// The table layout cannot be written safely, or the index does not identify a partition.
+    /// </exception>
+    /// <exception cref="NotSupportedException">The backing stream does not support writing.</exception>
     public override void Delete(int index)
     {
         ThrowIfUnsafeToWrite();
         var offset = GetPartitionOffset(index);
+        ThrowIfDiskReadOnly();
         Array.Clear(_entryBuffer, offset, _primaryHeader.PartitionEntrySize);
         Write();
     }
@@ -814,10 +819,7 @@ public sealed class GuidPartitionTable : PartitionTable
     /// </summary>
     private void AddEntries(IReadOnlyList<GptEntry> entries)
     {
-        if (!_diskData.CanWrite)
-        {
-            throw new NotSupportedException("The disk can't be written to");
-        }
+        ThrowIfDiskReadOnly();
 
         var buffer = (byte[])_entryBuffer.Clone();
         foreach (var entry in entries)
@@ -1059,5 +1061,13 @@ public sealed class GuidPartitionTable : PartitionTable
         }
 
         throw new IOException("No free partition entries available");
+    }
+
+    private void ThrowIfDiskReadOnly()
+    {
+        if (!_diskData.CanWrite)
+        {
+            throw new NotSupportedException("The disk can't be written to");
+        }
     }
 }
