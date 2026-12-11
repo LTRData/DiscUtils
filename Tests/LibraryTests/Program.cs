@@ -25,6 +25,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using LibraryTests.Compression;
 using LibraryTests.Helpers;
 
 namespace LibraryTests;
@@ -123,6 +124,7 @@ public static class Program
     private static IsolatedScenarioGroup? FindGroup(string name) => name switch
     {
         ChildProcessRunnerScenarios.GroupName => ChildProcessRunnerScenarios.Group,
+        SizedDeflateStreamScenarios.GroupName => SizedDeflateStreamScenarios.Group,
         _ => null,
     };
 }
