@@ -12,6 +12,11 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <PropertyGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net5.0'))">
+    <!-- Program.cs supplies the entry point, which runs isolated scenarios in a child process. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
+  </PropertyGroup>
+
   <PropertyGroup>
 	<!--<DefineConstants>$(DefineConstants);LONG_RUNNING_TESTS</DefineConstants>-->
   </PropertyGroup>

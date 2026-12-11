@@ -49,17 +49,20 @@ internal sealed class FastEncodingTable
     private static readonly ConcurrentDictionary<Encoding, (ImmutableDictionary<char, byte> mapUpperCharToByte, ImmutableArray<char> mapByteToChar)> _mappingCache = new();
 #endif
 
-#if !NETFRAMEWORK
-    static FastEncodingTable()
-    {
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-    }
-#endif
-
     /// <summary>
     /// Gets the default encoding table for the IBM PC code page 437.
     /// </summary>
+#if NETFRAMEWORK
     public static readonly FastEncodingTable Default = new(Encoding.GetEncoding(437));
+#else
+    public static readonly FastEncodingTable Default;
+
+    static FastEncodingTable()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        Default = new(Encoding.GetEncoding(437));
+    }
+#endif
 
     /// <summary>
     /// Used to replace characters that cannot be encoded.
