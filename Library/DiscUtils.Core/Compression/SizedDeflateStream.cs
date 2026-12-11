@@ -20,7 +20,7 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
-using LTRData.Extensions.Async;
+using DiscUtils.Streams.Compatibility;
 using System;
 using System.IO;
 using System.IO.Compression;
@@ -29,68 +29,135 @@ using System.Threading.Tasks;
 
 namespace DiscUtils.Compression;
 
-internal class SizedDeflateStream : DeflateStream
+/// <summary>
+/// A DEFLATE stream with a fixed advertised length that tracks the number of bytes it has delivered.
+/// </summary>
+/// <remarks>
+/// <para>The advertised <see cref="Length"/> lets callers concatenate independently compressed members
+/// (for example HFS+ compressed resource fork blocks). The final member can produce fewer bytes than
+/// its advertised length. <see cref="Position"/> is the number of decompressed bytes delivered so far.</para>
+/// <para>This type wraps, rather than derives from, <see cref="DeflateStream"/>. <see cref="DeflateStream"/>
+/// routes span, memory and asynchronous reads on derived types through the base <see cref="Stream"/>
+/// adapters, which call back into the derived array and Begin/End overloads. Overriding those overloads
+/// therefore either re-entered the same operation indefinitely or counted delivered bytes more than once.
+/// The wrapped instance is exactly a <see cref="DeflateStream"/>, so its overloads never re-enter this type.</para>
+/// </remarks>
+internal sealed class SizedDeflateStream : CompatibilityStream
 {
+    private readonly DeflateStream _deflateStream;
     private readonly int _length;
-    private int _position;
+    private long _position;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SizedDeflateStream"/> class.
+    /// </summary>
+    /// <param name="stream">The stream containing the raw DEFLATE data.</param>
+    /// <param name="mode">Whether to compress or decompress.</param>
+    /// <param name="leaveOpen"><c>true</c> to leave <paramref name="stream"/> open when this instance is disposed.</param>
+    /// <param name="length">The advertised length of the decompressed data.</param>
     public SizedDeflateStream(Stream stream, CompressionMode mode, bool leaveOpen, int length)
-        : base(stream, mode, leaveOpen)
     {
+        _deflateStream = new DeflateStream(stream, mode, leaveOpen);
         _length = length;
     }
 
+    /// <inheritdoc/>
+    public override bool CanRead => _deflateStream.CanRead;
+
+    /// <inheritdoc/>
+    public override bool CanSeek => false;
+
+    /// <inheritdoc/>
+    public override bool CanWrite => _deflateStream.CanWrite;
+
+    /// <summary>
+    /// Gets the advertised length, which can exceed the number of bytes the member produces.
+    /// </summary>
     public override long Length => _length;
 
+    /// <summary>
+    /// Gets the number of decompressed bytes delivered so far.
+    /// </summary>
+    /// <remarks>Only assignment of the current position is supported.</remarks>
     public override long Position
     {
         get => _position;
         set
         {
-            if (value != Position)
+            if (value != _position)
             {
                 throw new NotImplementedException();
             }
         }
     }
 
-    public override int Read(byte[] array, int offset, int count)
+    /// <inheritdoc/>
+    public override int Read(byte[] buffer, int offset, int count)
     {
-        var read = base.Read(array, offset, count);
+        var read = _deflateStream.Read(buffer, offset, count);
         _position += read;
         return read;
     }
 
-    public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
-        ReadAsync(buffer, offset, count, CancellationToken.None).AsAsyncResult(callback, state);
-
-    public override int EndRead(IAsyncResult asyncResult) => ((Task<int>)asyncResult).GetAwaiter().GetResult();
-
-    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-    {
-#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
-        var read = await base.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
-#else
-        var read = await base.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
-#endif
-        _position += read;
-        return read;
-    }
-
-#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+    /// <inheritdoc/>
     public override int Read(Span<byte> buffer)
     {
-        var read = base.Read(buffer);
+        var read = _deflateStream.Read(buffer);
         _position += read;
         return read;
     }
 
+    /// <inheritdoc/>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        var read = await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var read = await _deflateStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         _position += read;
         return read;
     }
-#endif
 
+    /// <inheritdoc/>
+    public override void Write(byte[] buffer, int offset, int count)
+        => _deflateStream.Write(buffer, offset, count);
+
+    /// <inheritdoc/>
+    public override void Write(ReadOnlySpan<byte> buffer)
+        => _deflateStream.Write(buffer);
+
+    /// <inheritdoc/>
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        => _deflateStream.WriteAsync(buffer, cancellationToken);
+
+    /// <inheritdoc/>
+    public override void Flush()
+        => _deflateStream.Flush();
+
+    /// <inheritdoc/>
+    public override Task FlushAsync(CancellationToken cancellationToken)
+        => _deflateStream.FlushAsync(cancellationToken);
+
+    /// <inheritdoc/>
+    public override long Seek(long offset, SeekOrigin origin)
+        => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override void SetLength(long value)
+        => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        try
+        {
+            if (disposing)
+            {
+                _deflateStream.Dispose();
+            }
+        }
+        finally
+        {
+            base.Dispose(disposing);
+        }
+    }
 }
