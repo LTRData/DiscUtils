@@ -57,7 +57,6 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
     {
         _baseStream = baseStream;
         _header = header;
-        _blockDecompressor = GetDecompressor(fileFlags);
         _chunkSize = chunkSize;
 
         if (baseStream.Length > uint.MaxValue)
@@ -81,6 +80,9 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
         _offsetDelta = _baseStream.Position;
 
         _currentChunk = -1;
+
+        // Finish reading resource metadata before acquiring the decoder's pooled workspace.
+        _blockDecompressor = GetDecompressor(fileFlags);
     }
 
     private static IBlockDecompressor? GetDecompressor(FileFlags flags)
