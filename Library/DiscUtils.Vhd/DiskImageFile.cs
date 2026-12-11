@@ -390,13 +390,22 @@ public sealed class DiskImageFile : VirtualDiskLayer
     {
         var stream = fileLocator.Open(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
 
-        var fullPath = _fileLocator.GetFullPath(_fileName);
-        var relativePath = fileLocator.MakeRelativePath(_fileLocator, _fileName);
-        var lastWriteTime = _fileLocator.GetLastWriteTimeUtc(_fileName);
+        try
+        {
+            var fullPath = _fileLocator.GetFullPath(_fileName);
+            var relativePath = fileLocator.MakeRelativePath(_fileLocator, _fileName);
+            var lastWriteTime = _fileLocator.GetLastWriteTimeUtc(_fileName);
 
-        InitializeDifferencingInternal(stream, this, fullPath, relativePath, lastWriteTime);
+            InitializeDifferencingInternal(stream, this, fullPath, relativePath, lastWriteTime);
 
-        return new DiskImageFile(fileLocator, path, stream, Ownership.Dispose);
+            var result = new DiskImageFile(fileLocator, path, stream, Ownership.Dispose);
+            stream = null;
+            return result;
+        }
+        finally
+        {
+            stream?.Dispose();
+        }
     }
 
     internal MappedStream DoOpenContent(SparseStream parent, Ownership ownsParent)
@@ -598,7 +607,10 @@ public sealed class DiskImageFile : VirtualDiskLayer
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(batAlloc);
+            if (batAlloc is not null)
+            {
+                ArrayPool<byte>.Shared.Return(batAlloc);
+            }
         }
     }
 
