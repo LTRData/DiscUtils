@@ -21,9 +21,11 @@
 //
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using DiscUtils;
 using DiscUtils.Internal;
 using DiscUtils.Partitions;
@@ -2272,6 +2274,243 @@ public class GuidPartitionTableTest
         AssertSameBytes(damaged, bytes);
     }
 
+    [Theory]
+    [InlineData(512, 1)]
+    [InlineData(512, 2)]
+    [InlineData(4096, 1)]
+    [InlineData(4096, 2)]
+    public void ReadOnlyDeletePreservesTheTable(int sectorSize, int count)
+    {
+        var (image, expected) = BuildDeletionImage(sectorSize, count);
+        var before = (byte[])image.Clone();
+        using var backing = new MemoryStream(image, false);
+        using var disk = new WriteCounter(backing);
+        var geometry = Geometry.FromCapacity(image.Length, sectorSize);
+        PartitionTable table = new GuidPartitionTable(disk, geometry);
+        Assert.Equal(expected, PartitionEntries(table));
+
+        using var data = table[count - 1].Open();
+        var payload = before.AsSpan((int)expected[count - 1].First * sectorSize, sectorSize).ToArray();
+
+        // Layout and index errors historically take precedence over stream capability.
+        Assert.Equal($"No such partition: {count}", Assert.Throws<IOException>(() => table.Delete(count)).Message);
+        Assert.Equal("No such partition: -1", Assert.Throws<IOException>(() => table.Delete(-1)).Message);
+        Assert.Equal(expected, PartitionEntries(table));
+        Assert.Equal(0, disk.Writes);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Assert.Throws<NotSupportedException>(() => table.Create(sectorSize, WellKnownPartitionType.Linux, false));
+            Assert.Equal(expected, PartitionEntries(table));
+            Assert.Equal(0, disk.Writes);
+
+            Assert.Throws<NotSupportedException>(() => table.Delete(count - 1));
+            Assert.True(disk.Writes == 0,
+                $"Rejected deletion attempted {disk.Writes} writes and left {table.Count} of {count} entries.");
+            Assert.Equal(expected, PartitionEntries(table));
+            data.Position = 0;
+            Assert.Equal(payload, data.ReadExactly(sectorSize));
+            AssertSameBytes(before, image);
+
+            using var cold = new MemoryStream(image, false);
+            Assert.Equal(expected, PartitionEntries(new GuidPartitionTable(cold, geometry)));
+        }
+    }
+
+    [Theory]
+    [InlineData(512, true)]
+    [InlineData(4096, false)]
+    public void OpeningReadOnlyDoesNotRepairAnIndependentTable(int sectorSize, bool damagePrimary)
+    {
+        var (image, expected) = BuildDeletionImage(sectorSize, 2);
+        image[damagePrimary ? sectorSize : image.Length - sectorSize] ^= 0xFF;
+        var before = (byte[])image.Clone();
+        using var backing = new MemoryStream(image, false);
+        using var disk = new WriteCounter(backing);
+
+        var table = new GuidPartitionTable(disk, Geometry.FromCapacity(disk.Length, sectorSize));
+
+        Assert.Equal(expected, PartitionEntries(table));
+        Assert.Equal(0, disk.Writes);
+        AssertSameBytes(before, image);
+    }
+
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void UnsafeLayoutTakesPrecedenceOnReadOnlyDelete(int sectorSize)
+    {
+        var (image, expected) = BuildDeletionImage(sectorSize, 1, overlapMetadata: true);
+        var before = (byte[])image.Clone();
+        using var backing = new MemoryStream(image, false);
+        using var disk = new WriteCounter(backing);
+        var geometry = Geometry.FromCapacity(disk.Length, sectorSize);
+        var table = new GuidPartitionTable(disk, geometry);
+        using var data = table[0].Open();
+        var payload = before.AsSpan((int)expected[0].First * sectorSize, sectorSize).ToArray();
+
+        foreach (var index in new[] { 0, 1, -1 })
+        {
+            Assert.StartsWith("This GUID Partition Table can be read but not changed",
+                Assert.Throws<IOException>(() => table.Delete(index)).Message);
+        }
+
+        Assert.Throws<IOException>(() => table.Create(sectorSize, WellKnownPartitionType.Linux, false));
+        Assert.Equal(expected, PartitionEntries(table));
+        Assert.Equal(0, disk.Writes);
+        AssertSameBytes(before, image);
+        Assert.Equal(payload, data.ReadExactly(sectorSize));
+        using var cold = new MemoryStream(image, false);
+        Assert.Equal(expected, PartitionEntries(new GuidPartitionTable(cold, geometry)));
+    }
+
+    [Theory]
+    [InlineData(512)]
+    [InlineData(4096)]
+    public void WritableMutationOfAnIndependentTable(int sectorSize)
+    {
+        var (image, expected) = BuildDeletionImage(sectorSize, 2);
+        var geometry = Geometry.FromCapacity(image.Length, sectorSize);
+        var lastLba = (image.Length / sectorSize) - 1;
+        var backupArrayLba = lastLba - (EntryArrayBytes / sectorSize);
+        var mbr = image.AsSpan(0, sectorSize).ToArray();
+        var writePositions = new long[] { backupArrayLba * sectorSize, lastLba * sectorSize, 2 * sectorSize, sectorSize };
+        using var disk = new WriteLog();
+        disk.Write(image, 0, image.Length);
+        var table = new GuidPartitionTable(disk, geometry);
+
+        disk.Writes.Clear();
+        var added = table.Create(64, 64, expected[0].Type, 4, "Added");
+        Assert.Equal(1, added);
+        var created = Assert.IsType<GuidPartitionInfo>(table[added]);
+        Assert.NotEqual(Guid.Empty, created.Identity);
+        var afterCreate = new[]
+        {
+            expected[0],
+            new PartitionEntry(expected[0].Type, created.Identity, 64, 64, 4, "Added"),
+            expected[1],
+        };
+        CheckPublication(afterCreate);
+
+        disk.Writes.Clear();
+        table.Delete(2); // The third occupied entry is in slot 4, with unused slots in between.
+        CheckPublication(afterCreate.Take(2).ToArray());
+
+        // A writable stream's first write can still fail after the operation starts.
+        var committed = disk.ToArray();
+        using var failing = new FailingDisk(committed, 0);
+        var writable = new GuidPartitionTable(failing, geometry);
+        Assert.Equal("Simulated failure of a write", Assert.Throws<IOException>(() => writable.Delete(0)).Message);
+        AssertSameBytes(committed, failing.ToArray());
+        using var cold = new MemoryStream(failing.ToArray(), false);
+        Assert.Equal(afterCreate.Take(2).ToArray(), PartitionEntries(new GuidPartitionTable(cold, geometry)));
+
+        void CheckPublication(PartitionEntry[] entries)
+        {
+            Assert.Equal(writePositions, disk.Writes);
+            Assert.Equal(entries, PartitionEntries(table));
+            var bytes = disk.ToArray();
+            Assert.Equal(mbr, bytes.AsSpan(0, sectorSize).ToArray());
+            AssertMirroredHeaders(bytes, sectorSize, lastLba);
+            foreach (var (headerLba, arrayLba) in new[] { (1, 2), (lastLba, backupArrayLba) })
+            {
+                var header = bytes.AsSpan(headerLba * sectorSize, 92).ToArray();
+                var headerCrc = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(16));
+                Array.Clear(header, 16, 4);
+                Assert.Equal(headerCrc, ReferenceCrc32(header));
+                Assert.Equal((ulong)(2 + EntryArrayBytes / sectorSize), BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(40)));
+                Assert.Equal((ulong)(backupArrayLba - 1), BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(48)));
+                Assert.Equal(BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(88)),
+                    ReferenceCrc32(bytes.AsSpan(arrayLba * sectorSize, EntryArrayBytes)));
+            }
+
+            Assert.True(bytes.AsSpan(2 * sectorSize, EntryArrayBytes)
+                .SequenceEqual(bytes.AsSpan(backupArrayLba * sectorSize, EntryArrayBytes)));
+            using var reopened = new MemoryStream(bytes, false);
+            Assert.Equal(entries, PartitionEntries(new GuidPartitionTable(reopened, geometry)));
+        }
+    }
+
+    private readonly record struct PartitionEntry(Guid Type, Guid Identity, long First, long Last, long Attributes, string? Name);
+
+    private static PartitionEntry[] PartitionEntries(PartitionTable table) => table.Partitions.Cast<GuidPartitionInfo>()
+        .Select(p => new PartitionEntry(p.GuidType, p.Identity, p.FirstSector, p.LastSector, p.Attributes, p.Name))
+        .ToArray();
+
+    /// <summary>Encodes a compact GPT directly from the UEFI 2.11 section 5 layout, without DiscUtils writers.</summary>
+    private static (byte[] Image, PartitionEntry[] Entries) BuildDeletionImage(int sectorSize, int count, bool overlapMetadata = false)
+    {
+        const int LastLba = 127;
+        var arraySectors = EntryArrayBytes / sectorSize;
+        var backupArrayLba = LastLba - arraySectors;
+        var image = new byte[(LastLba + 1) * sectorSize];
+        image[448] = 2; // Protective record starts at CHS 0/0/2 and LBA 1.
+        image[450] = 0xEE;
+        image[451] = image[452] = 2; // Last LBA is CHS 0/2/2 with 63 sectors per track.
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(454), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(458), LastLba);
+        image[510] = 0x55;
+        image[511] = 0xAA;
+
+        PartitionEntry[] entries =
+        [
+            new(new Guid("0fc63daf-8483-4772-8e79-3d69d8477de4"), new Guid("bb62acac-2ffd-4c06-bc36-4f4aa0eaf8ac"),
+                72, overlapMetadata ? backupArrayLba : 73, 1, "First"),
+            new(new Guid("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), new Guid("c22fa672-d269-47f0-b44f-0c1a6c38c97a"),
+                56, 58, 4, "Data"),
+        ];
+        var primaryArray = image.AsSpan(2 * sectorSize, EntryArrayBytes);
+        for (var i = 0; i < count; i++)
+        {
+            var partition = entries[i];
+            var entry = primaryArray.Slice(i * 4 * 128, 128);
+            partition.Type.ToByteArray().AsSpan().CopyTo(entry);
+            partition.Identity.ToByteArray().AsSpan().CopyTo(entry.Slice(16));
+            BinaryPrimitives.WriteInt64LittleEndian(entry.Slice(32), partition.First);
+            BinaryPrimitives.WriteInt64LittleEndian(entry.Slice(40), partition.Last);
+            BinaryPrimitives.WriteInt64LittleEndian(entry.Slice(48), partition.Attributes);
+            Encoding.Unicode.GetBytes(partition.Name ?? string.Empty).AsSpan().CopyTo(entry.Slice(56));
+            image[(int)partition.First * sectorSize] = (byte)(0xA1 + i);
+        }
+
+        primaryArray.CopyTo(image.AsSpan(backupArrayLba * sectorSize, EntryArrayBytes));
+        var arrayCrc = ReferenceCrc32(primaryArray);
+        foreach (var (current, alternate, arrayLba) in new[] { (1, LastLba, 2), (LastLba, 1, backupArrayLba) })
+        {
+            var header = image.AsSpan(current * sectorSize, 92);
+            "EFI PART"u8.CopyTo(header);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(8), 0x10000);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(12), 92);
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(24), current);
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(32), alternate);
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(40), 2 + arraySectors);
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(48), backupArrayLba - 1);
+            new Guid("cfb2cf22-0542-4c01-93ff-dde44d169066").ToByteArray().AsSpan().CopyTo(header.Slice(56));
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(72), arrayLba);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(80), 128);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(84), 128);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(88), arrayCrc);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(16), ReferenceCrc32(header));
+        }
+
+        return (image, entries.Take(count).ToArray());
+    }
+
+    /// <summary>Bitwise reflected CRC-32 (IEEE polynomial), independent of the GPT CRC implementation.</summary>
+    private static uint ReferenceCrc32(ReadOnlySpan<byte> bytes)
+    {
+        var crc = uint.MaxValue;
+        foreach (var value in bytes)
+        {
+            crc ^= value;
+            for (var bit = 0; bit < 8; bit++)
+            {
+                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0u : 0xEDB88320u);
+            }
+        }
+
+        return ~crc;
+    }
+
     /// <summary>With both copies damaged there is no table to read, and opening writes nothing.</summary>
     [Fact]
     public void OpeningWithBothCopiesDamagedFailsWithoutWriting()
@@ -2408,7 +2647,7 @@ public class GuidPartitionTableTest
 
         public override bool CanSeek => true;
 
-        public override bool CanWrite => true;
+        public override bool CanWrite => inner.CanWrite;
 
         public override long Length => inner.Length;
 
@@ -2434,6 +2673,12 @@ public class GuidPartitionTableTest
         {
             Writes++;
             inner.Write(buffer, offset, count);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Writes++;
+            inner.WriteByte(value);
         }
     }
 
