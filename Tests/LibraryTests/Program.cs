@@ -26,6 +26,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using LibraryTests.Compression;
+using LibraryTests.Fat;
 using LibraryTests.Helpers;
 
 namespace LibraryTests;
@@ -125,6 +126,7 @@ public static class Program
     {
         ChildProcessRunnerScenarios.GroupName => ChildProcessRunnerScenarios.Group,
         SizedDeflateStreamScenarios.GroupName => SizedDeflateStreamScenarios.Group,
+        FatEncodingInitializationScenarios.GroupName => FatEncodingInitializationScenarios.Group,
         _ => null,
     };
 }
