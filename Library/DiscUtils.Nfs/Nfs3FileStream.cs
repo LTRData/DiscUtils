@@ -21,15 +21,13 @@
 //
 
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using DiscUtils.Streams;
-using LTRData.Extensions.Buffers;
 
 namespace DiscUtils.Nfs;
 
-internal sealed class Nfs3FileStream : SparseStream
+internal sealed class Nfs3FileStream : NonSparseStream
 {
     private readonly FileAccess _access;
     private readonly Nfs3Client _client;
@@ -52,9 +50,6 @@ internal sealed class Nfs3FileStream : SparseStream
     public override bool CanSeek => true;
 
     public override bool CanWrite => _access != FileAccess.Read;
-
-    public override IEnumerable<StreamExtent> Extents
-        => SingleValueEnumerable.Get(new StreamExtent(0, Length));
 
     public override long Length => _length;
 

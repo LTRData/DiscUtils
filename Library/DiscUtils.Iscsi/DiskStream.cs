@@ -21,16 +21,14 @@
 //
 
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
-using LTRData.Extensions.Buffers;
 
 namespace DiscUtils.Iscsi;
 
-internal class DiskStream : SparseStream
+internal class DiskStream : NonSparseStream
 {
     /// <summary>
     /// The most data one SCSI READ or WRITE command of this stream moves when the LUN reports no MAXIMUM TRANSFER
@@ -107,9 +105,6 @@ internal class DiskStream : SparseStream
     public override bool CanSeek => true;
 
     public override bool CanWrite { get; }
-
-    public override IEnumerable<StreamExtent> Extents
-        => SingleValueEnumerable.Get(new StreamExtent(0, _length));
 
     public int BlockSize => _blockSize;
 

@@ -141,6 +141,8 @@ Use FileLocator and existing stream-based entry points rather than requiring hos
 
 Read [SparseStream](Library/DiscUtils.Streams/SparseStream.cs) before implementing a content stream. Use [MappedStream](Library/DiscUtils.Streams/MappedStream.cs) when its physical mapping contract is applicable. Review the buffer abstraction ([IBuffer](Library/DiscUtils.Streams/Buffer/IBuffer.cs), Buffer, BufferStream, IMappedBuffer) and existing SubStream, ZeroStream, SparseMemoryStream, AligningStream, Block helpers and stream wrappers.
 
+Use [NonSparseStream](Library/DiscUtils.Streams/NonSparseStream.cs) for full logical coverage with a known length. Its default extent is a snapshot per access, including one zero-length extent for an empty stream. Override memory-based async methods for real asynchronous I/O. Before removing a wrapper, check ownership, disposal guards and events, flush forwarding and explicit extent maps. Retain the read-only sparse base when its sealed write policy is required.
+
 Keep coordinate systems distinct:
 
 | API | Coordinates / meaning |

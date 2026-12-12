@@ -23,9 +23,7 @@
 using DiscUtils.Streams.Compatibility;
 using DiscUtils.Compression;
 using DiscUtils.Streams;
-using LTRData.Extensions.Buffers;
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,7 +31,7 @@ using System.Buffers;
 
 namespace DiscUtils.Ntfs.Internals;
 
-internal sealed class WofStream : SparseStream
+internal sealed class WofStream : NonSparseStream
 {
     private readonly SparseStream _compressedData;
     private readonly IBlockDecompressor _decompressor;
@@ -155,9 +153,6 @@ internal sealed class WofStream : SparseStream
     public override long Length { get; }
 
     public override long Position { get; set; }
-
-    public override IEnumerable<StreamExtent> Extents
-        => SingleValueEnumerable.Get(new StreamExtent(0, Length));
 
     public override void Flush() { }
 

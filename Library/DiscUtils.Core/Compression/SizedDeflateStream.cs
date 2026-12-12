@@ -20,6 +20,7 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
+using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 using System;
 using System.IO;
@@ -42,7 +43,7 @@ namespace DiscUtils.Compression;
 /// therefore either re-entered the same operation indefinitely or counted delivered bytes more than once.
 /// The wrapped instance is exactly a <see cref="DeflateStream"/>, so its overloads never re-enter this type.</para>
 /// </remarks>
-internal sealed class SizedDeflateStream : CompatibilityStream
+internal sealed class SizedDeflateStream : NonSparseStream
 {
     private readonly DeflateStream _deflateStream;
     private readonly int _length;

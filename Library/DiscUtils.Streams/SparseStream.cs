@@ -79,11 +79,11 @@ public abstract class SparseStream : CompatibilityStream
     /// Converts any stream into a sparse stream.
     /// </summary>
     /// <param name="stream">The stream to convert.</param>
-    /// <param name="takeOwnership"><c>true</c> to have the new stream dispose the wrapped
-    /// stream when it is disposed.</param>
+    /// <param name="takeOwnership">Use <see cref="Ownership.Dispose"/> to close the underlying stream
+    /// when the wrapper is disposed. Otherwise a writable stream is flushed and left open.</param>
     /// <returns>A sparse stream.</returns>
-    /// <remarks>The returned stream has the entire wrapped stream as a
-    /// single extent.</remarks>
+    /// <remarks>Creates a separate wrapper even for a sparse input. It delegates extent reporting
+    /// to a <see cref="SparseStream"/> and reports one extent covering the current length otherwise.</remarks>
     public static SparseStream FromStream(Stream stream, Ownership takeOwnership)
     {
         return new SparseWrapperStream(stream, takeOwnership, extents: null);
@@ -93,12 +93,11 @@ public abstract class SparseStream : CompatibilityStream
     /// Converts any stream into a sparse stream.
     /// </summary>
     /// <param name="stream">The stream to convert.</param>
-    /// <param name="takeOwnership"><c>true</c> to have the new stream dispose the wrapped
-    /// stream when it is disposed.</param>
+    /// <param name="takeOwnership">Use <see cref="Ownership.Dispose"/> to close the underlying stream
+    /// when the wrapper is disposed. Otherwise a writable stream is flushed and left open.</param>
     /// <param name="extents">The set of extents actually stored in <c>stream</c>.</param>
     /// <returns>A sparse stream.</returns>
-    /// <remarks>The returned stream has the entire wrapped stream as a
-    /// single extent.</remarks>
+    /// <remarks>The wrapper reports the supplied extents and rejects writes through the view.</remarks>
     public static SparseStream FromStream(Stream stream, Ownership takeOwnership, IEnumerable<StreamExtent> extents)
     {
         return new SparseWrapperStream(stream, takeOwnership, extents);

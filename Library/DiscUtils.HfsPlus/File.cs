@@ -185,8 +185,7 @@ internal class File : IVfsFileWithStreams
 
                             // ... and create a deflate stream. Because we will concatenate the streams, the streams
                             // must report on their size. We know the size (0x10000) so we pass it as a parameter.
-                            var s = new SizedDeflateStream(stream, CompressionMode.Decompress, false, 0x10000);
-                            streams[i] = SparseStream.FromStream(s, Ownership.Dispose);
+                            streams[i] = new SizedDeflateStream(stream, CompressionMode.Decompress, false, 0x10000);
                         }
 
                         // Finally, concatenate the streams together and that's about it.

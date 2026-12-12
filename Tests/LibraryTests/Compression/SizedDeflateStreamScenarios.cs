@@ -123,14 +123,16 @@ public static class SizedDeflateStreamScenarios
         {
             Add($"member-{path}", Delivered(MemberSize), () => ReadMemberAsync(FirstMember, FirstData, path), path);
             Add($"tail-{path}", Delivered(TailSize), () => ReadMemberAsync(TailMember, TailData, path), path);
-            Add($"concat-{path}", Delivered(MemberSize + TailSize), () => ReadConcatenationAsync(path), path);
+            Add($"concat-{path}", Delivered(MemberSize + TailSize), () => ReadConcatenationAsync(path, wrap: true), path);
+            Add($"direct-concat-{path}", Delivered(MemberSize + TailSize), () => ReadConcatenationAsync(path, wrap: false), path);
             Add($"corrupt-{path}", "InvalidDataException position=0", () => ReadCorruptMemberAsync(path), path);
             Add($"disposed-{path}", "ObjectDisposedException", () => ReadDisposedAsync(path), path);
         }
 
         foreach (var path in new[] { SizedDeflateReadPath.Array, SizedDeflateReadPath.Span, SizedDeflateReadPath.Memory })
         {
-            Add($"buffer-{path}", Delivered(MemberSize + TailSize), () => ReadCompositionBufferAsync(path), path);
+            Add($"buffer-{path}", Delivered(MemberSize + TailSize), () => ReadCompositionBufferAsync(path, wrap: true), path);
+            Add($"direct-buffer-{path}", Delivered(MemberSize + TailSize), () => ReadCompositionBufferAsync(path, wrap: false), path);
         }
 
         foreach (var path in AsyncPaths)
@@ -149,7 +151,8 @@ public static class SizedDeflateStreamScenarios
 
         Add("ownership-dispose", "backing-disposed", () => Task.FromResult(CheckOwnership(leaveOpen: false)));
         Add("ownership-leave-open", "backing-open", () => Task.FromResult(CheckOwnership(leaveOpen: true)));
-        Add("ownership-composition", "members-disposed", () => Task.FromResult(CheckCompositionOwnership()));
+        Add("ownership-composition", "members-disposed", () => Task.FromResult(CheckCompositionOwnership(wrap: true)));
+        Add("ownership-direct", "members-disposed", () => Task.FromResult(CheckCompositionOwnership(wrap: false)));
 
         return scenarios;
     }
@@ -168,6 +171,8 @@ public static class SizedDeflateStreamScenarios
 
         Assert.True(stream.CanRead);
         Assert.False(stream.CanSeek);
+        Assert.Equal(new StreamExtent(0, MemberSize), Assert.Single(stream.Extents));
+        Assert.Empty(stream.GetExtentsInRange(MemberSize, 1));
         Assert.Equal(MemberSize, stream.Length);
         Assert.Equal(0, stream.Position);
 
@@ -191,15 +196,20 @@ public static class SizedDeflateStreamScenarios
     }
 
     /// <summary>
-    /// Reads the HFS+ compressed resource composition (members, sparse wrappers and concatenation)
+    /// Reads the HFS+ compressed resource composition with and without sparse wrappers
     /// across the member boundary, checking the concatenated position and member positions.
     /// </summary>
-    private static async Task<string> ReadConcatenationAsync(SizedDeflateReadPath path)
+    private static async Task<string> ReadConcatenationAsync(SizedDeflateReadPath path, bool wrap)
     {
-        using var composition = new Composition();
+        using var composition = new Composition(wrap);
         var concat = composition.Concat;
 
         Assert.Equal(2L * MemberSize, concat.Length);
+        Assert.Collection(concat.Extents,
+            extent => Assert.Equal(new StreamExtent(0, MemberSize), extent),
+            extent => Assert.Equal(new StreamExtent(MemberSize, MemberSize), extent));
+        concat.Flush();
+        concat.Flush(true);
 
         var delivered = await ReadToEndAsync(
             concat,
@@ -223,9 +233,9 @@ public static class SizedDeflateStreamScenarios
     /// Reads the complete file content through <see cref="ZlibBuffer"/> in a single call, as HFS+ file
     /// content is read.
     /// </summary>
-    private static async Task<string> ReadCompositionBufferAsync(SizedDeflateReadPath path)
+    private static async Task<string> ReadCompositionBufferAsync(SizedDeflateReadPath path, bool wrap)
     {
-        using var composition = new Composition();
+        using var composition = new Composition(wrap);
         var buffer = composition.Buffer;
         byte[] expected = [.. FirstData, .. TailData];
 
@@ -390,6 +400,7 @@ public static class SizedDeflateStreamScenarios
         stream.Dispose();
 
         Assert.Equal(!leaveOpen, backing.IsDisposed);
+        Assert.Equal(leaveOpen ? 0 : 1, backing.DisposeCount);
 
         if (leaveOpen)
         {
@@ -403,10 +414,12 @@ public static class SizedDeflateStreamScenarios
         return "backing-disposed";
     }
 
-    private static string CheckCompositionOwnership()
+    private static string CheckCompositionOwnership(bool wrap)
     {
-        var composition = new Composition();
-        composition.Dispose();
+        using var composition = new Composition(wrap);
+        composition.Buffer.Dispose();
+        Assert.True(composition.Fork.CanRead);
+        Assert.All(composition.Windows, window => Assert.False(window.CanRead));
 
         foreach (var member in composition.Members)
         {
@@ -645,16 +658,19 @@ public static class SizedDeflateStreamScenarios
 
     /// <summary>
     /// The HFS+ compressed resource composition: each member is a window of the resource data,
-    /// decoded by a <see cref="SizedDeflateStream"/>, wrapped as a sparse stream and concatenated.
+    /// decoded by a <see cref="SizedDeflateStream"/>. Keep the original wrapped path as a control.
     /// </summary>
     private sealed class Composition : IDisposable
     {
-        public Composition()
+        private readonly StreamBuffer _forkBuffer;
+
+        public Composition(bool wrap)
         {
             // Lay out the members with leading, intermediate and trailing data in one resource fork.
             const int Leading = 37;
             byte[] fork = [.. new byte[Leading], .. FirstMember, .. new byte[11], .. TailMember, .. new byte[19]];
-            var forkBuffer = new StreamBuffer(new MemoryStream(fork, writable: false), Ownership.Dispose);
+            Fork = new MemoryStream(fork, writable: false);
+            _forkBuffer = new StreamBuffer(Fork, Ownership.Dispose);
 
             (int Offset, int Length)[] windows =
             [
@@ -662,18 +678,23 @@ public static class SizedDeflateStreamScenarios
                 (Leading + FirstMember.Length + 11, TailMember.Length),
             ];
 
+            Windows = new BufferStream[windows.Length];
             Members = new SizedDeflateStream[windows.Length];
             var sparse = new SparseStream[windows.Length];
             for (var i = 0; i < windows.Length; i++)
             {
-                var window = new BufferStream(new SubBuffer(forkBuffer, windows[i].Offset, windows[i].Length), FileAccess.Read);
-                Members[i] = new SizedDeflateStream(window, CompressionMode.Decompress, false, MemberSize);
-                sparse[i] = SparseStream.FromStream(Members[i], Ownership.Dispose);
+                Windows[i] = new BufferStream(new SubBuffer(_forkBuffer, windows[i].Offset, windows[i].Length), FileAccess.Read);
+                Members[i] = new SizedDeflateStream(Windows[i], CompressionMode.Decompress, false, MemberSize);
+                sparse[i] = wrap ? SparseStream.FromStream(Members[i], Ownership.Dispose) : Members[i];
             }
 
             Concat = new ConcatStream(Ownership.Dispose, sparse);
             Buffer = new ZlibBuffer(Concat, Ownership.Dispose);
         }
+
+        public MemoryStream Fork { get; }
+
+        public BufferStream[] Windows { get; }
 
         public SizedDeflateStream[] Members { get; }
 
@@ -681,7 +702,11 @@ public static class SizedDeflateStreamScenarios
 
         public ZlibBuffer Buffer { get; }
 
-        public void Dispose() => Buffer.Dispose();
+        public void Dispose()
+        {
+            Buffer.Dispose();
+            _forkBuffer.Dispose();
+        }
     }
 
     /// <summary>
@@ -749,7 +774,9 @@ public static class SizedDeflateStreamScenarios
         public int AsyncReads => Volatile.Read(ref _asyncReads);
 
         /// <summary>Gets whether the stream has been disposed.</summary>
-        public bool IsDisposed { get; private set; }
+        public bool IsDisposed => DisposeCount != 0;
+
+        public int DisposeCount { get; private set; }
 
         /// <summary>Gets or sets an exception to throw from every read.</summary>
         public Exception? Failure { get; set; }
@@ -837,7 +864,7 @@ public static class SizedDeflateStreamScenarios
 
         protected override void Dispose(bool disposing)
         {
-            IsDisposed = true;
+            DisposeCount++;
             base.Dispose(disposing);
         }
 

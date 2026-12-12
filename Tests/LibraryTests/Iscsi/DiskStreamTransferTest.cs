@@ -80,6 +80,12 @@ public sealed class DiskStreamTransferTest : IDisposable
             Assert.Equal(256 * 1024, target.MaxBurstLength);
             var stream = session.OpenDisk(0).Content;
 
+            var capacity = disk.BlockCount * blockSize;
+            Assert.Equal(new StreamExtent(0, capacity), Assert.Single(stream.Extents));
+            Assert.Equal(new StreamExtent(capacity - 1, 1), Assert.Single(stream.GetExtentsInRange(capacity - 1, 2)));
+            Assert.Empty(stream.GetExtentsInRange(capacity, 1));
+            Assert.Equal(0, stream.Position);
+
             var start = 3L * blockSize;
             var data = ConnectionTransferTest.Pattern(checked((int)(((3 * limitBlocks) + 5) * blockSize)));
             stream.Position = start;

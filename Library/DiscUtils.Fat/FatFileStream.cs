@@ -26,11 +26,10 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
-using LTRData.Extensions.Buffers;
 
 namespace DiscUtils.Fat;
 
-internal class FatFileStream : SparseStream
+internal class FatFileStream : NonSparseStream
 {
     private readonly Directory _dir;
     private readonly long _dirId;
@@ -63,9 +62,6 @@ internal class FatFileStream : SparseStream
     public override bool CanSeek => _stream.CanSeek;
 
     public override bool CanWrite => _stream.CanWrite;
-
-    public override IEnumerable<StreamExtent> Extents
-        => SingleValueEnumerable.Get(new StreamExtent(0, Length));
 
     public override long Length => _stream.Length;
 
