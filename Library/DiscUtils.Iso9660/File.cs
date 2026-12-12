@@ -136,10 +136,7 @@ internal class File : IVfsFile
                 new ConcatStream(
                     Ownership.Dispose,
                     _dirEntry.RecordExtents.Select(
-                        e => SparseStream.FromStream(
-                            new ExtentStream(_context.RawStream, e.LocationOfExtent, e.DataLength, e.FileUnitSize, e.InterleaveGapSize),
-                            Ownership.Dispose
-                        )
+                        e => new ExtentStream(_context.RawStream, e.LocationOfExtent, e.DataLength, e.FileUnitSize, e.InterleaveGapSize)
                     )
                 ),
                 Ownership.Dispose

@@ -20,15 +20,18 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
+using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Buffers;
 
 namespace DiscUtils.Iso9660;
 
-internal class ExtentStream : ReadOnlyCompatibilityStream
+internal class ExtentStream : SparseStream.ReadOnlySparseStream
 {
     private readonly uint _dataLength;
     private readonly byte _fileUnitSize;
@@ -59,6 +62,9 @@ internal class ExtentStream : ReadOnlyCompatibilityStream
     public override bool CanSeek => true;
 
     public override long Length => _dataLength;
+
+    public override IEnumerable<StreamExtent> Extents
+        => SingleValueEnumerable.Get(new StreamExtent(0, Length));
 
     public override long Position
     {
