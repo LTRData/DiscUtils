@@ -34,6 +34,7 @@ Direct package dependencies are listed below; their own dependencies are restore
 | [LTRData.DiscUtils.Registry](https://www.nuget.org/packages/LTRData.DiscUtils.Registry) | Managed .NET support for reading, creating and modifying Windows Registry hive files and applying pending registry transaction-log changes. |
 | [LTRData.DiscUtils.Sdi](https://www.nuget.org/packages/LTRData.DiscUtils.Sdi) | Managed .NET reader for Microsoft Simple Deployment Image (SDI) headers, section metadata and section content streams. |
 | [LTRData.DiscUtils.SquashFs](https://www.nuget.org/packages/LTRData.DiscUtils.SquashFs) | Managed .NET support for reading SquashFS filesystems and building new compressed SquashFS images. |
+| [LTRData.DiscUtils.StorageSpaces](https://www.nuget.org/packages/LTRData.DiscUtils.StorageSpaces) | Managed .NET support for reading Windows Storage Spaces pools (experimental, read-only). |
 | [LTRData.DiscUtils.Swap](https://www.nuget.org/packages/LTRData.DiscUtils.Swap) | Managed .NET detection and header inspection for Linux swap areas through DiscUtils filesystem discovery. |
 | [LTRData.DiscUtils.Udf](https://www.nuget.org/packages/LTRData.DiscUtils.Udf) | Managed .NET reader for UDF optical-disc filesystems and their files, directories and extended attributes. |
 | [LTRData.DiscUtils.Vdi](https://www.nuget.org/packages/LTRData.DiscUtils.Vdi) | Managed .NET support for reading, creating and modifying fixed and dynamically allocated VirtualBox VDI disk images. |
@@ -53,7 +54,7 @@ Direct package dependencies are listed below; their own dependencies are restore
 DiscUtils.Complete.SetupHelper.SetupComplete();
 ```
 
-This helper explicitly registers providers from: `Core`, `Dmg`, `Btrfs`, `Ext`, `Fat`, `ExFat`, `HfsPlus`, `Iscsi`, `Nfs`, `Ntfs`, `OpticalDiscSharing`, `OpticalDisk`, `ReFs`, `SquashFs`, `Swap`, `Vdi`, `Vhd`, `Vhdx`, `Vmdk`, `VirtualFileSystem`, `Xfs`, `Xva`, `Lvm`. It is safe to repeat and supports trimming and Native AOT registration. Referencing the package alone does not register providers.
+This helper explicitly registers providers from: `Core`, `Dmg`, `Btrfs`, `Ext`, `Fat`, `ExFat`, `HfsPlus`, `Iscsi`, `Nfs`, `Ntfs`, `OpticalDiscSharing`, `OpticalDisk`, `ReFs`, `SquashFs`, `Swap`, `Vdi`, `Vhd`, `Vhdx`, `Vmdk`, `VirtualFileSystem`, `Xfs`, `Xva`, `Lvm`, `StorageSpaces`. It is safe to repeat and supports trimming and Native AOT registration. Referencing the package alone does not register providers.
 
 Package dependencies and registration scope are distinct. Libraries without discovery providers, such as WIM and Registry, are used through their direct APIs. ISO/UDF detection is supplied by OpticalDisk.
 

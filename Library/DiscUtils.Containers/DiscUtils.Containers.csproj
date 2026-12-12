@@ -1,6 +1,6 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>DiscUtils meta-package for disk and image containers, with Linux volume mapping and related image readers.</Description>
+    <Description>DiscUtils meta-package for disk and image containers, with Linux and Windows Storage Spaces volume mapping and related image readers.</Description>
     
     <PackageTags>DiscUtils;VirtualDisk;VHD;VHDX;VDI;VMDK;DMG;WIM;XVA</PackageTags>
 
@@ -12,6 +12,7 @@
     <ProjectReference Include="..\DiscUtils.Dmg\DiscUtils.Dmg.csproj" />
     <ProjectReference Include="..\DiscUtils.Iso9660\DiscUtils.Iso9660.csproj" />
     <ProjectReference Include="..\DiscUtils.Lvm\DiscUtils.Lvm.csproj" />
+    <ProjectReference Include="..\DiscUtils.StorageSpaces\DiscUtils.StorageSpaces.csproj" />
     <ProjectReference Include="..\DiscUtils.Vhd\DiscUtils.Vhd.csproj" />
     <ProjectReference Include="..\DiscUtils.Vhdx\DiscUtils.Vhdx.csproj" />
     <ProjectReference Include="..\DiscUtils.Vmdk\DiscUtils.Vmdk.csproj" />
