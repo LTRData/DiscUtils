@@ -16,6 +16,14 @@ if (args.Length == 0 && terminal && !Console.IsInputRedirected)
     return InteractiveSession.Run(AnsiConsole.Console);
 }
 
+// "browse <image> [--disk ...]": the same interactive mode on a given disk set. It writes straight to the console and handles Ctrl+C itself,
+// so it gets neither the buffered writer nor the handler below (BrowseCommand refuses a redirected console).
+if (args.Length > 0 && string.Equals(args[0], "browse", StringComparison.OrdinalIgnoreCase))
+{
+    using var console = Console.OpenStandardOutput();
+    return CliRunner.Run(args, Console.Out, Console.Error, console, terminal ? AnsiConsole.Console : null);
+}
+
 // Ctrl+C asks the running command to stop (it ends at its next check, with exit code 1); a second Ctrl+C ends the process.
 using var cancellation = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>

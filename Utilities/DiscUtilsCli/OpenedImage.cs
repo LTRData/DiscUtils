@@ -73,8 +73,15 @@ internal sealed class OpenedImage : IDisposable
     /// <summary>Opens a set of disks (the image first) and a file system on it; the result owns the disks.</summary>
     public static OpenedImage Open(IReadOnlyList<string> paths, ImageOptions options)
     {
-        var disks = DiskSet.Open(paths);
+        return OpenOwning(DiskSet.Open(paths), options);
+    }
 
+    /// <summary>
+    ///     Opens a file system on <paramref name="disks" /> and takes them over: the result disposes them, and so does a failure here. Their
+    ///     volumes and pools, when already read, are not read again.
+    /// </summary>
+    public static OpenedImage OpenOwning(DiskSet disks, ImageOptions options)
+    {
         try
         {
             return Open(disks, options, ownsDisks: true);
@@ -94,12 +101,6 @@ internal sealed class OpenedImage : IDisposable
     ///     Read errors, and a <see cref="ImageOptions.Volume" /> out of range, still throw.
     /// </summary>
     public static OpenedImage? TryOpen(DiskSet disks, ImageOptions options, out string? reason) => TryOpen(disks, options, ownsDisks: false, out reason);
-
-    public static IReadOnlyList<VolumeChoice> ListVolumes(string path)
-    {
-        using var disks = DiskSet.Open([path]);
-        return disks.ListVolumes();
-    }
 
     /// <summary>The volumes of the disk set this image was opened from (see <see cref="DiskSet.ListVolumes" />).</summary>
     public IReadOnlyList<VolumeChoice> ListVolumes() => Disks.ListVolumes();

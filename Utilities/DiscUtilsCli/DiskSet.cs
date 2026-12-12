@@ -1,6 +1,7 @@
 using System.Globalization;
 using DiscUtils;
 using DiscUtils.Raw;
+using DiscUtils.StorageSpaces;
 using DiscUtils.Windows;
 using DiscUtilsCli.Commands;
 using FileSystemInfo = DiscUtils.FileSystemInfo;
@@ -18,6 +19,8 @@ internal sealed class DiskSet : IDisposable
     private readonly VolumeManager _manager = new();
     private readonly List<string> _diskIds = [];
     private LogicalVolumeInfo[]? _logicalVolumes;
+    private IReadOnlyList<StorageSpacesPoolDiscovery>? _pools;
+    private StorageSpacesDiscoveryScope? _poolSharing;
 
     private DiskSet(IReadOnlyList<string> paths) => Paths = paths;
 
@@ -60,6 +63,16 @@ internal sealed class DiskSet : IDisposable
         }
     }
 
+    /// <summary>
+    ///     The Storage Spaces pools the disks belong to, each opened or with the reason it did not open (empty when no disk is a pool member).
+    ///     The set's discovery scope (<see cref="StorageSpacesPool.ShareDiscovery" />) makes these the pools the volume manager's scan opened:
+    ///     the pools are opened once per set.
+    /// </summary>
+    public IReadOnlyList<StorageSpacesPoolDiscovery> Pools => _pools ??= StorageSpacesPool.Discover(Disks);
+
+    /// <summary>The set's discovery scope, open until the set is disposed (for tests: it counts how often the pools were opened).</summary>
+    internal StorageSpacesDiscoveryScope? PoolSharing => _poolSharing;
+
     public static DiskSet Open(IReadOnlyList<string> paths)
     {
         var set = new DiskSet(paths);
@@ -73,6 +86,8 @@ internal sealed class DiskSet : IDisposable
                 set._diskIds.Add(set._manager.AddDisk(disk));
             }
 
+            // The volume manager is given the disks in this order, so its scan and Pools share one opening of the pools.
+            set._poolSharing = StorageSpacesPool.ShareDiscovery(set.Disks);
             return set;
         }
         catch (Exception error)
@@ -91,6 +106,7 @@ internal sealed class DiskSet : IDisposable
     {
         var volumes = LogicalVolumes;
         var choices = new List<VolumeChoice>();
+        var spaces = PoolDetails.SpaceLabels(this);
 
         for (var i = 0; i < volumes.Length; i++)
         {
@@ -110,7 +126,7 @@ internal sealed class DiskSet : IDisposable
             // A failed volume (a disk of its set missing) cannot be read to detect a file system.
             var fileSystem = volume.Status == LogicalVolumeStatus.Failed ? null : Detect(() => FileSystemManager.DetectFileSystems(volume));
             choices.Add(new VolumeChoice(i, volume.Identity, volume.PhysicalStartSector * sectorSize, volume.Length, type, fileSystem,
-                Disks.Count == 1 ? null : disk?.ToString(CultureInfo.InvariantCulture) ?? "-"));
+                Disks.Count == 1 ? null : disk?.ToString(CultureInfo.InvariantCulture) ?? "-", spaces.TryGetValue(volume.Identity, out var space) ? space : null));
         }
 
         if (choices.Count == 0 && Disks.Count == 1)
@@ -147,6 +163,9 @@ internal sealed class DiskSet : IDisposable
 
     public void Dispose()
     {
+        _poolSharing?.Dispose();
+        _poolSharing = null;
+
         try
         {
             OpenedImage.DisposeAll(Disks);
