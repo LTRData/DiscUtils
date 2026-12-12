@@ -53,6 +53,8 @@ public class WofChunkTest
         var expected = literal.Concat(Enumerable.Repeat((byte)'A', Chunk)).Concat(tail).ToArray();
         using var source = new ShortSource(Pack(literal, EncodedA(Chunk), tail));
         using var stream = WofStream.Open(source, expected.Length, Wof.CompressionFormat.XPress4K);
+        Assert.Equal(new StreamExtent(0, expected.Length), Assert.Single(stream.Extents));
+        Assert.Equal(new StreamExtent(2 * Chunk, tail.Length), Assert.Single(stream.GetExtentsInRange(2 * Chunk, Chunk)));
         source.PayloadAsyncOnly = overload == 2;
         var buffer = new byte[expected.Length + 2];
         int read = overload switch
@@ -84,6 +86,8 @@ public class WofChunkTest
         else
             Assert.Throws<InvalidDataException>(() => stream.Read(buffer, 0, buffer.Length));
         Assert.Equal(0, stream.Position);
+        Assert.Equal(new StreamExtent(0, 1000), Assert.Single(stream.Extents));
+        Assert.Empty(stream.GetExtentsInRange(1000, 1));
     }
 
     [Theory]
