@@ -202,9 +202,10 @@ public static class ChildProcessRunner
                 process.Kill(entireProcessTree: true);
             }
             catch (InvalidOperationException)
-            {
-                // Exited after the deadline.
-            }
+                when (process.HasExited)
+                {
+                    // Exited after the deadline.
+                }
 
             process.WaitForExit();
         }
