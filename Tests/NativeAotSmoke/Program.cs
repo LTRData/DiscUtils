@@ -30,6 +30,7 @@ else
     // File-based generic disk APIs need Core's file transport; VHD does not register it implicitly.
     DiscUtils.Core.Formats.Register();
     DiscUtils.Lvm.Formats.Register();
+    DiscUtils.StorageSpaces.Formats.Register();
 }
 DiscUtils.Fat.Formats.Register();
 if (!VirtualDiskManager.SupportedDiskTypes.Contains("VHD") ||
