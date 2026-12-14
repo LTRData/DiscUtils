@@ -36,9 +36,11 @@ internal class PhysicalVolume
     public readonly PhysicalVolumeLabel PhysicalVolumeLabel;
     public readonly PvHeader PvHeader;
     public readonly VolumeGroupMetadata VgMetadata;
-    public Stream Content { get; private set; }
+    private readonly Stream _wholeDisk;
+    private readonly PartitionInfo _partition;
+    internal long Length { get; }
 
-    public PhysicalVolume(PhysicalVolumeLabel physicalVolumeLabel, Stream content)
+    private PhysicalVolume(PhysicalVolumeLabel physicalVolumeLabel, Stream content, PartitionInfo partition)
     {
         PhysicalVolumeLabel = physicalVolumeLabel;
         content.Position = (long)(physicalVolumeLabel.Sector * SECTOR_SIZE);
@@ -50,20 +52,34 @@ internal class PhysicalVolume
         {
             var area = PvHeader.MetadataDiskAreas[0];
 
+            if (area.Length is < SECTOR_SIZE or > int.MaxValue || area.Offset > (ulong)content.Length ||
+                area.Length > (ulong)content.Length - area.Offset)
+            {
+                throw new IOException("Invalid LVM metadata area bounds");
+            }
+
             content.Position = (long)area.Offset;
             VgMetadata = content.ReadStruct<VolumeGroupMetadata>((int)area.Length);
         }
 
-        Content = content;
+        Length = content.Length;
+        _partition = partition;
+        _wholeDisk = partition == null ? content : null;
     }
+
+    // Each view owns its partition stream. The caller retains ownership of a whole disk.
+    internal SparseStream OpenRange(long start, long length) =>
+        _partition == null
+            ? new SubStream(_wholeDisk, Ownership.None, start, length)
+            : new SubStream(_partition.Open(), Ownership.Dispose, start, length);
 
     public static bool TryOpen(PartitionInfo volumeInfo, out PhysicalVolume pv)
     {
-        var content = volumeInfo.Open();
-        return TryOpen(content, out pv);
+        using var content = volumeInfo.Open();
+        return TryOpen(content, out pv, volumeInfo);
     }
 
-    public static bool TryOpen(Stream content, out PhysicalVolume pv)
+    public static bool TryOpen(Stream content, out PhysicalVolume pv, PartitionInfo partition = null)
     {
         pv = null;
         if (!SearchLabel(content, out var label))
@@ -71,12 +87,12 @@ internal class PhysicalVolume
             return false;
         }
 
-        pv = new PhysicalVolume(label, content);
+        pv = new PhysicalVolume(label, content, partition);
 
         return true;
     }
 
-    public static bool CanOpen(PartitionInfo volumeInfo)
+    public static bool CanOpen(PhysicalVolumeInfo volumeInfo)
     {
         using var content = volumeInfo.Open();
         return SearchLabel(content, out _);

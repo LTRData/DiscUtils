@@ -24,6 +24,7 @@ using LTRData.Extensions.Buffers;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 
 namespace DiscUtils.Lvm;
 
@@ -102,6 +103,39 @@ internal class Metadata
         }
 
         return RemoveComment(line).Trim();
+    }
+
+    // LVM emits both inline arrays and lists with one or more entries per line.
+    internal static string[] ReadArray(ReadOnlySpan<char> value, TextReader data)
+    {
+        if (value.Equals("[".AsSpan(), StringComparison.Ordinal) ||
+            (value.StartsWith("[".AsSpan(), StringComparison.Ordinal) && value.EndsWith(",".AsSpan(), StringComparison.Ordinal)))
+        {
+            var list = new StringBuilder(value.ToString());
+            while (ReadLine(data) is { } line)
+            {
+                if (line.EndsWith('}'))
+                {
+                    throw new InvalidDataException("Unterminated LVM array");
+                }
+
+                list.Append(' ').Append(line);
+                if (line.EndsWith(']'))
+                {
+                    return ParseArrayValue(list.ToString().AsSpan());
+                }
+            }
+
+            throw new InvalidDataException("Unterminated LVM array");
+        }
+
+        if (value.StartsWith("[".AsSpan(), StringComparison.Ordinal)
+            && value.EndsWith("]".AsSpan(), StringComparison.Ordinal))
+        {
+            return ParseArrayValue(value);
+        }
+
+        throw new ArgumentException("Unsupported or invalid stripe format", nameof(value));
     }
 
     internal static string[] ParseArrayValue(ReadOnlySpan<char> value)
