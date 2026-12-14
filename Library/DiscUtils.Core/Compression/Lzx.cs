@@ -85,14 +85,7 @@ public sealed class Lzx : IBlockDecompressor, IDisposable
 
     private LzxWorkspace GetWorkspace()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_disposed, this);
-#else
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(Lzx));
-        }
-#endif
 
         return new LzxWorkspace(
             _window.AsSpan(0, _windowSize),

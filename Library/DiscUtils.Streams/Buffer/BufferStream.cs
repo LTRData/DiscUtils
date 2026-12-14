@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -404,14 +405,7 @@ public class BufferStream : SparseStream, IFlushGuard
 
     private void CheckDisposed()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(BufferStream));
-        }
-#endif
     }
 
     public bool IsDisposed { get; private set; }

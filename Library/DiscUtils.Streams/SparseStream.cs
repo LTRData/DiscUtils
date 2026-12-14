@@ -389,14 +389,7 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)
@@ -632,14 +625,7 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)

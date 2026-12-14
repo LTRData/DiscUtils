@@ -26,6 +26,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Ntfs;
 
@@ -460,14 +461,7 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 
     private void AssertOpen()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(BaseStream is null, this);
-#else
-        if (BaseStream is null)
-        {
-            throw new ObjectDisposedException(_entry.Details.FileName, "Attempt to use closed stream");
-        }
-#endif
         _file.State.ThrowIfFaulted();
     }
 }

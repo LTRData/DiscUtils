@@ -27,6 +27,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Vhdx;
 
@@ -653,13 +654,6 @@ public sealed class ContentStream : MappedStream
 
     private void CheckDisposed()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_parentStream is null, this);
-#else
-        if (_parentStream is null)
-        {
-            throw new ObjectDisposedException(nameof(ContentStream), "Attempt to use closed stream");
-        }
-#endif
     }
 }

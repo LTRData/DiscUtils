@@ -171,13 +171,6 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
 
     private void CheckDisposed()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_disposed, this);
-#else
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(DeviceStream));
-        }
-#endif
     }
 }

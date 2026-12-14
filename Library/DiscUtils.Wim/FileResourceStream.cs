@@ -23,6 +23,7 @@
 using DiscUtils.Compression;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -140,14 +141,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {
@@ -187,14 +181,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {
@@ -234,14 +221,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override int Read(Span<byte> buffer)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {
