@@ -90,4 +90,20 @@ public class TestLogicalVolumeFactory : LogicalVolumeFactory
 }
 
 [LogicalVolumeFactory]
-public sealed class ReflectionLogicalVolumeFactory : TestLogicalVolumeFactory { }
+public sealed class ReflectionLogicalVolumeFactory : TestLogicalVolumeFactory, ILogicalDiskProvider
+{
+    public void MapLogicalDisks(IEnumerable<VirtualDisk> disks, Dictionary<string, LogicalDiskInfo> result)
+    {
+        foreach (var member in disks)
+        {
+            if (member.Capacity == 65536)
+            {
+                var info = new LogicalDiskInfo("reflection:1", null, "Reflection disk", 4096,
+                    LogicalDiskStatus.Healthy, () => new DiscUtils.Raw.Disk(
+                        new SubStream(member.Content, Ownership.None, 0, 4096), Ownership.Dispose));
+                result.Add(info.Identity, info);
+                break;
+            }
+        }
+    }
+}

@@ -101,7 +101,7 @@ For this table, Modify means partition/volume **metadata** management. Mapped co
 | [Linux MD RAID](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Current discovery is limited to RAID 1 partition members; not an array-management tool |
 | [Linux swap](Library/DiscUtils.Swap/README.md) | Header | No | No | Signature and header metadata inspection, not an ordinary file/directory filesystem |
 
-Core also includes Windows dynamic-volume discovery and stream mapping for supported layouts.
+Core also includes Windows dynamic-volume discovery and stream mapping for supported layouts. For providers that assemble entire disks, [`VolumeManager.GetLogicalDisks()`](Library/DiscUtils.Core/README.md#reconstructed-disks) exposes those disks independently of volume discovery. Existing volume-only providers contribute no disks.
 
 ### Network storage and filesystems
 

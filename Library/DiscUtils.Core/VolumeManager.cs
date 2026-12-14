@@ -49,6 +49,12 @@ public sealed class VolumeManager
 
     private Dictionary<string, PhysicalVolumeInfo> _physicalVolumes;
     private Dictionary<string, LogicalVolumeInfo> _logicalVolumes;
+    private Dictionary<string, LogicalDiskInfo>? _logicalDisks;
+    private IReadOnlyList<VirtualDisk>? _memberSnapshot;
+
+    // A provider can key shared discovery by this snapshot without confusing managers or
+    // changing the input captured by an earlier disk opener when another member is added.
+    private IReadOnlyList<VirtualDisk> MemberSnapshot => _memberSnapshot ??= Array.AsReadOnly(_disks.ToArray());
 
     /// <summary>
     /// Initializes a new instance of the VolumeManager class.
@@ -84,7 +90,8 @@ public sealed class VolumeManager
 
     /// <summary>Registers a logical-volume factory without assembly scanning.</summary>
     /// <param name="factory">The factory to append. Enumeration order is unspecified.</param>
-    /// <remarks>Supports third-party volume mappings alongside the built-in factories.</remarks>
+    /// <remarks>Factories implementing <see cref="ILogicalDiskProvider"/> also participate in
+    /// <see cref="GetLogicalDisks"/>. Register factories before querying a manager.</remarks>
     public static void RegisterLogicalVolumeFactory(LogicalVolumeFactory factory)
     {
         if (factory == null) throw new ArgumentNullException(nameof(factory));
@@ -159,6 +166,8 @@ public sealed class VolumeManager
     public string AddDisk(VirtualDisk disk)
     {
         _needScan = true;
+        _logicalDisks = null;
+        _memberSnapshot = null;
         var ordinal = _disks.Count;
         _disks.Add(disk);
         return GetDiskId(ordinal);
@@ -200,6 +209,29 @@ public sealed class VolumeManager
         }
 
         return _logicalVolumes.Values.ToArray();
+    }
+
+    /// <summary>Discovers complete logical disks reconstructed by registered providers.</summary>
+    /// <returns>A snapshot of disk descriptors, including unavailable disks reported by providers.
+    /// Ordinary member disks and logical volumes are excluded. Ordering is unspecified.</returns>
+    /// <remarks>
+    /// This operation is independent of partition and volume discovery. It does not open the
+    /// reconstructed disks. Successful discovery is cached until the next call to either
+    /// <c>AddDisk</c> overload. A failed scan is retried on the next query.
+    /// The caller retains ownership of the members and must keep them open while using the results.
+    /// Serialize access to this manager and coordinate access to shared member streams.
+    /// </remarks>
+    /// <exception cref="InvalidDataException">A provider returned a missing or incorrectly keyed descriptor.</exception>
+    /// <exception cref="ArgumentException">Multiple providers reported the same disk identity.</exception>
+    public LogicalDiskInfo[] GetLogicalDisks()
+    {
+        if (_disks.Count == 0)
+        {
+            return [];
+        }
+
+        _logicalDisks ??= ScanForLogicalDisks();
+        return _logicalDisks.Values.ToArray();
     }
 
     /// <summary>
@@ -255,6 +287,34 @@ public sealed class VolumeManager
         _needScan = false;
     }
 
+    private Dictionary<string, LogicalDiskInfo> ScanForLogicalDisks()
+    {
+        Core.Formats.Register();
+        var result = new Dictionary<string, LogicalDiskInfo>(StringComparer.Ordinal);
+        foreach (var factory in LogicalVolumeFactories)
+        {
+            if (factory is not ILogicalDiskProvider provider)
+            {
+                continue;
+            }
+
+            // Isolate each provider so it cannot overwrite another provider's identity.
+            var mapped = new Dictionary<string, LogicalDiskInfo>(StringComparer.Ordinal);
+            provider.MapLogicalDisks(MemberSnapshot, mapped);
+            foreach (var entry in mapped)
+            {
+                if (entry.Value is null || entry.Key != entry.Value.Identity)
+                {
+                    throw new InvalidDataException("A logical disk mapping must be keyed by its disk identity.");
+                }
+
+                result.Add(entry.Key, entry.Value);
+            }
+        }
+
+        return result;
+    }
+
     private Dictionary<string, LogicalVolumeInfo> ScanForLogicalVolumes(IEnumerable<PhysicalVolumeInfo> physicalVols)
     {
         Core.Formats.Register();
@@ -281,7 +341,7 @@ public sealed class VolumeManager
 
         foreach (var volFactory in LogicalVolumeFactories)
         {
-            volFactory.MapDisks(_disks, result);
+            volFactory.MapDisks(volFactory is ILogicalDiskProvider ? MemberSnapshot : _disks, result);
         }
 
         return result;

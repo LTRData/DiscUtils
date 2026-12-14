@@ -29,6 +29,7 @@ namespace DiscUtils.Internal;
 /// Implementations can return custom mappings using the public <see cref="LogicalVolumeInfo"/> constructor.
 /// Register an instance with <see cref="VolumeManager.RegisterLogicalVolumeFactory(LogicalVolumeFactory)"/>
 /// or apply <see cref="LogicalVolumeFactoryAttribute"/> for generated or reflection-based discovery.
+/// Implement <see cref="ILogicalDiskProvider"/> as well to expose reconstructed whole disks.
 /// </remarks>
 public abstract class LogicalVolumeFactory
 {
