@@ -1,5 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using DiscUtils.StorageSpaces.Enums;
+using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 #if !NET8_0_OR_GREATER
 using DiscUtils.StorageSpaces.Compat;
 #endif

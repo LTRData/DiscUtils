@@ -6,9 +6,7 @@ using DiscUtils.StorageSpaces.Overlays;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.StorageSpaces.Store;
 using DiscUtils.StorageSpaces.Store.Internal;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.StorageSpaces;
 

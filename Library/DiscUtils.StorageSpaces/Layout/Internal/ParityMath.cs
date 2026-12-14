@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 #endif
 
 
+using LTRData.Extensions.Compatibility;
 #if NETFRAMEWORK || NETSTANDARD
 using DiscUtils.StorageSpaces.Compat;
 #endif

@@ -5,6 +5,7 @@ using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Layout;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.StorageSpaces.Volumes.Internal;
+using LTRData.Extensions.Buffers;
 using Xunit.Abstractions;
 
 namespace LibraryTests.StorageSpaces;

@@ -2,6 +2,8 @@ using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Layout;
 using DiscUtils.StorageSpaces.Layout.Internal;
 using DiscUtils.Streams;
+using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 #if !NET8_0_OR_GREATER
 using DiscUtils.StorageSpaces.Compat;
 

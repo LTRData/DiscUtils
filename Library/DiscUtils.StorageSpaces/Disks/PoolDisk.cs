@@ -3,6 +3,7 @@ using DiscUtils.Partitions;
 using DiscUtils.StorageSpaces.Disks.Internal;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.StorageSpaces.Store;
+using LTRData.Extensions.Compatibility;
 #if !NET8_0_OR_GREATER
 using DiscUtils.StorageSpaces.Compat;
 #endif

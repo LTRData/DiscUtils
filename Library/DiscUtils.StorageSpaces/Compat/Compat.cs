@@ -4,9 +4,9 @@
 
 #if !NET8_0_OR_GREATER
 using System.Buffers.Binary;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using LTRData.Extensions.Compatibility;
 using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Compat;
@@ -14,75 +14,10 @@ namespace DiscUtils.StorageSpaces.Compat;
 /// <summary>Extension-member polyfills for the targets before .NET 8.</summary>
 internal static class Compat
 {
-    extension(ArgumentNullException)
-    {
-        /// <summary>As <c>ArgumentNullException.ThrowIfNull</c> (.NET 6).</summary>
-        public static void ThrowIfNull(object? argument, [CallerArgumentExpression(nameof(argument))] string? paramName = null)
-        {
-            if (argument is null)
-            {
-                throw new ArgumentNullException(paramName);
-            }
-        }
-    }
-
-    extension(ArgumentOutOfRangeException)
-    {
-        /// <summary>As <c>ArgumentOutOfRangeException.ThrowIfNegative</c> (.NET 8).</summary>
-        public static void ThrowIfNegative<T>(T value, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-            where T : struct, IComparable<T>
-        {
-            if (value.CompareTo(default) < 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} ('{value}') must be a non-negative value.");
-            }
-        }
-
-        /// <summary>As <c>ArgumentOutOfRangeException.ThrowIfNegativeOrZero</c> (.NET 8).</summary>
-        public static void ThrowIfNegativeOrZero<T>(T value, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-            where T : struct, IComparable<T>
-        {
-            if (value.CompareTo(default) <= 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} ('{value}') must be a non-negative and non-zero value.");
-            }
-        }
-
-        /// <summary>As <c>ArgumentOutOfRangeException.ThrowIfGreaterThan</c> (.NET 8).</summary>
-        public static void ThrowIfGreaterThan<T>(T value, T other, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-            where T : IComparable<T>
-        {
-            if (value.CompareTo(other) > 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} ('{value}') must be less than or equal to '{other}'.");
-            }
-        }
-
-        /// <summary>As <c>ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual</c> (.NET 8).</summary>
-        public static void ThrowIfGreaterThanOrEqual<T>(T value, T other, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-            where T : IComparable<T>
-        {
-            if (value.CompareTo(other) >= 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} ('{value}') must be less than '{other}'.");
-            }
-        }
-
-        /// <summary>As <c>ArgumentOutOfRangeException.ThrowIfLessThan</c> (.NET 8).</summary>
-        public static void ThrowIfLessThan<T>(T value, T other, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-            where T : IComparable<T>
-        {
-            if (value.CompareTo(other) < 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} ('{value}') must be greater than or equal to '{other}'.");
-            }
-        }
-    }
-
     extension(uint)
     {
         /// <summary>As <c>uint.IsPow2</c> (.NET 7).</summary>
-        public static bool IsPow2(uint value) => value != 0 && (value & (value - 1)) == 0;
+        public static bool IsPow2(uint value) => MathUtilities.IsPowerOfTwo(value);
     }
 
     extension(BinaryPrimitives)
@@ -230,27 +165,6 @@ internal static class Compat
         }
     }
 #endif
-
-#if NETFRAMEWORK && !NET471_OR_GREATER
-    extension<T>(IEnumerable<T> source)
-    {
-        /// <summary>As <c>Enumerable.Prepend</c> (.NET Framework 4.7.1): <paramref name="element" />, then the source, lazily.</summary>
-        public IEnumerable<T> Prepend(T element)
-        {
-            ArgumentNullException.ThrowIfNull(source);
-            return PrependIterator(source, element);
-        }
-    }
-
-    private static IEnumerable<T> PrependIterator<T>(IEnumerable<T> source, T element)
-    {
-        yield return element;
-        foreach (var item in source)
-        {
-            yield return item;
-        }
-    }
-#endif
 }
 
 #if !NETSTANDARD2_1_OR_GREATER
@@ -296,24 +210,6 @@ internal static class BitOperations
         if (value == 0)
         {
             return 32;
-        }
-
-        var count = 0;
-        while ((value & 1) == 0)
-        {
-            value >>= 1;
-            count++;
-        }
-
-        return count;
-    }
-
-    /// <summary>The number of trailing zero bits; 64 for zero.</summary>
-    public static int TrailingZeroCount(ulong value)
-    {
-        if (value == 0)
-        {
-            return 64;
         }
 
         var count = 0;

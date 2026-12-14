@@ -3,9 +3,7 @@ using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Layout;
 using DiscUtils.StorageSpaces.Overlays.Internal;
 using DiscUtils.StorageSpaces.Records;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.StorageSpaces.Overlays;
 

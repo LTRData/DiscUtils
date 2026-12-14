@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using LTRData.Extensions.Compatibility;
 #if !NET8_0_OR_GREATER
 using DiscUtils.StorageSpaces.Compat;
 

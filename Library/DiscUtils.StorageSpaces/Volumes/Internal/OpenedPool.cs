@@ -1,8 +1,6 @@
 using DiscUtils.StorageSpaces.Disks;
 using DiscUtils.StorageSpaces.Records;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.StorageSpaces.Volumes.Internal;
 
