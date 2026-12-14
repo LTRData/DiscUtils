@@ -81,17 +81,21 @@
     </PackageReference>
   </ItemGroup>
 
+  <ItemGroup Condition="!$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net5.0')) And $([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'netstandard2.0'))">
+	<PackageReference Include="Microsoft.Bcl.TimeProvider" Version="*" />
+  </ItemGroup>
+
   <ItemGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net5.0'))">
-    <ProjectReference Include="..\..\Utilities\DiskDump\DiskDump.csproj" />
-    <ProjectReference Include="..\..\Utilities\VolInfo\VolInfo.csproj" />
-    <PackageReference Include="K4os.Compression.LZ4" Version="1.3.*" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.*" />
-    <PackageReference Include="xunit.extensibility.core" Version="2.9.*" />
-    <PackageReference Include="xunit" Version="2.9.*" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.*">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
+	<ProjectReference Include="..\..\Utilities\DiskDump\DiskDump.csproj" />
+	<ProjectReference Include="..\..\Utilities\VolInfo\VolInfo.csproj" />
+	<PackageReference Include="K4os.Compression.LZ4" Version="1.3.*" />
+	<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.*" />
+	<PackageReference Include="xunit.extensibility.core" Version="2.9.*" />
+	<PackageReference Include="xunit" Version="2.9.*" />
+	<PackageReference Include="xunit.runner.visualstudio" Version="2.8.*">
+	  <PrivateAssets>all</PrivateAssets>
+	  <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+	</PackageReference>
   </ItemGroup>
 
   <ItemGroup>

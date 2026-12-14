@@ -53,7 +53,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </summary>
     /// <param name="flushToDisk">Whether to request a disk flush from supporting backing streams.</param>
     /// <remarks>
-    /// The default implementation calls <see cref="Flush()"/>. A stream without a stronger flush
+    /// The default implementation calls <see cref="Flush"/>. A stream without a stronger flush
     /// contract cannot guarantee that its data has reached durable storage.
     /// </remarks>
     public virtual void Flush(bool flushToDisk) => Flush();
@@ -174,10 +174,14 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual void Clear(int count)
     {
+#if NET8_0_OR_GREATER
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+#else
         if (count < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(count));
         }
+#endif
 
         byte[]? array = null;
 
@@ -215,10 +219,14 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
     {
+#if NET8_0_OR_GREATER
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+#else
         if (count < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(count));
         }
+#endif
 
         cancellationToken.ThrowIfCancellationRequested();
         if (count == 0)

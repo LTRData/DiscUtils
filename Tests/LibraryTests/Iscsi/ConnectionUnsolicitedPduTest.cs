@@ -245,7 +245,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
     }
 
     [Fact]
-    public void AsyncMessageDuringCommandFailsTheCommandInsteadOfBeingSkipped()
+    public async Task AsyncMessageDuringCommandFailsTheCommandInsteadOfBeingSkipped()
     {
         using var target = FakeTarget.Start();
         var session = target.Login();
@@ -260,10 +260,16 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
             });
 
             var command = Task.Run(() => session.GetLuns());
-            Assert.True(Task.WaitAny([command], TestTimeout) == 0, "The command did not complete");
-            var ex = Assert.IsAssignableFrom<IscsiException>(command.Exception?.InnerException);
+            Assert.True(await Task.WhenAny(command, Task.Delay(TestTimeout)) == command, "The command did not complete");
+            var ex = Assert.IsType<IscsiException>(command.Exception?.InnerException, exactMatch: false);
             Assert.Contains("Asynchronous Message", ex.Message);
+#if NET462_OR_GREATER || NETCOREAPP
+            await responder.WaitAsync(TestTimeout, TimeProvider.System);
+#else
+#pragma warning disable xUnit1031 // Do not use blocking task operations in test method
             responder.Wait(TestTimeout);
+#pragma warning restore xUnit1031 // Do not use blocking task operations in test method
+#endif
 
             AssertFaulted(session);
         }
@@ -505,7 +511,7 @@ public sealed class ConnectionUnsolicitedPduTest : IDisposable
         // usable, the command is sent and waits for a response this target never sends: fail instead of hanging.
         var command = Task.Run(() => session.GetLuns());
         Assert.True(Task.WaitAny([command], TimeSpan.FromSeconds(15)) == 0, "The command was sent: the connection was not faulted");
-        var ex = Assert.IsAssignableFrom<IscsiException>(command.Exception?.InnerException);
+        var ex = Assert.IsType<IscsiException>(command.Exception?.InnerException, exactMatch: false);
         Assert.Contains("can no longer be used", ex.Message);
         return (ex.InnerException as IscsiException) ?? ex;
     }
