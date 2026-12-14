@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity.AccessControl;
 
@@ -146,14 +147,7 @@ public sealed class RawAcl : GenericAcl
 
     public void InsertAce(int index, GenericAce ace)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(ace);
-#else
-        if (ace == null)
-        {
-            throw new ArgumentNullException(nameof(ace));
-        }
-#endif
 
         _list.Insert(index, ace);
     }

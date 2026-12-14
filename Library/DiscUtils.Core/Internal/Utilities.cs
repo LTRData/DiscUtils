@@ -22,6 +22,7 @@
 
 using DiscUtils.Archives;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using LTRData.Extensions.Split;
 using System;
 using System.Collections.Concurrent;
@@ -418,14 +419,7 @@ public static class Utilities
     /// </remarks>
     public static Func<string, bool>? ConvertWildcardsToRegEx(string? pattern, bool ignoreCase)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(pattern);
-#else
-        if (pattern is null)
-        {
-            throw new ArgumentNullException(nameof(pattern));
-        }
-#endif
 
         if (pattern is "*" or "*.*")
         {

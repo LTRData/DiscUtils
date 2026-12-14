@@ -28,6 +28,7 @@ using System.Runtime.InteropServices;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Fat;
 
@@ -101,14 +102,7 @@ internal struct FatFileName : IEquatable<FatFileName>
 
     public readonly FatFileName ReplaceShortName(string name, FastEncodingTable encodingTable)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(name);
-#else
-        if (name is null)
-        {
-            throw new ArgumentNullException(nameof(name));
-        }
-#endif
 
         var idx = 0;
         var indexOfDot = -1;
@@ -366,14 +360,7 @@ internal struct FatFileName : IEquatable<FatFileName>
     /// <returns>The <see cref="FatFileName"/> instance.</returns>
     public static FatFileName FromName(string name, FastEncodingTable encodingTable, Func<string, bool> shortNameExistFunction)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(name);
-#else
-        if (name is null)
-        {
-            throw new ArgumentNullException(nameof(name));
-        }
-#endif
 
         if (name.Length > 255)
         {

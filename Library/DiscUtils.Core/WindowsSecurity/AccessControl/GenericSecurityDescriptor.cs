@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity.AccessControl;
 
@@ -53,14 +54,7 @@ public abstract class GenericSecurityDescriptor
 
     public void GetBinaryForm(byte[] binaryForm, int offset)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(binaryForm);
-#else
-        if (null == binaryForm)
-        {
-            throw new ArgumentNullException(nameof(binaryForm));
-        }
-#endif
 
         var binaryLength = BinaryLength;
         if (offset < 0 || offset > binaryForm.Length - binaryLength)

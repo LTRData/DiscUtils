@@ -2,6 +2,7 @@
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams.Compatibility;
 
@@ -24,28 +25,14 @@ public abstract class CompatibilityStream : Stream
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(buffer);
-#else
-        if (buffer == null)
-        {
-            throw new ArgumentNullException(nameof(buffer));
-        }
-#endif
 
         return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(buffer);
-#else
-        if (buffer == null)
-        {
-            throw new ArgumentNullException(nameof(buffer));
-        }
-#endif
 
         return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }

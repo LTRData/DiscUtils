@@ -22,6 +22,7 @@
 
 using System;
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.HfsPlus;
 
@@ -68,14 +69,7 @@ internal class AttributeKey : BTreeKey
 
     public int CompareTo(AttributeKey other)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(other);
-#else
-        if (other == null)
-        {
-            throw new ArgumentNullException(nameof(other));
-        }
-#endif
 
         if (FileId != other.FileId)
         {

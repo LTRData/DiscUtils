@@ -28,6 +28,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Vhd;
 
@@ -51,7 +52,6 @@ public class DynamicStream : MappedStream
     internal DynamicStream(Stream fileStream, DynamicHeader dynamicHeader, long length, SparseStream parentStream,
                          Ownership ownsParentStream)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(fileStream);
         ArgumentNullException.ThrowIfNull(dynamicHeader);
         ArgumentNullException.ThrowIfNull(parentStream);
@@ -59,26 +59,8 @@ public class DynamicStream : MappedStream
         _fileStream = fileStream;
         _dynamicHeader = dynamicHeader;
         _parentStream = parentStream;
-#else
-        _fileStream = fileStream
-            ?? throw new ArgumentNullException(nameof(fileStream));
 
-        _dynamicHeader = dynamicHeader
-            ?? throw new ArgumentNullException(nameof(dynamicHeader));
-
-        _parentStream = parentStream
-            ?? throw new ArgumentNullException(nameof(parentStream));
-
-#endif
-
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-#else
-        if (length < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length), length, "Negative lengths not allowed");
-        }
-#endif
 
         _length = length;
         _ownsParentStream = ownsParentStream;

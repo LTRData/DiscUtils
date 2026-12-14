@@ -23,6 +23,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -37,13 +38,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long RoundUp(long value, long unit)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(value);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(unit);
-#else
-        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
-        if (unit <= 0) throw new ArgumentOutOfRangeException(nameof(unit));
-#endif
 
         if (IsPowerOfTwo((ulong)unit))
         {
@@ -73,13 +69,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int RoundUp(int value, int unit)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(value);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(unit);
-#else
-        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
-        if (unit <= 0) throw new ArgumentOutOfRangeException(nameof(unit));
-#endif
 
         if (IsPowerOfTwo((uint)unit))
         {
@@ -109,13 +100,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long RoundDown(long value, long unit)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(value);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(unit);
-#else
-        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
-        if (unit <= 0) throw new ArgumentOutOfRangeException(nameof(unit));
-#endif
 
         if (IsPowerOfTwo((ulong)unit))
         {
@@ -134,13 +120,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int RoundDown(int value, int unit)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(value);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(unit);
-#else
-        if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
-        if (unit <= 0) throw new ArgumentOutOfRangeException(nameof(unit));
-#endif
 
         if (IsPowerOfTwo((uint)unit))
         {
@@ -159,13 +140,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Ceil(int numerator, int denominator)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(numerator);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(denominator);
-#else
-        if (numerator < 0) throw new ArgumentOutOfRangeException(nameof(numerator));
-        if (denominator <= 0) throw new ArgumentOutOfRangeException(nameof(denominator));
-#endif
 
         if (IsPowerOfTwo(denominator))
         {
@@ -189,13 +165,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint Ceil(uint numerator, uint denominator)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(numerator);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(denominator);
-#else
-        if (numerator < 0) throw new ArgumentOutOfRangeException(nameof(numerator));
-        if (denominator <= 0) throw new ArgumentOutOfRangeException(nameof(denominator));
-#endif
 
         if (IsPowerOfTwo(denominator))
         {
@@ -219,13 +190,8 @@ public static class MathUtilities
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long Ceil(long numerator, long denominator)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(numerator);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(denominator);
-#else
-        if (numerator < 0) throw new ArgumentOutOfRangeException(nameof(numerator));
-        if (denominator <= 0) throw new ArgumentOutOfRangeException(nameof(denominator));
-#endif
 
         if (IsPowerOfTwo((ulong)denominator))
         {

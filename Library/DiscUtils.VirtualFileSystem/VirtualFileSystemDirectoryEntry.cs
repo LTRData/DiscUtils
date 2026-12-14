@@ -2,6 +2,7 @@
 using System.IO;
 using System.Linq;
 using DiscUtils.Core.WindowsSecurity.AccessControl;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.VirtualFileSystem;
 
@@ -38,12 +39,8 @@ public abstract class VirtualFileSystemDirectoryEntry
 
     internal VirtualFileSystemDirectoryEntry(VirtualFileSystem fileSystem)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(fileSystem);
         FileSystem = fileSystem;
-#else
-        FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
-#endif
     }
 
     internal VirtualFileSystemDirectoryEntry(VirtualFileSystemDirectory parent, string name)

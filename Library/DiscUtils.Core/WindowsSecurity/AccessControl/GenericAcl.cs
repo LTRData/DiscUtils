@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity.AccessControl;
 
@@ -31,14 +32,7 @@ public abstract class GenericAcl : ICollection
 
     public void CopyTo(GenericAce[] array, int index)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(array);
-#else
-        if (array == null)
-        {
-            throw new ArgumentNullException(nameof(array));
-        }
-#endif
 
 #if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(index);
