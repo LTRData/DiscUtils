@@ -8,7 +8,7 @@
   </PropertyGroup>
   
   <ItemGroup>
-    <PackageReference Include="LTRData.Extensions" Version="1.0.*" />
+    <PackageReference Include="LTRData.Extensions" Version="1.0.25" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0' Or $([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net461'))">
