@@ -1,5 +1,4 @@
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Streams;
 
 namespace DiscUtils.ReFs.Entries.Files;

@@ -1,23 +1,10 @@
-// Polyfills for BCL APIs missing on the older target frameworks. Members that exist on a
-// framework always win over these extensions, so they are only compiled where needed.
-
+// Compatibility members without an equivalent in the referenced libraries.
 #if !NET8_0_OR_GREATER
-using System.Text;
-
 namespace DiscUtils.ReFs.Compat;
 
 internal static class Compat
 {
-    extension(Encoding encoding)
-    {
-        public string GetString(ReadOnlySpan<byte> bytes) => bytes.IsEmpty ? string.Empty : encoding.GetString(bytes.ToArray());
-    }
-
-    extension(Encoding)
-    {
-        public static Encoding Latin1 => Encoding.GetEncoding(28591);
-    }
-
+    // Keep uppercase hexadecimal keys in the stream-set diagnostics.
     extension(Convert)
     {
         public static string ToHexString(ReadOnlySpan<byte> bytes)
@@ -34,56 +21,7 @@ internal static class Compat
         }
     }
 
-    extension(BitConverter)
-    {
-        public static bool TryWriteBytes(Span<byte> destination, uint value)
-        {
-            if (destination.Length < sizeof(uint))
-            {
-                return false;
-            }
-
-            for (var i = 0; i < sizeof(uint); i++)
-            {
-                destination[i] = (byte)(value >> (8 * i));
-            }
-
-            return true;
-        }
-
-        public static bool TryWriteBytes(Span<byte> destination, ulong value)
-        {
-            if (destination.Length < sizeof(ulong))
-            {
-                return false;
-            }
-
-            for (var i = 0; i < sizeof(ulong); i++)
-            {
-                destination[i] = (byte)(value >> (8 * i));
-            }
-
-            return true;
-        }
-
-        public static bool TryWriteBytes(Span<byte> destination, ushort value)
-        {
-            if (destination.Length < sizeof(ushort))
-            {
-                return false;
-            }
-
-            destination[0] = (byte)value;
-            destination[1] = (byte)(value >> 8);
-            return true;
-        }
-    }
-
-    extension(uint)
-    {
-        public static bool IsPow2(uint value) => value != 0 && (value & (value - 1)) == 0;
-    }
-
+#if !NETSTANDARD2_1_OR_GREATER
     extension<TKey, TValue>(KeyValuePair<TKey, TValue> pair)
     {
         public void Deconstruct(out TKey key, out TValue value)
@@ -105,8 +43,7 @@ internal static class Compat
             dictionary.Add(key, value);
             return true;
         }
-
-        public TValue? GetValueOrDefault(TKey key) => dictionary.TryGetValue(key, out var value) ? value : default;
     }
+#endif
 }
 #endif

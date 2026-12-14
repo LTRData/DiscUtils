@@ -1,7 +1,7 @@
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Compression;
 using DiscUtils.ReFs.Compression.Enums;
 using DiscUtils.ReFs.SystemTables.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.SystemTables;
 
@@ -32,7 +32,7 @@ internal readonly record struct ContainerRecord
         Format = (CompressionFormat)value.U16(0x30);
         ChunkSize = value.U32(0x34);
         uint runCount = value.U32(0x4C);
-        if (!uint.IsPow2(Size) || runCount == 0 || runCount > MaxRuns || value.Length < RunsOffset + RunLength * (int)runCount)
+        if (!MathUtilities.IsPowerOfTwo(Size) || runCount == 0 || runCount > MaxRuns || value.Length < RunsOffset + RunLength * (int)runCount)
         {
             throw new NotSupportedException($"Container {Id}: unsupported layout (size {Size}, runs {runCount}).");
         }

@@ -1,6 +1,4 @@
-﻿using DiscUtils.ReFs.Compat;
-
-namespace DiscUtils.ReFs.Diagnostics;
+﻿namespace DiscUtils.ReFs.Diagnostics;
 
 /// <summary>One component of a redo record's table path.</summary>
 /// <param name="Kind">The component kind (<see cref="RootKind"/> for the table's object id).</param>

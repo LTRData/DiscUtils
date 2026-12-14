@@ -22,13 +22,6 @@ internal static class Hashing
 
     private static ulong MergeRound(ulong acc, ulong val) => ((acc ^ Round(0, val)) * P1) + P4;
 
-    private static ulong Read64(ReadOnlySpan<byte> s, int o)
-        => s[o] | ((ulong)s[o + 1] << 8) | ((ulong)s[o + 2] << 16) | ((ulong)s[o + 3] << 24)
-           | ((ulong)s[o + 4] << 32) | ((ulong)s[o + 5] << 40) | ((ulong)s[o + 6] << 48) | ((ulong)s[o + 7] << 56);
-
-    private static uint Read32(ReadOnlySpan<byte> s, int o)
-        => s[o] | ((uint)s[o + 1] << 8) | ((uint)s[o + 2] << 16) | ((uint)s[o + 3] << 24);
-
     /// <summary>XXH64 with seed 0.</summary>
     public static ulong XxHash64(ReadOnlySpan<byte> data)
     {
@@ -45,10 +38,10 @@ internal static class Hashing
 
             while (p <= length - 32)
             {
-                v1 = Round(v1, Read64(data, p));
-                v2 = Round(v2, Read64(data, p + 8));
-                v3 = Round(v3, Read64(data, p + 16));
-                v4 = Round(v4, Read64(data, p + 24));
+                v1 = Round(v1, data.U64(p));
+                v2 = Round(v2, data.U64(p + 8));
+                v3 = Round(v3, data.U64(p + 16));
+                v4 = Round(v4, data.U64(p + 24));
                 p += 32;
             }
 
@@ -67,14 +60,14 @@ internal static class Hashing
 
         while (p <= length - 8)
         {
-            h ^= Round(0, Read64(data, p));
+            h ^= Round(0, data.U64(p));
             h = (Rotl(h, 27) * P1) + P4;
             p += 8;
         }
 
         if (p <= length - 4)
         {
-            h ^= Read32(data, p) * P1;
+            h ^= data.U32(p) * P1;
             h = (Rotl(h, 23) * P2) + P3;
             p += 4;
         }

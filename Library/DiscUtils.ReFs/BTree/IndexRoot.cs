@@ -1,5 +1,3 @@
-using DiscUtils.ReFs.Compat;
-
 namespace DiscUtils.ReFs.BTree;
 
 /// <summary>

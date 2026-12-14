@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using DiscUtils.ReFs.BTree;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount;
 
 namespace DiscUtils.ReFs.SystemTables;

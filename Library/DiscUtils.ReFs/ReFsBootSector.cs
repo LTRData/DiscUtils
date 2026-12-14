@@ -46,7 +46,7 @@ internal static class ReFsBootSector
 
         var bytesPerSector = EndianUtilities.ToUInt32LittleEndian(data[BytesPerSectorOffset..]);
 
-        if (bytesPerSector is < 512 or > 4096 || (bytesPerSector & (bytesPerSector - 1)) != 0)
+        if (bytesPerSector is < 512 or > 4096 || !MathUtilities.IsPowerOfTwo(bytesPerSector))
         {
             return false;
         }

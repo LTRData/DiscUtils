@@ -1,5 +1,4 @@
 using DiscUtils.ReFs.Checksums;
-using DiscUtils.ReFs.Compat;
 #if NET46
 using DiscUtils.Streams.Compatibility;
 #endif

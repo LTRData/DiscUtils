@@ -1,6 +1,6 @@
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Replay.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.BTree.Editing;
 
@@ -273,15 +273,15 @@ internal sealed class StreamRunTable
     private static EmbeddedRow ToRow(Entry run)
     {
         var key = new byte[12];
-        BitConverter.TryWriteBytes(key.AsSpan(0), run.Vcn);
-        BitConverter.TryWriteBytes(key.AsSpan(8), run.Count);
+        EndianUtilities.WriteBytesLittleEndian(run.Vcn, key, 0);
+        EndianUtilities.WriteBytesLittleEndian(run.Count, key, 8);
 
         var checksumLength = run.Flags.HasFlag(EntryProperties.Checksums) ? run.Checksums?.Length ?? 0 : 0;
         var size = HeaderLength + checksumLength; // exact: the size field is not padded (the node pads between entries)
         var entry = new byte[size];
-        BitConverter.TryWriteBytes(entry.AsSpan(0), run.RawLcn);
-        BitConverter.TryWriteBytes(entry.AsSpan(8), (ushort)run.Flags);
-        BitConverter.TryWriteBytes(entry.AsSpan(10), (ushort)size);
+        EndianUtilities.WriteBytesLittleEndian(run.RawLcn, entry, 0);
+        EndianUtilities.WriteBytesLittleEndian((ushort)run.Flags, entry, 8);
+        EndianUtilities.WriteBytesLittleEndian((ushort)size, entry, 10);
         key.CopyTo(entry, 12);
         run.Checksums?.CopyTo(entry, HeaderLength);
 

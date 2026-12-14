@@ -1,5 +1,4 @@
 using DiscUtils.ReFs.BTree;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount;
 
 namespace DiscUtils.ReFs.Compression;
