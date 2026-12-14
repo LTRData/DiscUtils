@@ -12,6 +12,7 @@ using DiscUtils.Streams;
 using DiscUtils.ExFat.Internal.Partition.Entries;
 using DiscUtils.ExFat.Internal.IO;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ExFat.Internal.Partition;
 /// <summary>
@@ -397,45 +398,35 @@ public partial class ExFatPartition : IClusterWriter, IDisposable
         // ExFatAllocationBitmap is thread-safe, so no need to lock here
         GetAllocationBitmap().Free(cluster);
 
+    private void ValidateClusterRange(byte[] clusterBuffer, int offset, int length)
+    {
+        ArgumentNullException.ThrowIfNull(clusterBuffer);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+
+        var clusterSize = BytesPerCluster;
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, clusterSize);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, clusterSize - offset);
+        if (length > clusterBuffer.Length - offset)
+        {
+            throw new ArgumentException("Buffer is too small.", nameof(clusterBuffer));
+        }
+    }
+
     /// <inheritdoc />
     /// <summary>
     /// Reads one cluster.
     /// </summary>
     /// <param name="cluster">The cluster number.</param>
     /// <param name="clusterBuffer">The cluster buffer. It must be large enough to contain full cluster</param>
-    /// <param name="offset"></param>
-    /// <param name="length"></param>
-    /// <exception cref="T:System.ArgumentOutOfRangeException">
-    /// length
-    /// or
-    /// length
-    /// or
-    /// offset
-    /// </exception>
+    /// <param name="offset">Starting byte offset in <paramref name="clusterBuffer"/>.</param>
+    /// <param name="length">Number of bytes to transfer. The range must fit within one cluster.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="clusterBuffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or exceeds the cluster size.</exception>
+    /// <exception cref="ArgumentException">The range exceeds the buffer.</exception>
     public void ReadCluster(Cluster cluster, byte[] clusterBuffer, int offset, int length)
     {
-#if NET8_0_OR_GREATER
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(length + offset, BytesPerCluster);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-#else
-        if (length + offset > BytesPerCluster)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (length < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (offset < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        }
-#endif
+        ValidateClusterRange(clusterBuffer, offset, length);
 
         _streamLock.Wait();
         try
@@ -455,40 +446,15 @@ public partial class ExFatPartition : IClusterWriter, IDisposable
     /// </summary>
     /// <param name="cluster">The cluster number.</param>
     /// <param name="clusterBuffer">The cluster buffer. It must be large enough to contain full cluster</param>
-    /// <param name="offset"></param>
-    /// <param name="length"></param>
+    /// <param name="offset">Starting byte offset in <paramref name="clusterBuffer"/>.</param>
+    /// <param name="length">Number of bytes to transfer. The range must fit within one cluster.</param>
     /// <param name="cancellationToken"></param>
-    /// <exception cref="T:System.ArgumentOutOfRangeException">
-    /// length
-    /// or
-    /// length
-    /// or
-    /// offset
-    /// </exception>
+    /// <exception cref="ArgumentNullException"><paramref name="clusterBuffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or exceeds the cluster size.</exception>
+    /// <exception cref="ArgumentException">The range exceeds the buffer.</exception>
     public async ValueTask ReadClusterAsync(Cluster cluster, byte[] clusterBuffer, int offset, int length, CancellationToken cancellationToken)
     {
-#if NET8_0_OR_GREATER
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(length + offset, BytesPerCluster);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-#else
-        if (length + offset > BytesPerCluster)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (length < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (offset < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        }
-#endif
+        ValidateClusterRange(clusterBuffer, offset, length);
 
         await _streamLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -508,39 +474,14 @@ public partial class ExFatPartition : IClusterWriter, IDisposable
     /// </summary>
     /// <param name="cluster">The cluster.</param>
     /// <param name="clusterBuffer">The cluster buffer.</param>
-    /// <param name="offset"></param>
-    /// <param name="length"></param>
-    /// <exception cref="T:System.ArgumentOutOfRangeException">
-    /// length
-    /// or
-    /// length
-    /// or
-    /// offset
-    /// </exception>
+    /// <param name="offset">Starting byte offset in <paramref name="clusterBuffer"/>.</param>
+    /// <param name="length">Number of bytes to transfer. The range must fit within one cluster.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="clusterBuffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or exceeds the cluster size.</exception>
+    /// <exception cref="ArgumentException">The range exceeds the buffer.</exception>
     public void WriteCluster(Cluster cluster, byte[] clusterBuffer, int offset, int length)
     {
-#if NET8_0_OR_GREATER
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(length + offset, BytesPerCluster);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-#else
-        if (length + offset > BytesPerCluster)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (length < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (offset < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        }
-#endif
+        ValidateClusterRange(clusterBuffer, offset, length);
 
         _streamLock.Wait();
         try
@@ -560,40 +501,15 @@ public partial class ExFatPartition : IClusterWriter, IDisposable
     /// </summary>
     /// <param name="cluster">The cluster.</param>
     /// <param name="clusterBuffer">The cluster buffer.</param>
-    /// <param name="offset"></param>
-    /// <param name="length"></param>
+    /// <param name="offset">Starting byte offset in <paramref name="clusterBuffer"/>.</param>
+    /// <param name="length">Number of bytes to transfer. The range must fit within one cluster.</param>
     /// <param name="cancellationToken"></param>
-    /// <exception cref="T:System.ArgumentOutOfRangeException">
-    /// length
-    /// or
-    /// length
-    /// or
-    /// offset
-    /// </exception>
+    /// <exception cref="ArgumentNullException"><paramref name="clusterBuffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The range is negative or exceeds the cluster size.</exception>
+    /// <exception cref="ArgumentException">The range exceeds the buffer.</exception>
     public async ValueTask WriteClusterAsync(Cluster cluster, byte[] clusterBuffer, int offset, int length, CancellationToken cancellationToken)
     {
-#if NET8_0_OR_GREATER
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(length + offset, BytesPerCluster);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-#else
-        if (length + offset > BytesPerCluster)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (length < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(length));
-        }
-
-        if (offset < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        }
-#endif
+        ValidateClusterRange(clusterBuffer, offset, length);
 
         await _streamLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try

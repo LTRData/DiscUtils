@@ -63,6 +63,8 @@ compiler-version considerations.
 
 Large independently generated storage fixtures are maintained separately in [LTRData/Test-Fixtures](https://github.com/LTRData/Test-Fixtures). For the existing NTFS fixture tests, point `DISCUTILS_DATASET` at the directory containing the provider folders (for example `/path/to/Test-Fixtures/dataset`). Check the current test resolver for additional supported forms and provider-specific options. Do not assume CI has this dataset.
 
+The optional LVM2 image-pair tests use the separate `LVM-fixtures.md` fixture set. Set `DISCUTILS_LVM_FIXTURES` to the directory containing both `lvm-<layout>-1.raw` and `lvm-<layout>-2.raw` for each of `linear`, `raid0` and `raid1`. Run with `--filter FullyQualifiedName~LibraryTests.Lvm` to check discovery, ext4 labels, space counts against Linux `statfs` and the SHA-256 hashes of `payload.txt`. Without this variable, the synthetic mapping tests still run.
+
 Keep reference images read-only; use disposable images for mutation and native checker workloads. Report fixture revision, manifest coverage, actual reference comparisons, missing or excluded images and optional native dependencies. Unconfigured optional fixtures may skip; a configured but invalid dataset or required listed file missing must not silently turn a failed qualification into a pass. Compare portable manifest keys independently of host path separators while keeping original filesystem paths for I/O.
 
 ### Baseline and hosted verification
@@ -70,6 +72,14 @@ Keep reference images read-only; use disposable images for mutation and native c
 For shared-library or large integration changes, record the baseline revision, preserve individual test outcomes and run affected modern and legacy targets. Verify all relevant target-framework builds; a modern build is not evidence that the desktop or .NET Standard targets compile. On Linux, suitable Mono-based execution may supplement desktop verification; record the actual runtime and selection, and do not claim Windows-native coverage from it. Compare published API metadata and representative precompiled consumers when changing shared APIs.
 
 Distinguish product failures from runner acquisition, approval, testhost startup and dependency failures. A queued or unexecuted job is not a passing test. Inspect actual logs and failed assertions before retrying; do not weaken tests or change target declarations to obtain green CI. Preserve local working files and linked build outputs when redirecting build artifacts or cleaning intermediates.
+
+### Cross-target consumer checks
+
+When public or protected contracts vary by target, including conditional types, interface members and extension methods, check two independent cases. First compare the base and proposed assemblies for the same target using metadata and a caller compiled against the base. Also check that a consumer built for an older target works when a host selects another compatible asset of the **same package version**.
+
+- Pick a representative pair for each affected difference, for example a `netstandard2.0` library in a `net11.0` application or a `net46` library in a `net48` application. Inspect the selected reference and runtime assets.
+- Compile a small caller or external interface implementation once against the older target. Run that unchanged binary with the matching asset as a control and with the asset selected by the newer host. Verify the assembly actually loaded, type loading, member resolution and behavior, including dispatch where relevant.
+- Separately compile representative source on affected targets to check overload resolution and extension ambiguity. Compare failures against the base under the same conditions. Record the targets, runtime, selected assets, results and any checks that could not be run.
 
 ### Compiler, analyzer and style verification
 

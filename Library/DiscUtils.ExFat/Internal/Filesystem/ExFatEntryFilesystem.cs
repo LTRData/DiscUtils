@@ -8,6 +8,7 @@ using DiscUtils.ExFat.Internal.Partition.Entries;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ExFat.Internal.Filesystem;
 /// <summary>
@@ -94,14 +95,7 @@ public class ExFatEntryFilesystem(ExFatPartition partition, ExFatOptions options
     /// <exception cref="InvalidOperationException"></exception>
     public IEnumerable<ExFatFilesystemEntry> EnumerateFileSystemEntries(ExFatFilesystemEntry directoryEntry)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(directoryEntry);
-#else
-        if (directoryEntry == null)
-        {
-            throw new ArgumentNullException(nameof(directoryEntry));
-        }
-#endif
 
         if (!directoryEntry.IsDirectory)
         {
@@ -130,14 +124,7 @@ public class ExFatEntryFilesystem(ExFatPartition partition, ExFatOptions options
     /// <exception cref="InvalidOperationException"></exception>
     public ExFatFilesystemEntry FindChild(ExFatFilesystemEntry directoryEntry, string name)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(directoryEntry);
-#else
-        if (directoryEntry == null)
-        {
-            throw new ArgumentNullException(nameof(directoryEntry));
-        }
-#endif
 
         if (!directoryEntry.IsDirectory)
         {
@@ -308,14 +295,7 @@ public class ExFatEntryFilesystem(ExFatPartition partition, ExFatOptions options
     /// <exception cref="IOException"></exception>
     public ExFatFilesystemEntry CreateDirectory(ExFatFilesystemEntry parentDirectoryEntry, string directoryName)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(parentDirectoryEntry);
-#else
-        if (parentDirectoryEntry == null)
-        {
-            throw new ArgumentNullException(nameof(parentDirectoryEntry));
-        }
-#endif
 
         if (!parentDirectoryEntry.IsDirectory)
         {

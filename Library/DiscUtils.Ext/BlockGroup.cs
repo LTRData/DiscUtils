@@ -29,10 +29,6 @@ internal class BlockGroup64 : BlockGroup
 {
     private int _descriptorSize;
 
-    public uint BlockBitmapBlockHigh;
-    public uint InodeBitmapBlockHigh;
-    public uint InodeTableBlockHigh;
-    public ushort FreeBlocksCountHigh;
     public ushort FreeInodesCountHigh;
     public ushort UsedDirsCountHigh;
 
@@ -47,10 +43,10 @@ internal class BlockGroup64 : BlockGroup
     {
         base.ReadFrom(buffer);
 
-        BlockBitmapBlockHigh = EndianUtilities.ToUInt32LittleEndian(buffer[0x20..]);
-        InodeBitmapBlockHigh = EndianUtilities.ToUInt32LittleEndian(buffer[0x24..]);
-        InodeTableBlockHigh = EndianUtilities.ToUInt32LittleEndian(buffer[0x28..]);
-        FreeBlocksCountHigh = EndianUtilities.ToUInt16LittleEndian(buffer[0x2C..]);
+        BlockBitmapBlock |= (long)EndianUtilities.ToUInt32LittleEndian(buffer[0x20..]) << 32;
+        InodeBitmapBlock |= (long)EndianUtilities.ToUInt32LittleEndian(buffer[0x24..]) << 32;
+        InodeTableBlock |= (long)EndianUtilities.ToUInt32LittleEndian(buffer[0x28..]) << 32;
+        FreeBlocksCount |= (uint)EndianUtilities.ToUInt16LittleEndian(buffer[0x2C..]) << 16;
         FreeInodesCountHigh = EndianUtilities.ToUInt16LittleEndian(buffer[0x2E..]);
         UsedDirsCountHigh = EndianUtilities.ToUInt16LittleEndian(buffer[0x30..]);
 
@@ -62,11 +58,11 @@ internal class BlockGroup : IByteArraySerializable
 {
     public const int DescriptorSize = 32;
 
-    public uint BlockBitmapBlock;
-    public ushort FreeBlocksCount;
+    public long BlockBitmapBlock;
+    public uint FreeBlocksCount;
     public ushort FreeInodesCount;
-    public uint InodeBitmapBlock;
-    public uint InodeTableBlock;
+    public long InodeBitmapBlock;
+    public long InodeTableBlock;
     public ushort UsedDirsCount;
 
     public virtual int Size => DescriptorSize;

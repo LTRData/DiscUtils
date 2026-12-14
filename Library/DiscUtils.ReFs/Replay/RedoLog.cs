@@ -1,4 +1,3 @@
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.IO;
 using DiscUtils.ReFs.Replay.Enums;
 

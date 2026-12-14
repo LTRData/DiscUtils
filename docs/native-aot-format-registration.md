@@ -99,6 +99,30 @@ using reflection. They call the same registry APIs. Reflection entry points are
 annotated with `RequiresUnreferencedCode` on .NET 5+; explicit registration is the
 supported AOT path.
 
+### Reconstructing logical disks
+
+A `LogicalVolumeFactory` can also implement `DiscUtils.ILogicalDiskProvider`.
+The same factory instance participates in both operations. Use the existing
+`LogicalVolumeFactoryAttribute` for generated or reflection-based registration,
+or register the instance directly. Register providers before querying a manager.
+
+* `MapDisks` contributes logical volumes. `MapLogicalDisks` contributes whole
+  reconstructed disks. Neither operation requires the other to succeed.
+* Supply a stable, provider-qualified disk identity independent of member order.
+  Add descriptors to the supplied dictionary using `result.Add(info.Identity, info)`.
+  Keys are case-sensitive. Discovery fails on mismatched keys and duplicate identities across
+  providers. The manager publishes results only after every provider succeeds.
+* For a given manager, both callbacks receive the same read-only member snapshot
+  until another member is added. A provider can share parsed metadata by snapshot,
+  for example with a `ConditionalWeakTable`. Keep unrelated managers independent.
+  Do not retain members indefinitely in a registered factory. Callers must serialize
+  access to a manager and coordinate access to any shared member streams.
+* Capture the relevant members when constructing `LogicalDiskInfo`. The opener must
+  create a new, caller-owned `VirtualDisk` of the advertised capacity each time.
+  It must preserve access restrictions and leave the borrowed members open.
+  A degraded disk is usable. A failed disk can carry diagnostics without an opener.
+  See the [Core example](../Library/DiscUtils.Core/README.md#reconstructed-disks).
+
 ## Optional generation in a private library
 
 The generator is opt-in build infrastructure for a format library. For a source
@@ -194,13 +218,15 @@ twice and verifies that **only VHD** was registered, then explicitly registers C
 FAT, LVM and Storage Spaces. The helper path calls `SetupContainers()` twice and uses its VHD/Core
 registrations, with a separate FAT registration for the file-system check. Both
 exercise VHD type/extension lookup and create/open, image-builder lookup, FAT
-detection/open, partition/volume discovery and a handwritten third-party transport.
+detection/open, partition/volume discovery, an explicitly registered logical disk
+provider and a handwritten third-party transport.
 
 Registration tests cover successful repeated/concurrent registration, reentrance,
 both explicit/reflection orders and persistent partial failure. A separate private
 library builds its own generated entry point and proves it runs once when followed
 by reflection discovery. The reflection-only plugin fixture has no generator or
 friend access and exercises disk, file-system, transport and logical-volume APIs.
+Both test libraries expose a logical disk through the existing volume factory registry.
 
 To test package delivery, pack Containers, Fat and their project dependencies into a local feed,
 copy the two smoke-project source files outside the repository, and publish with

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using DiscUtils.Internal;
-using DiscUtils.ReFs.Compat;
 
 namespace DiscUtils.ReFs.Checksums;
 

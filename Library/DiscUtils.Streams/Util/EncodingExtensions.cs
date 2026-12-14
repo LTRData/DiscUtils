@@ -11,7 +11,36 @@ public static class EncodingExtensions
         return encoding.GetBytes(chars.AsSpan(), bytes);
     }
 
-#if !NETSTANDARD2_1_OR_GREATER && !NETCOREAPP
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
+    // Preserve the static entry points used by older consumers without adding extension candidates.
+    /// <summary>Encodes characters into the destination span.</summary>
+    public static int GetBytes(Encoding encoding, ReadOnlySpan<char> chars, Span<byte> bytes)
+        => encoding.GetBytes(chars, bytes);
+
+    /// <summary>Decodes a byte span into a string.</summary>
+    public static string GetString(Encoding encoding, ReadOnlySpan<byte> bytes)
+        => encoding.GetString(bytes);
+
+    /// <summary>Counts decoded characters, including pending data when flushing.</summary>
+    public static int GetCharCount(Decoder decoder, ReadOnlySpan<byte> bytes, bool flush)
+        => decoder.GetCharCount(bytes, flush);
+
+    /// <summary>Decodes bytes without flushing the decoder.</summary>
+    public static int GetChars(Decoder decoder, ReadOnlySpan<byte> bytes, Span<char> chars)
+        => decoder.GetChars(bytes, chars, flush: false);
+
+    /// <summary>Decodes bytes and optionally flushes the decoder.</summary>
+    public static int GetChars(Decoder decoder, ReadOnlySpan<byte> bytes, Span<char> chars, bool flush)
+        => decoder.GetChars(bytes, chars, flush);
+
+    /// <summary>Decodes bytes into the destination span.</summary>
+    public static int GetChars(Encoding encoding, ReadOnlySpan<byte> bytes, Span<char> chars)
+        => encoding.GetChars(bytes, chars);
+
+    /// <summary>Encodes as many characters as fit, reporting input and output progress.</summary>
+    public static void Convert(Encoder decoder, ReadOnlySpan<char> chars, Span<byte> bytes, bool flush, out int charsUsed, out int bytesUsed, out bool completed)
+        => decoder.Convert(chars, bytes, flush, out charsUsed, out bytesUsed, out completed);
+#else
     public static int GetBytes(this Encoding encoding, ReadOnlySpan<char> chars, Span<byte> bytes)
     {
         var str = ArrayPool<char>.Shared.Rent(chars.Length);
@@ -56,7 +85,7 @@ public static class EncodingExtensions
         try
         {
             bytes.CopyTo(buffer);
-            return decoder.GetCharCount(buffer, 0, bytes.Length);
+            return decoder.GetCharCount(buffer, 0, bytes.Length, flush);
         }
         finally
         {

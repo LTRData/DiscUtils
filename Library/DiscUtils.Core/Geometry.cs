@@ -23,6 +23,7 @@
 using System;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils;
 
@@ -40,21 +41,8 @@ public readonly struct Geometry : IEquatable<Geometry>
     /// <param name="sectorsPerTrack">The number of sectors per track/cylinder of the disk.</param>
     public Geometry(int cylinders, int headsPerCylinder, int sectorsPerTrack)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headsPerCylinder);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sectorsPerTrack);
-#else
-        if (headsPerCylinder <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(headsPerCylinder), headsPerCylinder,
-                "heads per cylinder is zero or negative");
-        }
-        if (sectorsPerTrack <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(sectorsPerTrack), sectorsPerTrack,
-                "sectors per track is zero or negative");
-        }
-#endif
 
         Cylinders = cylinders;
         HeadsPerCylinder = headsPerCylinder;
@@ -71,27 +59,9 @@ public readonly struct Geometry : IEquatable<Geometry>
     /// <param name="bytesPerSector">The number of bytes per sector of the disk.</param>
     public Geometry(int cylinders, int headsPerCylinder, int sectorsPerTrack, int bytesPerSector)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headsPerCylinder);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sectorsPerTrack);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerSector);
-#else
-        if (headsPerCylinder <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(headsPerCylinder), headsPerCylinder,
-                "heads per cylinder is zero or negative");
-        }
-        if (sectorsPerTrack <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(sectorsPerTrack), sectorsPerTrack,
-                "sectors per track is zero or negative");
-        }
-        if (bytesPerSector <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(bytesPerSector), bytesPerSector,
-                "bytes per sector is zero or negative");
-        }
-#endif
 
         Cylinders = cylinders;
         HeadsPerCylinder = headsPerCylinder;
@@ -108,27 +78,9 @@ public readonly struct Geometry : IEquatable<Geometry>
     /// <param name="bytesPerSector">The number of bytes per sector of the disk.</param>
     public Geometry(long capacity, int headsPerCylinder, int sectorsPerTrack, int bytesPerSector)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(headsPerCylinder);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sectorsPerTrack);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerSector);
-#else
-        if (headsPerCylinder <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(headsPerCylinder), headsPerCylinder,
-                "heads per cylinder is zero or negative");
-        }
-        if (sectorsPerTrack <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(sectorsPerTrack), sectorsPerTrack,
-                "sectors per track is zero or negative");
-        }
-        if (bytesPerSector <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(bytesPerSector), bytesPerSector,
-                "bytes per sector is zero or negative");
-        }
-#endif
 
         Cylinders = (int)(capacity / (headsPerCylinder * (long)sectorsPerTrack * bytesPerSector));
         HeadsPerCylinder = headsPerCylinder;
@@ -220,15 +172,7 @@ public readonly struct Geometry : IEquatable<Geometry>
     /// <returns>The geometry a BIOS using the 'LBA Assisted' method for calculating disk geometry will indicate for the disk.</returns>
     public static Geometry LbaAssistedBiosGeometry(long capacity, int bytesPerSector)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerSector);
-#else
-        if (bytesPerSector <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(bytesPerSector), bytesPerSector,
-                "bytes per sector is zero or negative");
-        }
-#endif
 
         int heads;
         if (capacity <= 504 * Sizes.OneMiB)
@@ -378,20 +322,8 @@ public readonly struct Geometry : IEquatable<Geometry>
     /// <returns>The Logical Block Address (in sectors).</returns>
     public long ToLogicalBlockAddress(int cylinder, int head, int sector)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(cylinder);
         ArgumentOutOfRangeException.ThrowIfNegative(head);
-#else
-        if (cylinder < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(cylinder), cylinder, "cylinder number is negative");
-        }
-
-        if (head < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(head), head, "head number is negative");
-        }
-#endif
 
         if (head >= HeadsPerCylinder)
         {

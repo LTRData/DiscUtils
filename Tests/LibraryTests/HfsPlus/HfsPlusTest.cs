@@ -61,6 +61,9 @@ public class HfsPlusTest
             using var hfs = (HfsPlusFileSystem)fileSystem.Open(volume);
             Assert.True(hfs.FileExists(SystemVersionPath));
 
+            // Spaces are valid catalog key characters, including an entire path component.
+            Assert.False(hfs.FileExists(@"System\Library\CoreServices\ "));
+
             using var systemVersionStream = hfs.OpenFile(SystemVersionPath, FileMode.Open, FileAccess.Read);
             using var copyStream = new MemoryStream();
             Assert.NotEqual(0, systemVersionStream.Length);

@@ -1,5 +1,3 @@
-using DiscUtils.ReFs.Compat;
-
 namespace DiscUtils.ReFs.Replay;
 
 /// <summary>One component of a record's table path: {u32 kind, u32 property id, u32 0, key bytes}. The root component (kind 0xE030) holds the 16-byte object id.</summary>

@@ -188,6 +188,14 @@ Follow modern .NET API conventions:
 
 Qualify shared algorithm changes through existing consumers as well as new formats. Compare against authoritative specifications and independent native/reference vectors, including behavior at exact output boundaries. Test concurrent static operations, explicit mode isolation, independence from mutable instance settings, legacy entry points and representative precompiled consumers when changing existing APIs.
 
+### 5.5 Shared helpers and compatibility code
+
+Review support code separately from the format or protocol logic. Group new and changed helpers by operation.
+
+1. Search for equivalent behavior, including different names and inline code. For example, look for `IsPow2`, `IsPowerOfTwo` and the equivalent bit test. Check [Streams utilities](Library/DiscUtils.Streams/Util), [compatibility code](Library/DiscUtils.Streams/Compatibility), [Core internals](Library/DiscUtils.Core/Internal), sibling projects and the rest of the diff. Check accessibility and the dependency versions and assets actually referenced by the project, including `LTRData.Extensions` where applicable. Distinguish APIs available to the PR from those added later.
+2. Compare the contracts at the call sites. Check relevant boundaries such as zero, signedness, overflow, whether a logarithm requires an exact power of two, byte order, field width, text casing, short reads and exceptions. For conditional overloads and extensions, check which member the compiler selects on each distinct path. An integer literal can select a different write width on another target. Verify the bytes touched, including adjacent fields, before subsequent writes can mask a difference.
+3. Reuse an equivalent accessible implementation. Prefer a small adapter for a local policy difference. If separate code is warranted, identify the specific semantic, dependency or performance constraint and the evidence for it. Avoid adding a public API or a dependency between format projects just to share a few lines.
+
 ## 6. Untrusted input and failure policy (required)
 
 Treat every field in an image as untrusted, even if the format is usually used on local disks. Validate magic, versions, feature flags, checksums where required, table lengths, offsets, block sizes, counts, bounds and cross-references before using them. Bound traversal of trees, chains, symlinks and decompression; detect cycles and non-progress. Prevent unchecked arithmetic, oversized allocations, reads outside the intended stream and excessive recursion/work from malformed inputs.
@@ -202,7 +210,7 @@ Do not execute external programs, mount filesystems, or follow arbitrary host pa
 - Filesystem discovery: implement a VfsFileSystemFactory with the VfsFileSystemFactory attribute and return appropriate VfsFileSystemInfo handles for opening detected volumes/streams. Use Ext/FileSystemFactory.cs as a starting point.
 - Disk discovery: implement and attribute VirtualDiskFactory as in VDI/DiskFactory.cs or another suitable format. Advertise only supported variants and correct type/extension metadata; wire supported creation/build APIs into the factory.
 - Built-in registration is generated at build time. Add the appropriate explicit Format namespace's Formats.Register() call to the relevant composition helper(s), and check both individual and aggregate registration scope. Do not add assembly scanning, module initializers or reflection-only registration for a built-in format. Read [format registration and Native AOT](docs/native-aot-format-registration.md) for the authoritative mechanism.
-- Preserve supported target frameworks from [Library/Directory.Build.props](Library/Directory.Build.props). Use existing compatibility APIs and conditional compilation where a new BCL API is not available on older targets. Avoid silently raising the minimum framework or requiring a specific OS or architecture.
+- Preserve supported target frameworks from [Library/Directory.Build.props](Library/Directory.Build.props). Prefer existing compatibility APIs. When only the implementation varies, keep published callable members available across compatible targets and put the conditional inside the member. If a framework extension would cause ambiguity, consider retaining the static signature on its original declaring type across targets and enabling extension syntax only where needed. Check [source and binary compatibility](BUILD.md#cross-target-consumer-checks). Avoid silently raising the minimum framework or requiring a specific OS or architecture.
 - Follow repository-level build configuration and style in .editorconfig and Directory.Build.props/targets. Keep public APIs small, document public members and format assumptions, and use existing shared utilities before adding dependencies.
 - Add the package README explaining capabilities, supported versions/variants, usage, required dependencies, limitations and read/create/modify distinctions; update the root README capability matrix and relevant aggregate-package READMEs.
 
@@ -271,6 +279,7 @@ Check initialization and reset of state, loop termination and forward progress, 
 The PR description should summarize the intended scope, specification sources, design references and deviations from this guide. Include a small capability matrix (implemented, unsupported, not applicable or deferred) for read/create/modify, variants, relevant interfaces, sparse/allocation mapping, async I/O, concurrency and recovery. State how unsupported features are handled, not merely that they are missing.
 
 - [ ] Uses the common filesystem/virtual disk/stream APIs and existing shared infrastructure.
+- [ ] Compared new helpers and fallbacks with existing alternatives, justified local differences and checked affected target-specific bindings.
 - [ ] Evaluates relevant standard interfaces and documents omitted capabilities.
 - [ ] Correct capabilities, ownership, read-only behavior, sparse semantics and error handling.
 - [ ] Generic discovery and explicit format registration work.

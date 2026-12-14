@@ -57,6 +57,24 @@ public class FatFileSystemTest
     }
 
     [Fact]
+    public void MoveDirectoryChecksTheDestinationBeforeChangingTheSource()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "KBFLOPPY   ");
+        fs.CreateDirectory("SOURCE");
+
+        // Test a null destination as well as an empty or whitespace-only name.
+        Assert.Throws<ArgumentNullException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", null!));
+        Assert.Throws<ArgumentException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", ""));
+        Assert.Throws<ArgumentException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", "  "));
+        Assert.True(fs.DirectoryExists("SOURCE"));
+
+        fs.MoveDirectory("SOURCE", "TARGET");
+        Assert.True(fs.DirectoryExists("TARGET"));
+        Assert.False(fs.DirectoryExists("SOURCE"));
+    }
+
+    [Fact]
     public void FormatFloppy()
     {
         var ms = new MemoryStream();

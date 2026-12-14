@@ -24,6 +24,7 @@ using System;
 using System.Collections.Generic;
 using DiscUtils.Internal;
 using DiscUtils.Vfs;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.HfsPlus;
 
@@ -79,19 +80,7 @@ internal sealed class Directory : File, IVfsDirectory<DirEntry, File>
 
     public DirEntry GetEntryByName(string name)
     {
-#if NET8_0_OR_GREATER
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-#else
-        if (name == null)
-        {
-            throw new ArgumentNullException(nameof(name));
-        }
-
-        if (string.IsNullOrEmpty(name))
-        {
-            throw new ArgumentException("Attempt to lookup empty file name", nameof(name));
-        }
-#endif
+        ArgumentException.ThrowIfNullOrEmpty(name);
 
         var dirEntryData = Context.Catalog.Find(new CatalogKey(NodeId, name));
         if (dirEntryData == null)

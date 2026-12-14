@@ -1,5 +1,5 @@
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ReFs.BTree;
 

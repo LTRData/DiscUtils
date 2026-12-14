@@ -22,6 +22,7 @@
 
 
 using System.Collections.Generic;
+using System.Linq;
 using DiscUtils.Partitions;
 
 namespace DiscUtils.Lvm;
@@ -30,16 +31,14 @@ namespace DiscUtils.Lvm;
 /// </summary>
 public class LogicalVolumeManager
 {
-    private List<PhysicalVolume> _devices;
-    private List<MetadataVolumeGroupSection> _volumeGroups;
+    private readonly List<PhysicalVolume> _devices = [];
+
     /// <summary>
     /// Initializes a new instance of the LogicalVolumeManager class.
     /// </summary>
     /// <param name="disks">The initial set of disks to manage.</param>
     public LogicalVolumeManager(IEnumerable<VirtualDisk> disks)
     {
-        _devices = [];
-        _volumeGroups = [];
         foreach (var disk in disks)
         {
             if (disk.IsPartitioned)
@@ -60,17 +59,6 @@ public class LogicalVolumeManager
                 }
             }
         }
-
-        foreach (var device in _devices)
-        {
-            foreach (var vg in device.VgMetadata.ParsedMetadata.VolumeGroupSections)
-            {
-                if (!_volumeGroups.Exists(x => x.Id == vg.Id))
-                {
-                    _volumeGroups.Add(vg);
-                }
-            }
-        }
     }
 
     /// <summary>
@@ -81,104 +69,37 @@ public class LogicalVolumeManager
     public static bool HandlesPhysicalVolume(PhysicalVolumeInfo volumeInfo)
     {
         var partition = volumeInfo.Partition;
-        if (partition == null)
-        {
-            return false;
-        }
-
-        return partition.BiosType == BiosPartitionTypes.LinuxLvm ||
-               partition.GuidType == GuidPartitionTypes.LinuxLvm ||
-               PhysicalVolume.CanOpen(partition);
+        return partition?.BiosType == BiosPartitionTypes.LinuxLvm ||
+               partition?.GuidType == GuidPartitionTypes.LinuxLvm ||
+               PhysicalVolume.CanOpen(volumeInfo);
     }
 
     /// <summary>
     /// Gets the logical volumes held across the set of managed disks.
     /// </summary>
-    /// <returns>An array of logical volumes.</returns>
+    /// <returns>Visible logical volumes. Unsupported or incomplete mappings have
+    /// <see cref="DiscUtils.LogicalVolumeStatus.Failed"/> status and cannot be opened.</returns>
     public IEnumerable<LogicalVolumeInfo> GetLogicalVolumes()
     {
-        foreach (var vg in _volumeGroups)
+        var devices = _devices.ToLookup(pv => pv.PvHeader.Uuid);
+        var copies = from pv in _devices
+                     where pv.VgMetadata?.ParsedMetadata != null
+                     from groupMetadata in pv.VgMetadata.ParsedMetadata.VolumeGroupSections
+                     group (Group: groupMetadata, pv.VgMetadata.Metadata) by groupMetadata.Id;
+
+        foreach (var group in copies)
         {
-            foreach (var lv in vg.LogicalVolumes)
+            // Do not combine allocations from different committed versions of the same VG.
+            var first = group.First();
+            var conflicting = group.Any(copy => copy.Metadata != first.Metadata);
+            var mapper = new LogicalVolumeMapper(first.Group, devices);
+            foreach (var volume in first.Group.LogicalVolumes ?? [])
             {
-                var pvs = new Dictionary<string, PhysicalVolume>();
-                var allPvsAvailable = true;
-                var segmentTypesSupported = true;
-                foreach (var segment in lv.Segments)
+                if ((volume.Status & LogicalVolumeStatus.Visible) != 0)
                 {
-                    if (segment.Type != SegmentType.Striped)
-                    {
-                        segmentTypesSupported = false;
-                    }
-
-                    foreach (var stripe in segment.Stripes)
-                    {
-                        var pvAlias = stripe.PhysicalVolumeName;
-                        if (!pvs.ContainsKey(pvAlias))
-                        {
-                            var pvm = GetPhysicalVolumeMetadata(vg, pvAlias);
-                            if (pvm == null)
-                            {
-                                allPvsAvailable = false;
-                                break;
-                            }
-
-                            var pv = GetPhysicalVolume(pvm.Id);
-                            if (pv == null)
-                            {
-                                allPvsAvailable = false;
-                                break;
-                            }
-
-                            pvs.Add(pvm.Name, pv);
-                        }
-                    }
-
-                    if (!allPvsAvailable || !segmentTypesSupported)
-                    {
-                        break;
-                    }
-                }
-
-                if (allPvsAvailable && segmentTypesSupported)
-                {
-                    var lvi = new LogicalVolumeInfo(
-                        lv.Identity,
-                        null,
-                        lv.Open(pvs, vg.ExtentSize),
-                        lv.ExtentCount * (long)vg.ExtentSize * PhysicalVolume.SECTOR_SIZE,
-                        0,
-                        DiscUtils.LogicalVolumeStatus.Healthy,
-                        $"Linux LVM {lv.Name}");
-                    yield return lvi;
+                    yield return mapper.Map(volume, conflicting);
                 }
             }
         }
-    }
-
-    private PhysicalVolume GetPhysicalVolume(string id)
-    {
-        foreach (var pv in _devices)
-        {
-            if (pv.PvHeader.Uuid == id)
-            {
-                return pv;
-            }
-        }
-
-        return null;
-    }
-
-    private static MetadataPhysicalVolumeSection GetPhysicalVolumeMetadata(MetadataVolumeGroupSection vg, string name)
-    {
-        foreach (var pv in vg.PhysicalVolumes)
-        {
-            if (pv.Name == name)
-            {
-                return pv;
-            }
-        }
-
-        return null;
     }
 }

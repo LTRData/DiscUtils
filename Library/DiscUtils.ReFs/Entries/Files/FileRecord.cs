@@ -3,6 +3,7 @@ using DiscUtils.ReFs.BTree;
 using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.ReFs.SystemTables;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Entries.Files;
 
@@ -188,7 +189,7 @@ internal readonly ref struct FileRecord
             }
 
             var set = Convert.ToHexString(key[8..tail]);
-            var counts = sets.GetValueOrDefault(set);
+            sets.TryGetValue(set, out var counts);
 
             if (control)
             {

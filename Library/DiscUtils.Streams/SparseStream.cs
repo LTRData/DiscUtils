@@ -22,6 +22,7 @@
 
 using DiscUtils.Streams.Compatibility;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -53,7 +54,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </summary>
     /// <param name="flushToDisk">Whether to request a disk flush from supporting backing streams.</param>
     /// <remarks>
-    /// The default implementation calls <see cref="Flush()"/>. A stream without a stronger flush
+    /// The default implementation calls <see cref="Flush"/>. A stream without a stronger flush
     /// contract cannot guarantee that its data has reached durable storage.
     /// </remarks>
     public virtual void Flush(bool flushToDisk) => Flush();
@@ -174,10 +175,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual void Clear(int count)
     {
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count));
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
 
         byte[]? array = null;
 
@@ -215,10 +213,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
     {
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count));
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
 
         cancellationToken.ThrowIfCancellationRequested();
         if (count == 0)
@@ -394,14 +389,7 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)
@@ -444,13 +432,8 @@ public abstract class SparseStream : CompatibilityStream
 
         public SparseWrapperStream(Stream wrapped, Ownership ownsWrapped, IEnumerable<StreamExtent>? extents)
         {
-#if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(wrapped);
             _wrapped = wrapped;
-#else
-            _wrapped = wrapped
-                ?? throw new ArgumentNullException(nameof(wrapped));
-#endif
 
             _ownsWrapped = ownsWrapped;
 
@@ -642,14 +625,7 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)

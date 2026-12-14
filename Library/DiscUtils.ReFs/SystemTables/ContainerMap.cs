@@ -6,6 +6,7 @@ using DiscUtils.ReFs.Compression;
 using DiscUtils.ReFs.Compression.Enums;
 using DiscUtils.ReFs.Mount;
 using DiscUtils.ReFs.SystemTables.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.SystemTables;
 
@@ -145,7 +146,7 @@ internal sealed class ContainerMap
         {
             ContainerRecord record = new ContainerRecord(entry.Key, entry.Value, tree.Pages.ClusterSize);
             ulong id = record.Id;
-            int rowBits = Log2(record.Size);
+            int rowBits = MathUtilities.Log2(record.Size);
             if (bits is { } known && known != rowBits)
             {
                 throw new NotSupportedException("Containers of different sizes are not supported.");
@@ -163,17 +164,6 @@ internal sealed class ContainerMap
         ContainerMap map = new ContainerMap(records, bits ?? DefaultContainerBits, log);
         Logs.ContainerTable(log, map.Count, map.ContainerBits, map.CompressedCount);
         return map;
-    }
-
-    private static int Log2(uint value)
-    {
-        var result = 0;
-        while ((value >>= 1) != 0)
-        {
-            result++;
-        }
-
-        return result;
     }
 
     private CompressedContainer Open(ulong id, ContainerRecord record, CompressionContext context)

@@ -1,7 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Entries;
 

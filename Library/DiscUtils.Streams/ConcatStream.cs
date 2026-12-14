@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -396,13 +397,6 @@ public class ConcatStream : SparseStream
 
     private void CheckDisposed()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_streams is null, this);
-#else
-        if (_streams == null)
-        {
-            throw new ObjectDisposedException("ConcatStream");
-        }
-#endif
     }
 }

@@ -84,7 +84,7 @@ public class DedupRecallBitmapTest
     }
 
     /// <summary>An RbRp block; <paramref name="bits" /> null leaves the bitmap property empty, otherwise it is followed by its CRC-32.</summary>
-    private static byte[] Block(uint shift, byte[] bits, uint depth = 0, uint version = 1, uint? legacyUnit = null)
+    private static byte[] Block(uint shift, byte[]? bits, uint depth = 0, uint version = 1, uint? legacyUnit = null)
     {
         const int values = 0x10 + 8 * 8;
         byte[] bitmap = bits is null ? [] : bits.Concat(UInt32(Crc32LittleEndian.Compute(Crc32Algorithm.Common, bits))).ToArray();

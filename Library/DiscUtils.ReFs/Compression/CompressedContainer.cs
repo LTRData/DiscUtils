@@ -1,10 +1,10 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using DiscUtils.ReFs.Checksums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Compression.Enums;
 using DiscUtils.ReFs.IO;
 using DiscUtils.ReFs.SystemTables;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Compression;
 
@@ -47,7 +47,7 @@ internal sealed class CompressedContainer
     {
         var packed = format == CompressionFormat.None;
 
-        if (!packed && (chunkSize == 0 || chunkSize > int.MaxValue || !uint.IsPow2(chunkSize) || headers.Count == 0))
+        if (!packed && (chunkSize > int.MaxValue || !MathUtilities.IsPowerOfTwo(chunkSize) || headers.Count == 0))
         {
             throw new ReFsFormatException("Invalid compressed container description.");
         }

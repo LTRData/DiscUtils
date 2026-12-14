@@ -135,6 +135,10 @@ public static class ChildProcessRunner
     /// dumps disabled, and waits at most <paramref name="timeout"/>.
     /// </summary>
     public static ChildProcessResult Run(IReadOnlyList<string> arguments, TimeSpan timeout)
+        => RunAssembly(typeof(Program).Assembly.Location, arguments, timeout);
+
+    /// <summary>Runs a managed executable with the same supervision as the isolated scenarios.</summary>
+    internal static ChildProcessResult RunAssembly(string assemblyPath, IReadOnlyList<string> arguments, TimeSpan timeout)
     {
         var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
         if (string.IsNullOrEmpty(host) || !File.Exists(host))
@@ -170,7 +174,10 @@ public static class ChildProcessRunner
         }
 
         startInfo.ArgumentList.Add("exec");
-        startInfo.ArgumentList.Add(typeof(Program).Assembly.Location);
+        // A utility may allow major-version roll-forward. Exercise the runtime under test.
+        startInfo.ArgumentList.Add("--runtimeconfig");
+        startInfo.ArgumentList.Add(Path.ChangeExtension(typeof(Program).Assembly.Location, ".runtimeconfig.json"));
+        startInfo.ArgumentList.Add(assemblyPath);
         foreach (var argument in arguments)
         {
             startInfo.ArgumentList.Add(argument);
@@ -202,9 +209,10 @@ public static class ChildProcessRunner
                 process.Kill(entireProcessTree: true);
             }
             catch (InvalidOperationException)
-            {
-                // Exited after the deadline.
-            }
+                when (process.HasExited)
+                {
+                    // Exited after the deadline.
+                }
 
             process.WaitForExit();
         }

@@ -6,6 +6,7 @@ using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.ReFs.Entries.Files;
 using DiscUtils.ReFs.Replay.Enums;
 using DiscUtils.ReFs.SystemTables;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Replay;
 
@@ -351,7 +352,7 @@ internal sealed class RedoOverlay
         foreach (var kind in (ReadOnlySpan<ushort>)[(ushort)ReFsEntryKind.Directory, (ushort)ReFsEntryKind.File])
         {
             var candidate = (byte[])key.Clone();
-            BitConverter.TryWriteBytes(candidate.AsSpan(2), kind);
+            EndianUtilities.WriteBytesLittleEndian(kind, candidate, 2);
             var replayed = _tables.TryGetValue(objectId, out var table) && table.TryGet(candidate, out _);
 
             if (replayed || readBase(objectId, candidate) is not null)

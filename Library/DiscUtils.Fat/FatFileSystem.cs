@@ -29,6 +29,7 @@ using DiscUtils.CoreCompat;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
 using LTRData.Extensions.Split;
 
 namespace DiscUtils.Fat;
@@ -1217,21 +1218,11 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// </summary>
     /// <param name="sourceDirectoryName">The directory to move.</param>
     /// <param name="destinationDirectoryName">The target directory name.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="destinationDirectoryName"/> is null.</exception>
+    /// <exception cref="ArgumentException">The destination name is empty or consists entirely of whitespace.</exception>
     public override void MoveDirectory(string sourceDirectoryName, string destinationDirectoryName)
     {
-#if NET8_0_OR_GREATER
-        ArgumentException.ThrowIfNullOrWhiteSpace(nameof(destinationDirectoryName));
-#else
-        if (string.IsNullOrEmpty(destinationDirectoryName))
-        {
-            if (destinationDirectoryName == null)
-            {
-                throw new ArgumentNullException(nameof(destinationDirectoryName));
-            }
-
-            throw new ArgumentException("Invalid destination name (empty string)");
-        }
-#endif
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationDirectoryName);
 
         var destId = GetDirectoryEntry(destinationDirectoryName, out var destParent);
         if (destParent == null)

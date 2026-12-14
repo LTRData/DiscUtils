@@ -24,6 +24,7 @@ using DiscUtils.Streams.Compatibility;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -89,14 +90,7 @@ public class ThreadSafeStream : SparseStream
     {
         _common = toClone._common;
 
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_common is null, toClone);
-#else
-        if (_common == null)
-        {
-            throw new ObjectDisposedException("toClone");
-        }
-#endif
     }
 
     public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
@@ -196,12 +190,9 @@ public class ThreadSafeStream : SparseStream
     {
         get
         {
-#if NET7_0_OR_GREATER
-            ObjectDisposedException.ThrowIf(_common.WrappedStream is null, this);
-            return _common.WrappedStream;
-#else
-            return _common.WrappedStream ?? throw new ObjectDisposedException("ThreadSafeStream");
-#endif
+            var wrapped = _common.WrappedStream;
+            ObjectDisposedException.ThrowIf(wrapped is null, this);
+            return wrapped;
         }
     }
 

@@ -22,6 +22,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Diagnostics;
 using System.Reflection;
@@ -286,6 +287,70 @@ public abstract class ProgramBase
             paramName,
             $"{intro}  This can be a file path or an iSCSI, NFS or ODS URL.  URLs for iSCSI LUNs are of the form: iscsi://192.168.1.2/iqn.2002-2004.example.com:port1?LUN=2.  Use the iSCSIBrowse utility to discover iSCSI URLs.  NFS URLs are of the form: nfs://host/a/path.vhd.  ODS URLs are of the form: ods://domain/host/volumename.",
             optional);
+    }
+
+    /// <summary>Creates the input disk type switch after the application has registered its disk providers.</summary>
+    protected static CommandLineSwitch InputDiskTypeSwitch()
+    {
+        var types = VirtualDiskManager.SupportedDiskTypes.OrderBy(static type => type, StringComparer.OrdinalIgnoreCase);
+        return new CommandLineSwitch("dt", "disktype", "type", $"Force the disk type (one of {string.Join(", ", types)}).");
+    }
+
+    /// <summary>
+    /// Opens the requested disks read-only and keeps them open together for multi-disk volume discovery.
+    /// Reports failed inputs with a nonzero exit code while still inspecting successfully opened disks.
+    /// </summary>
+    /// <param name="paths">Disk paths or URIs in command-line order.</param>
+    /// <param name="diskType">The parsed input disk type switch. Omit the switch for automatic detection.</param>
+    /// <param name="inspect">Receives the opened disks, which are disposed when the callback returns.</param>
+    protected void InspectDisks(IEnumerable<string> paths, CommandLineSwitch diskType, Action<IReadOnlyList<(string Path, VirtualDisk Disk)>> inspect)
+    {
+        if (diskType.IsPresent && !VirtualDiskManager.SupportedDiskTypes.Contains(diskType.Value, StringComparer.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"Unknown disk type '{diskType.Value}'. {diskType.FullDescription}");
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var disks = new List<(string Path, VirtualDisk Disk)>();
+        try
+        {
+            foreach (var path in paths)
+            {
+                VirtualDisk disk;
+                try
+                {
+                    disk = VirtualDisk.OpenDisk(path, diskType.Value, FileAccess.Read, UserName, Password, useAsync: false);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+                {
+                    Console.Error.WriteLine($"Failed to open '{path}' as virtual disk: {e.Message}");
+                    Environment.ExitCode = 1;
+                    continue;
+                }
+
+                if (disk is null)
+                {
+                    Console.Error.WriteLine($"Failed to open '{path}' as virtual disk.");
+                    Environment.ExitCode = 1;
+                    continue;
+                }
+
+                disks.Add((path, disk));
+            }
+
+            if (disks.Count > 0)
+            {
+                inspect(disks);
+            }
+        }
+        finally
+        {
+            foreach (var (_, disk) in disks)
+            {
+                disk.Dispose();
+            }
+        }
     }
 
     protected static void ShowProgress(string label, long totalBytes, DateTime startTime, object sourceObject, PumpProgressEventArgs e)

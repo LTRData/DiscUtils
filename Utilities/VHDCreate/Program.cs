@@ -78,7 +78,7 @@ class Program : ProgramBase
                 }
             }
 
-            if (blockSize == 0 || ((blockSize & 0x1FF) != 0) || !IsPowerOfTwo((ulong)(blockSize / 512)))
+            if (blockSize < Sizes.Sector || !MathUtilities.IsPowerOfTwo(blockSize))
             {
                 Console.WriteLine("ERROR: blocksize must be power of 2 sectors - e.g. 512B, 1KB, 2KB, 4KB, ...");
                 Environment.ExitCode = 2;
@@ -127,24 +127,4 @@ class Program : ProgramBase
             return;
         }
     }
-
-    private static bool IsPowerOfTwo(ulong val)
-    {
-        while (val > 0)
-        {
-            if ((val & 0x1) != 0)
-            {
-                // If the low bit is set, it should be the only bit set
-                if (val != 0x1)
-                {
-                    return false;
-                }
-            }
-
-            val >>= 1;
-        }
-
-        return true;
-    }
-
 }

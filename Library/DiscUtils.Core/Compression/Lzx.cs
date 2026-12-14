@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Buffers;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Compression;
 
@@ -23,15 +24,8 @@ public sealed class Lzx : IBlockDecompressor, IDisposable
 
     public Lzx(int windowBits)
     {
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(windowBits);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(windowBits, 25);
-#else
-        if (windowBits <= 0 || windowBits > 25)
-        {
-            throw new ArgumentOutOfRangeException(nameof(windowBits));
-        }
-#endif
 
         _windowBits = windowBits;
         _windowSize = 1 << windowBits;
@@ -91,14 +85,7 @@ public sealed class Lzx : IBlockDecompressor, IDisposable
 
     private LzxWorkspace GetWorkspace()
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(_disposed, this);
-#else
-        if (_disposed)
-        {
-            throw new ObjectDisposedException(nameof(Lzx));
-        }
-#endif
 
         return new LzxWorkspace(
             _window.AsSpan(0, _windowSize),

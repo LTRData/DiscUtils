@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -43,14 +44,7 @@ public sealed class StreamBuffer : Buffer, IFlushGuard
     /// <param name="ownership">Whether to dispose stream, when this object is disposed.</param>
     public StreamBuffer(Stream stream, Ownership ownership)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(stream);
-#else
-        if (stream == null)
-        {
-            throw new ArgumentNullException(nameof(stream));
-        }
-#endif
 
         if (stream is not SparseStream sparseStream)
         {

@@ -1,6 +1,6 @@
 using DiscUtils.ReFs.Checksums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Mount;
 
@@ -105,7 +105,7 @@ internal readonly record struct BootSector
 
         BytesPerSector = sector.U32(0x20);
 
-        if (BytesPerSector is < 512 or > 4096 || !uint.IsPow2(BytesPerSector))
+        if (BytesPerSector is < 512 or > 4096 || !MathUtilities.IsPowerOfTwo(BytesPerSector))
         {
             throw new ReFsFormatException($"Invalid ReFS boot sector: unsupported bytes per sector {BytesPerSector}");
         }

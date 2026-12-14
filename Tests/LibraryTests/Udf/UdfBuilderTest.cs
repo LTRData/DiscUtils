@@ -18,11 +18,13 @@ public class UdfBuilderTest
         builder.AddDirectory("BDMV/EMPTY");
         builder.AddFile("BDMV/index.bdmv", new byte[] { 1, 2, 3, 4 });
         builder.AddFile("字幕/繁體中文.txt", Encoding.UTF8.GetBytes("字幕"));
+        builder.AddFile("ÅÄÖ-ÿ.txt", new byte[] { 5 });
         builder.AddFile("empty", new byte[0]);
         using (Stream image = builder.Build())
         using (var reader = new UdfReader(image))
         {
             Assert.Equal("TEST", reader.VolumeLabel);
+            Assert.True(reader.FileExists("ÅÄÖ-ÿ.txt"));
             Assert.True(reader.DirectoryExists("BDMV/EMPTY".Replace('/', '\\')));
             using (
                 Stream file = reader.OpenFile(

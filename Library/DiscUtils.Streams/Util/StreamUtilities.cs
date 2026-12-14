@@ -26,6 +26,7 @@ using System.Buffers;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -51,40 +52,37 @@ public static class StreamUtilities
     /// <param name="buffer">The byte array to read from / write to.</param>
     /// <param name="offset">The starting offset in <c>buffer</c>.</param>
     /// <param name="count">The number of bytes to read / write.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> or <paramref name="count"/> is negative.</exception>
+    /// <exception cref="ArgumentException">The requested range exceeds the buffer.</exception>
     public static void AssertBufferParameters(byte[] buffer, int offset, int count)
     {
-#if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(buffer);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
-        ArgumentOutOfRangeException.ThrowIfLessThan((long)buffer.Length, (long)offset + count, nameof(buffer));
-#else
-        if (buffer == null)
-        {
-            throw new ArgumentNullException(nameof(buffer));
-        }
 
-        if (offset < 0)
+        if (count > buffer.Length - offset)
         {
-            throw new ArgumentOutOfRangeException(nameof(offset), offset, "Offset is negative");
+            throw new ArgumentException("Buffer is too small.", nameof(buffer));
         }
-
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count), count, "Count is negative");
-        }
-
-        if (buffer.Length < (long)offset + count)
-        {
-            throw new ArgumentException("buffer is too small", nameof(buffer));
-        }
-#endif
     }
 
     #region Stream Manipulation
 
-#if !NET7_0_OR_GREATER
+#if NET7_0_OR_GREATER
+    // Older consumers call these static methods even when the host has Stream.ReadExactly.
+    /// <summary>Fills the specified array range or throws <see cref="EndOfStreamException"/>.</summary>
+    public static void ReadExactly(Stream stream, byte[] buffer, int offset, int count)
+        => stream.ReadExactly(buffer, offset, count);
 
+    /// <summary>Fills the specified memory asynchronously or throws <see cref="EndOfStreamException"/>.</summary>
+    public static ValueTask ReadExactlyAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => stream.ReadExactlyAsync(buffer, cancellationToken);
+
+    /// <summary>Fills the specified span or throws <see cref="EndOfStreamException"/>.</summary>
+    public static void ReadExactly(Stream stream, Span<byte> buffer)
+        => stream.ReadExactly(buffer);
+#else
     /// <summary>
     /// Read bytes until buffer filled or throw EndOfStreamException.
     /// </summary>
@@ -94,6 +92,7 @@ public static class StreamUtilities
     /// <param name="count">The number of bytes to read.</param>
     public static void ReadExactly(this Stream stream, byte[] buffer, int offset, int count)
     {
+        AssertBufferParameters(buffer, offset, count);
         var originalCount = count;
 
         while (count > 0)

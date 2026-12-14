@@ -21,7 +21,7 @@
 //
 
 using System;
-using System.IO;
+using System.Collections.Generic;
 using DiscUtils;
 using DiscUtils.Common;
 using LTRData.Extensions.Formatting;
@@ -31,6 +31,7 @@ namespace VolInfo;
 class Program : ProgramBase
 {
     private CommandLineMultiParameter _inFiles;
+    private CommandLineSwitch _diskType;
 
     static void Main(params string[] args)
     {
@@ -41,31 +42,24 @@ class Program : ProgramBase
         program.Run(args);
     }
 
-    protected override ProgramBase.StandardSwitches DefineCommandLine(CommandLineParser parser)
+    protected override StandardSwitches DefineCommandLine(CommandLineParser parser)
     {
         _inFiles = FileOrUriMultiParameter("disk", "Paths to the disks to inspect.", false);
+        _diskType = InputDiskTypeSwitch();
 
         parser.AddMultiParameter(_inFiles);
+        parser.AddSwitch(_diskType);
 
         return StandardSwitches.UserAndPassword;
     }
 
-    protected override void DoRun()
+    protected override void DoRun() => InspectDisks(_inFiles.Values, _diskType, ShowVolumes);
+
+    private static void ShowVolumes(IReadOnlyList<(string Path, VirtualDisk Disk)> disks)
     {
-        DiscUtils.Containers.SetupHelper.SetupContainers();
-        DiscUtils.Transports.SetupHelper.SetupTransports();
-
         var volMgr = new VolumeManager();
-        foreach (var path in _inFiles.Values)
+        foreach (var (_, disk) in disks)
         {
-            var disk = VirtualDisk.OpenDisk(path, FileAccess.Read, UserName, Password, useAsync: false);
-
-            if (disk is null)
-            {
-                Console.Error.WriteLine($"Failed to open '{path}' as virtual disk.");
-                continue;
-            }
-
             volMgr.AddDisk(disk);
         }
 
@@ -87,10 +81,17 @@ class Program : ProgramBase
         foreach (var logVol in volMgr.GetLogicalVolumes())
         {
             Console.WriteLine($"      Identity: {logVol.Identity}");
+            Console.WriteLine($"          Type: {logVol.TypeAsString ?? "<unknown>"}");
+            Console.WriteLine($"        Status: {logVol.Status}");
             Console.WriteLine($"        Length: {logVol.Length} bytes ({SizeFormatting.FormatBytes(logVol.Length)})");
             Console.WriteLine($" Disk Geometry: {logVol.PhysicalGeometry}");
             Console.WriteLine($"  First Sector: {logVol.PhysicalStartSector}");
             Console.WriteLine();
+
+            if (logVol.Status == LogicalVolumeStatus.Failed)
+            {
+                Environment.ExitCode = 1;
+            }
         }
     }
 

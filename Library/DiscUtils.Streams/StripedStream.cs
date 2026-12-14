@@ -147,6 +147,11 @@ public class StripedStream : SparseStream
             targetStream.Position = streamStripe * _stripeSize + stripeOffset;
 
             var numRead = targetStream.Read(buffer, offset + totalRead, stripeToRead);
+            if (numRead == 0)
+            {
+                throw new EndOfStreamException("Unexpected end of a stripe member");
+            }
+
             _position += numRead;
             totalRead += numRead;
         }
@@ -177,6 +182,11 @@ public class StripedStream : SparseStream
             targetStream.Position = streamStripe * _stripeSize + stripeOffset;
 
             var numRead = await targetStream.ReadAsync(buffer.Slice(totalRead, stripeToRead), cancellationToken).ConfigureAwait(false);
+            if (numRead == 0)
+            {
+                throw new EndOfStreamException("Unexpected end of a stripe member");
+            }
+
             _position += numRead;
             totalRead += numRead;
         }
@@ -207,6 +217,11 @@ public class StripedStream : SparseStream
             targetStream.Position = streamStripe * _stripeSize + stripeOffset;
 
             var numRead = targetStream.Read(buffer.Slice(totalRead, stripeToRead));
+            if (numRead == 0)
+            {
+                throw new EndOfStreamException("Unexpected end of a stripe member");
+            }
+
             _position += numRead;
             totalRead += numRead;
         }

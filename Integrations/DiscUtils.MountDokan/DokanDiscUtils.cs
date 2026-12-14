@@ -3,6 +3,7 @@ using DiscUtils.Streams.Compatibility;
 using DokanNet;
 using DokanNet.Logging;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using LTRData.Extensions.Formatting;
 using LTRData.Extensions.Native.Memory;
 using LTRData.Extensions.Split;
@@ -186,14 +187,7 @@ public class DokanDiscUtils : IDokanOperations2, IDisposable
 
     public DokanDiscUtils(IFileSystem fileSystem, DokanDiscUtilsOptions options)
     {
-#if NET7_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(fileSystem);
-#else
-        if (fileSystem is null)
-        {
-            throw new ArgumentNullException(nameof(fileSystem));
-        }
-#endif
 
         FileSystem = fileSystem;
 
