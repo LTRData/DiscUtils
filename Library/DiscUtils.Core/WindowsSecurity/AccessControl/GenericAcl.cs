@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity.AccessControl;
 
@@ -29,26 +30,15 @@ public abstract class GenericAcl : ICollection
 
     public virtual object SyncRoot => this;
 
+    /// <summary>Copies the access control entries into <paramref name="array"/> starting at <paramref name="index"/>.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="array"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The index is negative or leaves insufficient room for the entries.</exception>
     public void CopyTo(GenericAce[] array, int index)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(array);
-#else
-        if (array == null)
-        {
-            throw new ArgumentNullException(nameof(array));
-        }
-#endif
 
-#if NET8_0_OR_GREATER
         ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ArgumentOutOfRangeException.ThrowIfLessThan(array.Length - index, Count);
-#else
-        if (index < 0 || array.Length - index < Count)
-        {
-            throw new ArgumentOutOfRangeException(nameof(index), "Index must be non-negative integer and must not exceed array length - count");
-        }
-#endif
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(index, array.Length - Count);
 
         for (var i = 0; i < Count; i++)
         {

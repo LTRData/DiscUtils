@@ -2,6 +2,7 @@ using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.IO;
 using DiscUtils.ReFs.Mount;
 using DiscUtils.ReFs.SystemTables;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ReFs.BTree;
 

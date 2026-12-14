@@ -24,6 +24,7 @@ using System;
 using System.IO;
 using DiscUtils.Internal;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils;
 
@@ -34,14 +35,7 @@ public class DiscFileSystemInfo
 {
     internal DiscFileSystemInfo(DiscFileSystem fileSystem, string path)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(path);
-#else
-        if (path == null)
-        {
-            throw new ArgumentNullException(nameof(path));
-        }
-#endif
 
         var wrongPathSep = System.IO.Path.DirectorySeparatorChar == '\\' ? '/' : '\\';
 

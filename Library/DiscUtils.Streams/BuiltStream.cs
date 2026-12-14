@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -416,20 +417,8 @@ public class BuiltStream : SparseStream
     {
         public int Compare(BuilderExtent? x, BuilderExtent? y)
         {
-#if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(x);
             ArgumentNullException.ThrowIfNull(y);
-#else
-            if (x == null)
-            {
-                throw new ArgumentNullException(nameof(x));
-            }
-
-            if (y == null)
-            {
-                throw new ArgumentNullException(nameof(y));
-            }
-#endif
 
             if (x.Start + x.Length <= y.Start)
             {
@@ -452,20 +441,8 @@ public class BuiltStream : SparseStream
     {
         public int Compare(BuilderExtent? x, BuilderExtent? y)
         {
-#if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(x);
             ArgumentNullException.ThrowIfNull(y);
-#else
-            if (x == null)
-            {
-                throw new ArgumentNullException(nameof(x));
-            }
-
-            if (y == null)
-            {
-                throw new ArgumentNullException(nameof(y));
-            }
-#endif
 
             var val = x.Start - y.Start;
             if (val < 0)

@@ -73,6 +73,13 @@ public class ReFsFileIdTest
         Assert.Equal(new ReFsFileId(0, 0x5E), ReFsFileId.Parse("5e"));
     }
 
+    [Fact]
+    public void ParseReportsTheNullArgumentSeparatelyFromMalformedText()
+    {
+        // Deliberately pass null to exercise the shared guard.
+        Assert.Throws<ArgumentNullException>("text", () => ReFsFileId.Parse(null!));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("0x")]

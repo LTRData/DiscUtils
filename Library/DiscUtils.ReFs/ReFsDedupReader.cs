@@ -1,6 +1,6 @@
-using DiscUtils.ReFs.Compat;
 using DiscUtils.DeduplicationRole;
 using DiscUtils.ReFs.Entries;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ReFs;
 

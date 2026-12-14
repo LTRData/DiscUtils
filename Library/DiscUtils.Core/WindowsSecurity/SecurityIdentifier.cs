@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity;
 
@@ -18,14 +19,7 @@ public sealed class SecurityIdentifier : IdentityReference, IComparable<Security
 
     public SecurityIdentifier(string sddlForm)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(sddlForm);
-#else
-        if (sddlForm == null)
-        {
-            throw new ArgumentNullException(nameof(sddlForm));
-        }
-#endif
 
         buffer = ParseSddlForm(sddlForm);
     }
@@ -128,14 +122,7 @@ public sealed class SecurityIdentifier : IdentityReference, IComparable<Security
         }
         else
         {
-#if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(domainSid);
-#else
-            if (domainSid == null)
-            {
-                throw new ArgumentNullException(nameof(domainSid));
-            }
-#endif
 
             buffer = domainSid.CreateSubSid(uint.Parse(acct.RidStr)).buffer;
         }
@@ -217,14 +204,7 @@ public sealed class SecurityIdentifier : IdentityReference, IComparable<Security
     // The comparison was determined to be: authority, then subauthority count, then subauthority.
     public int CompareTo(SecurityIdentifier? sid)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(sid);
-#else
-        if (sid == null)
-        {
-            throw new ArgumentNullException(nameof(sid));
-        }
-#endif
 
         int result;
         if (0 != (result = SidAuthority.CompareTo(sid.SidAuthority)))

@@ -29,6 +29,7 @@ using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.SquashFs;
 
@@ -392,14 +393,7 @@ public sealed class SquashFileSystemBuilder : StreamBuilder, IFileSystemBuilder
     /// <remarks>The <c>output</c> stream must support seeking and writing.</remarks>
     public override void Build(Stream output)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(output);
-#else
-        if (output == null)
-        {
-            throw new ArgumentNullException(nameof(output));
-        }
-#endif
 
         if (!output.CanWrite)
         {
