@@ -41,16 +41,18 @@ https://raw.githubusercontent.com/Cyan4973/xxHash/5c174cfa4e45a42f94082dc0d4539b
 
 */
 
+#if !NETFRAMEWORK || NET461_OR_GREATER
+global using HashCode = System.HashCode;
+#endif
+
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 
 namespace DiscUtils.Streams.Compatibility;
 
-#if NETFRAMEWORK && !NET461_OR_GREATER
-
-// xxHash32 is used for the hash code.
-// https://github.com/Cyan4973/xxHash
+/// <summary>Provides the original net46 hash accumulator for precompiled consumers.</summary>
+/// <remarks>Newer targets expose System.HashCode to source code instead.</remarks>
 public struct HashCode
 {
     private static readonly uint s_seed = GenerateGlobalSeed();
@@ -71,6 +73,7 @@ public struct HashCode
         return (uint)random.Next();
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1>(T1 value1)
     {
         // Provide a way of diffusing bits from something with a limited
@@ -91,6 +94,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2>(T1 value1, T2 value2)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -106,6 +110,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3>(T1 value1, T2 value2, T3 value3)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -123,6 +128,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3, T4>(T1 value1, T2 value2, T3 value3, T4 value4)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -144,6 +150,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3, T4, T5>(T1 value1, T2 value2, T3 value3, T4 value4, T5 value5)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -168,6 +175,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3, T4, T5, T6>(T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -194,6 +202,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3, T4, T5, T6, T7>(T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6, T7 value7)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -222,6 +231,7 @@ public struct HashCode
         return (int)hash;
     }
 
+    /// <summary>Combines the supplied values into a hash code.</summary>
     public static int Combine<T1, T2, T3, T4, T5, T6, T7, T8>(T1 value1, T2 value2, T3 value3, T4 value4, T5 value5, T6 value6, T7 value7, T8 value8)
     {
         var hc1 = (uint)(value1?.GetHashCode() ?? 0);
@@ -297,14 +307,16 @@ public struct HashCode
         return hash;
     }
 
+    /// <summary>Adds a value to the accumulated hash.</summary>
     public void Add<T>(T value)
     {
         Add(value?.GetHashCode() ?? 0);
     }
 
-    public void Add<T>(T value, IEqualityComparer<T> comparer)
+    /// <summary>Adds a value to the accumulated hash.</summary>
+    public void Add<T>(T value, IEqualityComparer<T>? comparer)
     {
-        Add(comparer != null ? comparer.GetHashCode(value) : (value?.GetHashCode() ?? 0));
+        Add(comparer != null ? comparer.GetHashCode(value!) : (value?.GetHashCode() ?? 0));
     }
 
     private void Add(int value)
@@ -365,6 +377,7 @@ public struct HashCode
         }
     }
 
+    /// <summary>Returns the accumulated hash code.</summary>
     public int ToHashCode()
     {
         // Storing the value of _length locally shaves of quite a few bytes
@@ -428,8 +441,6 @@ public struct HashCode
 
     [Obsolete("HashCode is a mutable struct and should not be compared with other HashCodes.", error: true)]
     [EditorBrowsable(EditorBrowsableState.Never)]
-    public override bool Equals(object obj) => throw new NotSupportedException();
+    public override bool Equals(object? obj) => throw new NotSupportedException();
 #pragma warning restore 0809
 }
-
-#endif

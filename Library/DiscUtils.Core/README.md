@@ -23,6 +23,8 @@ dotnet add package LTRData.DiscUtils.Core
 
 Includes partition/volume discovery, Windows dynamic-volume mapping and file transport. Core does not contain the NTFS, FAT, ISO, VHD or other individual format implementations; reference those packages separately. Register Core for generic RAW disk and local-file transport access. Filesystem constructors generally expect a volume stream, not a whole partitioned disk.
 
+An implementation of `IFileSystemWithEnumerationOptions` built for an older target can load on a host with `EnumerationOptions`. The options overloads throw `NotSupportedException` unless the implementation supplies them. The original enumeration methods remain available.
+
 ## Block compression
 
 Use the static methods for independent operations on caller-owned input and output buffers. They keep decoding state local to the call and can run concurrently with separate buffers. All three decoders default to Windows mode. Pass the corresponding mode enum for strict decoding. The modes describe tested differences between Windows and [MS-XCA](https://learn.microsoft.com/openspecs/windows_protocols/ms-xca).

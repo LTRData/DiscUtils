@@ -5,6 +5,11 @@
     <Authors>Kenneth Bell;LordMike;Bianco Veigel;Olof Lagerkvist</Authors>
     <PackageTags>DiscUtils;Streams;SparseStream;Buffers;Extents</PackageTags>
     <Nullable>enable</Nullable>
+    <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
+    <!-- The SDK generates no nuspec references filter. NU5131 nevertheless asks for one
+         for every ref file (including XML). Each target has the same DLL in ref and lib. -->
+    <NoWarn>$(NoWarn);NU5131</NoWarn>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackStreamsReference</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
   
   <ItemGroup>
@@ -29,4 +34,40 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.1'">
     <PackageReference Include="System.Collections.Immutable" Version="9.*" />
   </ItemGroup>
+
+  <!-- Retain the net46 HashCode type in every runtime assembly. Exposing it to newer
+       compilers would make unqualified uses of System.HashCode ambiguous. Both project
+       references and NuGet therefore use the same reduced reference assembly. -->
+  <Target Name="BuildStreamsReference" AfterTargets="CoreCompile"
+          Condition="'$(TargetFramework)' != 'net46' And '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(IntermediateAssembly);$(MSBuildProjectFullPath)"
+          Outputs="$(IntermediateOutputPath)contract\$(TargetFileName)">
+    <ItemGroup>
+      <ContractSource Include="@(Compile)" Exclude="Util\HashCode.cs" />
+    </ItemGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)contract" />
+    <Csc Sources="@(ContractSource)" References="@(ReferencePathWithRefAssemblies)"
+         RefOnly="true" TargetType="Library" NoStandardLib="true" Deterministic="true"
+         LangVersion="$(LangVersion)" DefineConstants="$(DefineConstants)" Nullable="$(Nullable)" DisabledWarnings="$(NoWarn)"
+         Analyzers="@(Analyzer)" AnalyzerConfigFiles="@(EditorConfigFiles)" SkipAnalyzers="true"
+         OutputAssembly="$(IntermediateOutputPath)contract\$(TargetFileName)" />
+    <ItemGroup>
+      <FileWrites Include="$(IntermediateOutputPath)contract\$(TargetFileName)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="SelectStreamsReference" BeforeTargets="CopyFilesToOutputDirectory"
+          Condition="'$(TargetFramework)' != 'net46' And '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <IntermediateRefAssembly Remove="@(IntermediateRefAssembly)" />
+      <IntermediateRefAssembly Include="$(IntermediateOutputPath)contract\$(TargetFileName)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="PackStreamsReference">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(TargetRefPath)" PackagePath="ref/$(TargetFramework)/" />
+      <TfmSpecificPackageFile Include="$(TargetDir)$(TargetName).xml" PackagePath="ref/$(TargetFramework)/" Condition="'$(GenerateDocumentationFile)' == 'true'" />
+    </ItemGroup>
+  </Target>
 </Project>

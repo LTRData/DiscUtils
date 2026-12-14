@@ -69,8 +69,20 @@ public static class StreamUtilities
 
     #region Stream Manipulation
 
-#if !NET7_0_OR_GREATER
+#if NET7_0_OR_GREATER
+    // Older consumers call these static methods even when the host has Stream.ReadExactly.
+    /// <summary>Fills the specified array range or throws <see cref="EndOfStreamException"/>.</summary>
+    public static void ReadExactly(Stream stream, byte[] buffer, int offset, int count)
+        => stream.ReadExactly(buffer, offset, count);
 
+    /// <summary>Fills the specified memory asynchronously or throws <see cref="EndOfStreamException"/>.</summary>
+    public static ValueTask ReadExactlyAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => stream.ReadExactlyAsync(buffer, cancellationToken);
+
+    /// <summary>Fills the specified span or throws <see cref="EndOfStreamException"/>.</summary>
+    public static void ReadExactly(Stream stream, Span<byte> buffer)
+        => stream.ReadExactly(buffer);
+#else
     /// <summary>
     /// Read bytes until buffer filled or throw EndOfStreamException.
     /// </summary>
@@ -80,6 +92,7 @@ public static class StreamUtilities
     /// <param name="count">The number of bytes to read.</param>
     public static void ReadExactly(this Stream stream, byte[] buffer, int offset, int count)
     {
+        AssertBufferParameters(buffer, offset, count);
         var originalCount = count;
 
         while (count > 0)

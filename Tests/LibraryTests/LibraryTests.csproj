@@ -35,6 +35,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\CompatibilityConsumer\CompatibilityConsumer.csproj" />
     <ProjectReference Include="..\..\Utilities\DiscUtils.Diagnostics\DiscUtils.Diagnostics.csproj" />
     <ProjectReference Include="..\..\Utilities\DiscUtils.Windows\DiscUtils.Windows.csproj" />
     <ProjectReference Include="..\..\Utilities\DiscUtilsCli\DiscUtilsCli.csproj" Condition="'$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net10.0' Or '$(TargetFramework)' == 'net11.0'" />
