@@ -1,7 +1,4 @@
 using System.Runtime.CompilerServices;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
 using DiscUtils.StorageSpaces.Volumes.Internal;
 
 namespace DiscUtils.StorageSpaces;

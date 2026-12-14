@@ -22,14 +22,16 @@ internal static class PartitionOffsets
             return true;
         }
 
-        if ((table is GuidPartitionTable ? disk.Geometry : disk.BiosGeometry) is not { BytesPerSector: > 0 } geometry
-            || partition.FirstSector < 0 || partition.FirstSector > long.MaxValue / geometry.BytesPerSector)
+        var geometry = table is GuidPartitionTable ? disk.Geometry : disk.BiosGeometry;
+        var bytesPerSector = geometry?.BytesPerSector ?? 0;
+
+        if (bytesPerSector <= 0 || partition.FirstSector < 0 || partition.FirstSector > long.MaxValue / bytesPerSector)
         {
             offset = 0;
             return false;
         }
 
-        offset = partition.FirstSector * geometry.BytesPerSector;
+        offset = partition.FirstSector * bytesPerSector;
         return true;
     }
 }

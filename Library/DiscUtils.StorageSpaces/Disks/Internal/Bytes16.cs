@@ -1,4 +1,8 @@
-﻿namespace DiscUtils.StorageSpaces.Disks.Internal;
+﻿#if NET8_0_OR_GREATER
+using System.Runtime.CompilerServices;
+#endif
+
+namespace DiscUtils.StorageSpaces.Disks.Internal;
 
 #if NET8_0_OR_GREATER
 /// <summary>16 bytes as stored.</summary>
