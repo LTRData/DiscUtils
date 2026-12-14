@@ -251,9 +251,9 @@ internal class BiosParameterBlock
 
         // Windows multiplies, divides and allocates with these sizes. A sector is 512 to 4096 bytes, a cluster
         // a power of two of sectors up to 2 MiB, and a FILE record or index buffer a power of two of bytes.
-        if (BytesPerSector is not (512 or 1024 or 2048 or 4096) || !IsPowerOfTwo(SectorsPerCluster)
+        if (BytesPerSector is not (512 or 1024 or 2048 or 4096) || !MathUtilities.IsPowerOfTwo(SectorsPerCluster)
             || (long)BytesPerSector * SectorsPerCluster > 2 * Sizes.OneMiB
-            || !IsPowerOfTwo(MftRecordSize) || MftRecordSize is < Sizes.Sector or > 0x40000
+            || !MathUtilities.IsPowerOfTwo(MftRecordSize) || MftRecordSize is < Sizes.Sector or > 0x40000
             || !IndexRoot.IsSupportedBlockSize(IndexBufferSize))
         {
             return false;
@@ -262,8 +262,6 @@ internal class BiosParameterBlock
         return MftCluster <= (TotalSectors64 - 1) / SectorsPerCluster
                && MftCluster <= (volumeSize - 1) / BytesPerCluster;
     }
-
-    private static bool IsPowerOfTwo(int value) => value > 0 && (value & (value - 1)) == 0;
 
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
     private static ulong GenSerialNumber()

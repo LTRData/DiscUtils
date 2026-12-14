@@ -23,6 +23,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using DiscUtils.Streams;
 using static DiscUtils.Ntfs.Journal.JournalUtilities;
 
 namespace DiscUtils.Ntfs.Journal;
@@ -259,7 +260,7 @@ internal sealed class LfsRestartPage
         return result;
     }
 
-    private static bool IsPageSize(int size) => size is >= 512 and <= 0x10000 && (size & (size - 1)) == 0;
+    private static bool IsPageSize(int size) => size is >= 512 and <= 0x10000 && MathUtilities.IsPowerOfTwo(size);
 }
 
 /// <summary>

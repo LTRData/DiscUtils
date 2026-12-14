@@ -32,7 +32,7 @@ public class DeviceStream : SparseStream.ReadOnlySparseStream
         _handle = handle ?? throw new ArgumentNullException(nameof(handle));
         ArgumentOutOfRangeException.ThrowIfNegative(length);
 
-        if (sectorSize < 512 || (sectorSize & (sectorSize - 1)) != 0)
+        if (sectorSize < 512 || !MathUtilities.IsPowerOfTwo(sectorSize))
         {
             throw new ArgumentOutOfRangeException(nameof(sectorSize), sectorSize, "The sector size must be a power of two of at least 512.");
         }

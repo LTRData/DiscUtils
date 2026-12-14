@@ -44,7 +44,7 @@ internal struct IndexRoot : IByteArraySerializable, IDiagnosticTraceable
     // An INDX fixup array needs one word per 512-byte stride plus its sequence word.
     // Even at the earliest valid offset the array must fit before the first protected trailer.
     internal static bool IsSupportedBlockSize(long size) =>
-        size >= Sizes.Sector && (size & (size - 1)) == 0 &&
+        size >= Sizes.Sector && MathUtilities.IsPowerOfTwo(size) &&
         0x28 + (2 * (1 + size / Sizes.Sector)) <= Sizes.Sector - 2;
 
     internal static byte GetUnitsPerBlock(int clusterSize, int blockSize)

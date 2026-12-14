@@ -3,6 +3,7 @@
 // https://github.com/picrap/ExFat
 
 using System;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ExFat.Internal.Buffers;
 /// <summary>
@@ -25,14 +26,12 @@ public class ShiftValueProvider : IValueProvider<uint>
         get => 1u << shift.Value;
         set
         {
-            var log2 = Math.Log(value) / Math.Log(2);
-            var b = (byte)log2;
-            if (log2 != b)
+            if (!MathUtilities.IsPowerOfTwo(value))
             {
                 throw new ArgumentException("value must be a power of 2");
             }
 
-            shift.Value = b;
+            shift.Value = (byte)MathUtilities.Log2(value);
         }
     }
 
