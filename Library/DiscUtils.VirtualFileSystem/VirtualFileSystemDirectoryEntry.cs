@@ -45,28 +45,11 @@ public abstract class VirtualFileSystemDirectoryEntry
 
     internal VirtualFileSystemDirectoryEntry(VirtualFileSystemDirectory parent, string name)
     {
-#if NET6_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(parent);
-        ArgumentNullException.ThrowIfNull(parent.FileSystem);
-
         Parent = parent;
-        FileSystem = parent.FileSystem;
-#else
-        Parent = parent
-            ?? throw new ArgumentNullException(nameof(parent));
+        FileSystem = parent.FileSystem ?? throw new ArgumentException("FileSystem property is null", nameof(parent));
 
-        FileSystem = parent.FileSystem
-            ?? throw new ArgumentException("FileSystem property is null", nameof(parent));
-#endif
-
-#if NET8_0_OR_GREATER
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-#else
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            throw new ArgumentException("File names cannot be null or empty", nameof(name));
-        }
-#endif
 
         parent.AddEntry(name, this);
 
