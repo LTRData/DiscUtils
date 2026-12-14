@@ -191,14 +191,7 @@ class Program : ProgramBase
                 Console.WriteLine($"    First Sector: {vol.PhysicalStartSector}");
                 Console.WriteLine();
             }
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine(e.ToString());
-        }
 
-        try
-        {
             Console.WriteLine();
             Console.WriteLine("  Logical Volumes");
             Console.WriteLine();
@@ -214,6 +207,7 @@ class Program : ProgramBase
 
                 if (vol.Status == LogicalVolumeStatus.Failed)
                 {
+                    Environment.ExitCode = 1;
                     Console.WriteLine("    File Systems: <unknown - failed volume>");
                     Console.WriteLine();
                     continue;
@@ -286,7 +280,8 @@ class Program : ProgramBase
         }
         catch (Exception e)
         {
-            Console.WriteLine(e.ToString());
+            Console.Error.WriteLine($"Volume discovery or inspection failed: {e.Message}");
+            Environment.ExitCode = 1;
         }
 
         try

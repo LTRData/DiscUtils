@@ -23,7 +23,6 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
-using System.Linq;
 using LTRData.Extensions.Buffers;
 
 namespace DiscUtils.Lvm;
@@ -36,11 +35,19 @@ internal class MetadataSegmentSection
     public SegmentType Type;
     public ulong StripeCount;
     public MetadataStripe[] Stripes;
+    public ulong StripeSize;
+    public ulong DeviceCount;
+    public ulong RegionSize;
+    public string[] Raid0Lvs;
+    public string[] Raids;
+    public string UnsupportedParameter;
+    public string InvalidReason;
 
     internal void Parse(string head, TextReader data)
     {
         Name = head.AsSpan().Trim().TrimEnd('{').TrimEnd().ToString();
 
+        var fields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (Metadata.ReadLine(data) is { } line)
         {
             if (string.IsNullOrWhiteSpace(line))
@@ -53,180 +60,137 @@ internal class MetadataSegmentSection
                 var parameter = Metadata.ParseParameter(line.AsMemory());
                 var parameterValue = parameter.Value.Span;
 
-                switch (parameter.Key.ToString().ToLowerInvariant())
+                var key = parameter.Key.ToString();
+                if (!fields.Add(key))
                 {
-                    case "start_extent":
-                        StartExtent = Metadata.ParseNumericValue(parameterValue);
-                        break;
-                    case "extent_count":
-                        ExtentCount = Metadata.ParseNumericValue(parameterValue);
-                        break;
-                    case "type":
-                        var value = Metadata.ParseStringValue(parameter.Value.Span);
-                        switch (value)
-                        {
-                            case "striped":
-                                Type = SegmentType.Striped;
-                                break;
-                            case "zero":
-                                Type = SegmentType.Zero;
-                                break;
-                            case "error":
-                                Type = SegmentType.Error;
-                                break;
-                            case "free":
-                                Type = SegmentType.Free;
-                                break;
-                            case "snapshot":
-                                Type = SegmentType.Snapshot;
-                                break;
-                            case "mirror":
-                                Type = SegmentType.Mirror;
-                                break;
-                            case "raid1":
-                                Type = SegmentType.Raid1;
-                                break;
-                            case "raid10":
-                                Type = SegmentType.Raid10;
-                                break;
-                            case "raid4":
-                                Type = SegmentType.Raid4;
-                                break;
-                            case "raid5":
-                                Type = SegmentType.Raid5;
-                                break;
-                            case "raid5_la":
-                                Type = SegmentType.Raid5La;
-                                break;
-                            case "raid5_ra":
-                                Type = SegmentType.Raid5Ra;
-                                break;
-                            case "raid5_ls":
-                                Type = SegmentType.Raid5Ls;
-                                break;
-                            case "raid5_rs":
-                                Type = SegmentType.Raid5Rs;
-                                break;
-                            case "raid6":
-                                Type = SegmentType.Raid6;
-                                break;
-                            case "raid6_zr":
-                                Type = SegmentType.Raid6Zr;
-                                break;
-                            case "raid6_nr":
-                                Type = SegmentType.Raid6Nr;
-                                break;
-                            case "raid6_nc":
-                                Type = SegmentType.Raid6Nc;
-                                break;
-                            case "thin-pool":
-                                Type = SegmentType.ThinPool;
-                                break;
-                            case "thin":
-                                Type = SegmentType.Thin;
-                                break;
-                        }
+                    InvalidReason = $"Duplicate segment field '{key}'";
+                }
 
-                        break;
-                    case "stripe_count":
-                        StripeCount = Metadata.ParseNumericValue(parameterValue);
-                        break;
-                    case "stripes":
-                        if (parameterValue.Equals("[".AsSpan(), StringComparison.Ordinal))
-                        {
-                            // Multi-line section
-                            Stripes = ParseMultiLineStripesSection(data).ToArray();
-                        }
-                        else if (parameterValue.StartsWith("[".AsSpan(), StringComparison.Ordinal)
-                            && parameterValue.EndsWith("]".AsSpan(), StringComparison.Ordinal))
-                        {
-                            // Single line section
-                            // Exclude the brackets from the input
-                            Stripes = ParseSinglelineStripesSection(parameterValue[1..^1]).ToArray();
-                        }
-                        else
-                        {
-                            throw new ArgumentException("Unsupported or invalid stripe format", line);
-                        }
-
-                        break;
-                    default:
-                        throw new ArgumentOutOfRangeException(parameter.Key.ToString(), "Unexpected parameter in global metadata");
+                try
+                {
+                    ParseField(key, parameterValue, data);
+                }
+                catch (Exception ex) when (ex is FormatException or OverflowException)
+                {
+                    InvalidReason = $"Invalid numeric value in '{key}'";
                 }
             }
             else if (line.EndsWith('}'))
             {
+                if (!fields.Contains("start_extent") || !fields.Contains("extent_count") || !fields.Contains("type"))
+                {
+                    InvalidReason = "Missing required segment field";
+                }
+
+                if (fields.Contains("device_count") && fields.Contains("stripe_count"))
+                {
+                    InvalidReason = "Conflicting device and stripe counts";
+                }
+
                 return;
             }
             else
             {
-                throw new ArgumentOutOfRangeException(line, "unexpected input");
+                throw new InvalidDataException("Unexpected input in LVM segment");
             }
         }
+
+        throw new InvalidDataException("Unterminated LVM segment");
     }
 
-    private static IEnumerable<MetadataStripe> ParseMultiLineStripesSection(TextReader data)
+    private void ParseField(string key, ReadOnlySpan<char> parameterValue, TextReader data)
     {
-        while (Metadata.ReadLine(data) is { } line)
+        switch (key.ToLowerInvariant())
         {
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                continue;
-            }
-
-            if (line.EndsWith(']'))
-            {
-                yield break;
-            }
-
-            var metadataStripes = ParseSinglelineStripesSection(line.AsSpan());
-
-            foreach (var metadataStripe in metadataStripes)
-            {
-                yield return metadataStripe;
-            }
-        }
-    }
-
-    private static List<MetadataStripe> ParseSinglelineStripesSection(ReadOnlySpan<char> data)
-    {
-        var metadataStripes = new List<MetadataStripe>();
-        while (!data.IsEmpty)
-        {
-            // Find the first comma separating the pair
-            var firstCommaIndex = data.IndexOf(',');
-            if (firstCommaIndex == -1)
-            {
+            case "start_extent":
+                StartExtent = Metadata.ParseNumericValue(parameterValue);
                 break;
-            }
+            case "extent_count":
+                ExtentCount = Metadata.ParseNumericValue(parameterValue);
+                break;
+            case "type":
+                var type = Metadata.ParseStringValue(parameterValue);
+                Type = ParseType(type);
+                if (Type == SegmentType.None)
+                {
+                    UnsupportedParameter = type;
+                }
 
-            // Extract the first value
-            var volumeNameSpan = data[..firstCommaIndex];
-            data = data[(firstCommaIndex + 1)..];
+                break;
+            case "stripe_count":
+                StripeCount = Metadata.ParseNumericValue(parameterValue);
+                break;
+            case "stripe_size":
+                StripeSize = Metadata.ParseNumericValue(parameterValue);
+                break;
+            case "device_count":
+                DeviceCount = Metadata.ParseNumericValue(parameterValue);
+                break;
+            case "region_size":
+                RegionSize = Metadata.ParseNumericValue(parameterValue);
+                break;
+            case "raid0_lvs":
+                Raid0Lvs = Metadata.ReadArray(parameterValue, data);
+                break;
+            case "raids":
+                Raids = Metadata.ReadArray(parameterValue, data);
+                break;
+            case "stripes":
+                var items = Metadata.ReadArray(parameterValue, data);
+                if (items.Length % 2 != 0)
+                {
+                    InvalidReason = "Incomplete physical stripe pair";
+                    break;
+                }
 
-            // Find the second comma separating the pair
-            var secondCommaIndex = data.IndexOf(',');
-            var extentNumberSpan = secondCommaIndex == -1
-                ? data // Last value
-                : data[..secondCommaIndex];
+                Stripes = new MetadataStripe[items.Length / 2];
+                for (var i = 0; i < Stripes.Length; i++)
+                {
+                    Stripes[i] = new MetadataStripe();
+                    Stripes[i].Parse(items[2 * i].AsSpan(), items[2 * i + 1].AsSpan());
+                }
 
-            // Create and parse the MetadataStripe
-            var metadataStripe = new MetadataStripe();
-            metadataStripe.Parse(volumeNameSpan, extentNumberSpan);
+                break;
+            default:
+                // Preserve the enclosing VG and other LVs, but never guess a mapping.
+                UnsupportedParameter ??= key;
+                if (parameterValue.StartsWith("[".AsSpan(), StringComparison.Ordinal))
+                {
+                    Metadata.ReadArray(parameterValue, data);
+                }
 
-            metadataStripes.Add(metadataStripe);
-
-            // Move to the next pair
-            data = secondCommaIndex == -1
-                ? ReadOnlySpan<char>.Empty
-                : data[(secondCommaIndex + 1)..];
+                break;
         }
-
-        return metadataStripes;
     }
+
+    private static SegmentType ParseType(string value) =>
+        value switch
+        {
+            "striped" => SegmentType.Striped,
+            "zero" => SegmentType.Zero,
+            "error" => SegmentType.Error,
+            "free" => SegmentType.Free,
+            "snapshot" => SegmentType.Snapshot,
+            "mirror" => SegmentType.Mirror,
+            "raid0" => SegmentType.Raid0,
+            "raid1" => SegmentType.Raid1,
+            "raid10" => SegmentType.Raid10,
+            "raid4" => SegmentType.Raid4,
+            "raid5" => SegmentType.Raid5,
+            "raid5_la" => SegmentType.Raid5La,
+            "raid5_ra" => SegmentType.Raid5Ra,
+            "raid5_ls" => SegmentType.Raid5Ls,
+            "raid5_rs" => SegmentType.Raid5Rs,
+            "raid6" => SegmentType.Raid6,
+            "raid6_zr" => SegmentType.Raid6Zr,
+            "raid6_nr" => SegmentType.Raid6Nr,
+            "raid6_nc" => SegmentType.Raid6Nc,
+            "thin-pool" => SegmentType.ThinPool,
+            "thin" => SegmentType.Thin,
+            _ => SegmentType.None,
+        };
 }
 
-[Flags]
 internal enum SegmentType
 {
     //$ lvm segtypes, man(8) lvm
@@ -237,6 +201,7 @@ internal enum SegmentType
     Free,
     Snapshot,
     Mirror,
+    Raid0,
     Raid1,
     Raid10,
     Raid4,

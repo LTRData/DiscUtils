@@ -23,7 +23,6 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.InteropServices;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
@@ -41,8 +40,7 @@ internal class MetadataLogicalVolumeSection
     public DateTime CreationTime;
     public ulong SegmentCount;
     public List<MetadataSegmentSection> Segments;
-    private Dictionary<string, PhysicalVolume> _pvs;
-    private ulong _extentSize;
+    public string UnsupportedParameter;
 
     internal void Parse(string head, TextReader data)
     {
@@ -76,7 +74,7 @@ internal class MetadataLogicalVolumeSection
                         Identity = MemoryMarshal.Read<Guid>(guidBuffer);
                         break;
                     case "status":
-                        var values = Metadata.ParseArrayValue(parameter.Value.Span);
+                        var values = Metadata.ReadArray(parameter.Value.Span, data);
                         foreach (var value in values)
                         {
                             Status |= value.ToLowerInvariant().Trim() switch
@@ -84,13 +82,13 @@ internal class MetadataLogicalVolumeSection
                                 "read" => LogicalVolumeStatus.Read,
                                 "write" => LogicalVolumeStatus.Write,
                                 "visible" => LogicalVolumeStatus.Visible,
-                                _ => throw new InvalidOperationException("Unexpected status in physical volume metadata"),
+                                _ => LogicalVolumeStatus.Unsupported,
                             };
                         }
 
                         break;
                     case "flags":
-                        Flags = Metadata.ParseArrayValue(parameter.Value.Span);
+                        Flags = Metadata.ReadArray(parameter.Value.Span, data);
                         break;
                     case "creation_host":
                         CreationHost = Metadata.ParseStringValue(parameter.Value.Span);
@@ -102,7 +100,13 @@ internal class MetadataLogicalVolumeSection
                         SegmentCount = Metadata.ParseNumericValue(parameter.Value.Span);
                         break;
                     default:
-                        throw new ArgumentOutOfRangeException(parameter.Key.ToString(), "Unexpected parameter in global metadata");
+                        UnsupportedParameter ??= parameter.Key.ToString();
+                        if (parameter.Value.Span.StartsWith("[".AsSpan(), StringComparison.Ordinal))
+                        {
+                            Metadata.ReadArray(parameter.Value.Span, data);
+                        }
+
+                        break;
                 }
             }
             else if (line.EndsWith('{'))
@@ -121,107 +125,8 @@ internal class MetadataLogicalVolumeSection
             }
         }
 
+        segments.Sort(static (left, right) => left.StartExtent.CompareTo(right.StartExtent));
         Segments = segments;
-    }
-
-    internal long ExtentCount
-    {
-        get
-        {
-            var length = 0L;
-            foreach (var segment in Segments)
-            {
-                length += (long)segment.ExtentCount;
-            }
-
-            return length;
-        }
-    }
-
-    public SparseStreamOpenDelegate Open(Dictionary<string, PhysicalVolume> availablePvs, ulong extentSize)
-    {
-        _pvs = availablePvs;
-        _extentSize = extentSize;
-        return Open;
-    }
-
-    private ConcatStream Open()
-    {
-        if ((Status & LogicalVolumeStatus.Read) == 0)
-        {
-            throw new IOException("volume is not readable");
-        }
-
-        var segments = new List<MetadataSegmentSection>();
-        foreach (var segment in Segments)
-        {
-            if (segment.Type != SegmentType.Striped)
-            {
-                throw new IOException("unsupported segment type");
-            }
-
-            segments.Add(segment);
-        }
-
-        segments.Sort(CompareSegments);
-
-        // Sanity Check...
-        ulong pos = 0;
-        foreach (var segment in segments)
-        {
-            if (segment.StartExtent != pos)
-            {
-                throw new IOException("Volume extents are non-contiguous");
-            }
-
-            pos += segment.ExtentCount;
-        }
-
-        var streams = new List<SparseStream>();
-        foreach (var segment in segments)
-        {
-            streams.Add(OpenSegment(segment));
-        }
-
-        return new ConcatStream(Ownership.Dispose, streams);
-    }
-
-    private SubStream OpenSegment(MetadataSegmentSection segment)
-    {
-        if (segment.Stripes.Length != 1)
-        {
-            throw new IOException("invalid number of stripes");
-        }
-
-        var stripe = segment.Stripes[0];
-        if (!_pvs.TryGetValue(stripe.PhysicalVolumeName, out var pv))
-        {
-            throw new IOException("missing pv");
-        }
-
-        if (pv.PvHeader.DiskAreas.Count != 1)
-        {
-            throw new IOException("invalid number od pv data areas");
-        }
-
-        var dataArea = pv.PvHeader.DiskAreas[0];
-        var start = dataArea.Offset + (stripe.StartExtentNumber * _extentSize * PhysicalVolume.SECTOR_SIZE);
-        var length = segment.ExtentCount * _extentSize * PhysicalVolume.SECTOR_SIZE;
-        return new SubStream(pv.Content, Ownership.None, (long)start, (long)length);
-    }
-
-    private int CompareSegments(MetadataSegmentSection x, MetadataSegmentSection y)
-    {
-        if (x.StartExtent > y.StartExtent)
-        {
-            return 1;
-        }
-        else if (x.StartExtent < y.StartExtent)
-        {
-            return -1;
-        }
-
-        return 0;
     }
 }
 
@@ -232,4 +137,5 @@ internal enum LogicalVolumeStatus
     Read = 0x1,
     Write = 0x2,
     Visible = 0x4,
+    Unsupported = 0x8,
 }
