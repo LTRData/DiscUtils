@@ -22,6 +22,8 @@ dotnet add package LTRData.DiscUtils.Ext
 
 Includes Unix metadata and file-to-cluster/extent mapping. This is a reader, not a journal-replay, repair or formatting tool; support depends on the filesystem features used by the image.
 
+`Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:

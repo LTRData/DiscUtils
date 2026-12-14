@@ -63,5 +63,8 @@ internal enum ReadOnlyCompatibleFeatures : ushort
     /// <summary>
     /// Ext4 feature - extra inode size.
     /// </summary>
-    ExtraInodeSize
+    ExtraInodeSize,
+
+    /// <summary>Group free counts and cached overhead use allocation clusters.</summary>
+    BigAlloc = 0x0200
 }
