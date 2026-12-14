@@ -17,7 +17,7 @@ dotnet add package LTRData.DiscUtils.Core
 | Common disk / filesystem APIs | VirtualDisk, DiscFileSystem and related abstractions |
 | Raw disk content | Read, create and write |
 | BIOS/MBR and GPT partition tables | Read, initialize and modify |
-| Discovery infrastructure | Disk, filesystem, transport and volume providers |
+| Discovery infrastructure | Disk, filesystem, transport, logical volume and reconstructed disk providers |
 
 ## Usage notes
 
@@ -63,6 +63,33 @@ var volumes = new VolumeManager(disk);
 foreach (var volume in volumes.GetLogicalVolumes())
     Console.WriteLine(volume.Identity);
 ```
+
+## Reconstructed disks
+
+Call `VolumeManager.GetLogicalDisks()` when a registered provider can assemble whole disks
+from members. It returns an empty array for ordinary images. Use `GetLogicalVolumes()` to
+find volumes, including those mapped by volume-only providers such as LVM.
+
+```csharp
+// Register the provider first. The caller owns both member disks.
+var manager = new VolumeManager(firstMember);
+manager.AddDisk(secondMember);
+foreach (var info in manager.GetLogicalDisks())
+{
+    Console.WriteLine($"{info.Identity} {info.Status} {info.Description}");
+    if (info.Status == LogicalDiskStatus.Failed)
+    {
+        continue;
+    }
+
+    using var reconstructed = info.OpenDisk();
+    // Work with reconstructed.Content, reconstructed.Partitions or another VolumeManager.
+}
+```
+
+Each open returns a new view. Dispose all views before the member disks. Adding another
+member invalidates cached discovery. Query again to see the new set. Existing descriptors
+continue to describe the earlier set.
 
 ## Related packages
 
