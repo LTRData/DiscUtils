@@ -206,143 +206,58 @@ public static class MathUtilities
         return quotient + (remainder != 0 ? 1 : 0);
     }
 
-#if NET7_0_OR_GREATER
+    /// <summary>Returns the exponent of an exact power of two.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="val"/> is not a positive power of two.</exception>
     public static int Log2(uint val)
     {
         ArgumentOutOfRangeException.ThrowIfZero(val);
-
-        if (val <= 0 || !BitOperations.IsPow2(val))
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Value must be a positive power of two.");
-        }
-
-        return BitOperations.Log2(val);
+        return Log2Positive(val);
     }
 
+    /// <summary>Returns the exponent of an exact power of two.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="val"/> is not a positive power of two.</exception>
     public static int Log2(int val)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(val);
-
-        if (val == 0 || !BitOperations.IsPow2(val))
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Value must be a positive power of two.");
-        }
-
-        return BitOperations.Log2(unchecked((uint)val));
+        return Log2Positive((uint)val);
     }
 
+    /// <summary>Returns the exponent of an exact power of two.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="val"/> is not a positive power of two.</exception>
     public static int Log2(ulong val)
     {
         ArgumentOutOfRangeException.ThrowIfZero(val);
-
-        if (val <= 0 || !BitOperations.IsPow2(val))
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Value must be a positive power of two.");
-        }
-
-        return BitOperations.Log2(val);
+        return Log2Positive(val);
     }
 
+    /// <summary>Returns the exponent of an exact power of two.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="val"/> is not a positive power of two.</exception>
     public static int Log2(long val)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(val);
+        return Log2Positive((ulong)val);
+    }
 
-        if (val == 0 || !BitOperations.IsPow2(val))
+    private static int Log2Positive(ulong val)
+    {
+        if (!IsPowerOfTwo(val))
         {
             throw new ArgumentOutOfRangeException(nameof(val), "Value must be a positive power of two.");
         }
 
-        return BitOperations.Log2(unchecked((uint)val));
-    }
+#if NET6_0_OR_GREATER
+        return BitOperations.Log2(val);
 #else
-    public static int Log2(uint val)
-    {
-        if (val == 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Cannot calculate log of Zero");
-        }
-
         var result = 0;
-        while ((val & 1) != 1)
+        while (val > 1)
         {
             val >>= 1;
             ++result;
         }
 
-        if (val == 1)
-        {
-            return result;
-        }
-
-        throw new ArgumentOutOfRangeException(nameof(val), "Input is not a power of Two");
-    }
-
-    public static int Log2(int val)
-    {
-        if (val <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Cannot calculate log of Zero");
-        }
-
-        var result = 0;
-        while ((val & 1) != 1)
-        {
-            val >>= 1;
-            ++result;
-        }
-
-        if (val == 1)
-        {
-            return result;
-        }
-
-        throw new ArgumentOutOfRangeException(nameof(val), "Input is not a power of Two");
-    }
-
-    public static int Log2(ulong val)
-    {
-        if (val == 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Cannot calculate log of Zero");
-        }
-
-        var result = 0;
-        while ((val & 1) != 1)
-        {
-            val >>= 1;
-            ++result;
-        }
-
-        if (val == 1)
-        {
-            return result;
-        }
-
-        throw new ArgumentOutOfRangeException(nameof(val), "Input is not a power of Two");
-    }
-
-    public static int Log2(long val)
-    {
-        if (val <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(val), "Cannot calculate log of Zero");
-        }
-
-        var result = 0;
-        while ((val & 1) != 1)
-        {
-            val >>= 1;
-            ++result;
-        }
-
-        if (val == 1)
-        {
-            return result;
-        }
-
-        throw new ArgumentOutOfRangeException(nameof(val), "Input is not a power of Two");
-    }
+        return result;
 #endif
+    }
 
 #if NET6_0_OR_GREATER
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -375,6 +290,6 @@ public static class MathUtilities
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsPowerOfTwo(ulong bpbBytesPerSec) =>
-        (bpbBytesPerSec & bpbBytesPerSec - 1) == 0;
+        bpbBytesPerSec > 0 && (bpbBytesPerSec & bpbBytesPerSec - 1) == 0;
 #endif
 }
