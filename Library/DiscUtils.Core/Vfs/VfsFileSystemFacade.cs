@@ -526,6 +526,9 @@ public abstract class VfsFileSystemFacade : DiscFileSystem
     /// </summary>
     public override long AvailableSpace => _wrapped.AvailableSpace;
 
+    /// <inheritdoc/>
+    public override bool SupportsUsedAvailableSpace => _wrapped.SupportsUsedAvailableSpace;
+
     public override byte[]? ReadBootCode() => _wrapped.ReadBootCode();
 
     public override uint VolumeId => _wrapped.VolumeId;

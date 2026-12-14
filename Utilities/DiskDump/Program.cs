@@ -45,6 +45,9 @@ class Program : ProgramBase
 
     static void Main(params string[] args)
     {
+        DiscUtils.Containers.SetupHelper.SetupContainers();
+        DiscUtils.Transports.SetupHelper.SetupTransports();
+
         var program = new Program();
         program.Run(args);
     }
@@ -54,10 +57,10 @@ class Program : ProgramBase
         _inFiles = FileOrUriMultiParameter("disk", "Paths to the disks to inspect.  Where a volume manager is used to span volumes across multiple virtual disks, specify all disks in the set.", false);
         _showContent = new CommandLineSwitch("db", "diskbytes", null, "Includes a hexdump of all disk content in the output");
         _showVolContent = new CommandLineSwitch("vb", "volbytes", null, "Includes a hexdump of all volumes content in the output");
-        _showFiles = new CommandLineSwitch("sf", "showfiles", null, "Includes a list of all files found in volumes");
+        _showFiles = new CommandLineSwitch("sf", "showfiles", null, "Lists files and reports filesystem space where supported");
         _showBootCode = new CommandLineSwitch("bc", "bootcode", null, "Includes a hexdump of the MBR and OS boot code in the output");
         _hideExtents = new CommandLineSwitch("he", "hideextents", null, "Suppresses display of the stored extents, which can be slow for large disk images");
-        _diskType = new CommandLineSwitch("dt", "disktype", "type", $"Force the type of disk - use a file extension (one of {string.Join(", ", VirtualDiskManager.SupportedDiskTypes)})");
+        _diskType = InputDiskTypeSwitch();
 
         parser.AddMultiParameter(_inFiles);
         parser.AddSwitch(_showContent);
@@ -72,25 +75,16 @@ class Program : ProgramBase
 
     protected override void DoRun()
     {
-        DiscUtils.Containers.SetupHelper.SetupContainers();
-        DiscUtils.Transports.SetupHelper.SetupTransports();
         DiscUtils.FileSystems.SetupHelper.SetupFileSystems();
 
         Console.OutputEncoding = Encoding.UTF8;
+        InspectDisks(_inFiles.Values, _diskType, ShowDisks);
+    }
 
-        var disks = new List<VirtualDisk>();
-        foreach (var path in _inFiles.Values)
+    private void ShowDisks(IReadOnlyList<(string Path, VirtualDisk Disk)> disks)
+    {
+        foreach (var (path, disk) in disks)
         {
-            var disk = VirtualDisk.OpenDisk(path, _diskType.IsPresent ? _diskType.Value : null, FileAccess.Read, UserName, Password, useAsync: false);
-
-            if (disk is null)
-            {
-                Console.Error.WriteLine($"Failed to open '{path}' as virtual disk.");
-                continue;
-            }
-
-            disks.Add(disk);
-
             Console.WriteLine();
             Console.WriteLine($"DISK: {path}");
             Console.WriteLine();
@@ -167,7 +161,7 @@ class Program : ProgramBase
         Console.WriteLine("VOLUMES");
         Console.WriteLine();
         var volMgr = new VolumeManager();
-        foreach (var disk in disks)
+        foreach (var (_, disk) in disks)
         {
             volMgr.AddDisk(disk);
         }
@@ -268,9 +262,19 @@ class Program : ProgramBase
                         using (var fs = fsi.Open(vol, FileSystemParameters))
                         {
                             Console.WriteLine($"    {fsi.Name} Volume Label: {fs.VolumeLabel}");
+                            ShowSpace("Size", () => fs.Size);
+                            if (fs.SupportsUsedAvailableSpace)
+                            {
+                                ShowSpace("Available Space", () => fs.AvailableSpace);
+                                ShowSpace("Used Space", () => fs.UsedSpace);
+                            }
+
                             Console.WriteLine($"    Files ({fsi.Name})...");
+
                             if (fs.Root.Exists)
+                            {
                                 ShowDir(fs.Root, 6);
+                            }
                         }
 
                         Console.WriteLine();
@@ -288,7 +292,7 @@ class Program : ProgramBase
         {
             var foundDynDisk = false;
             var dynDiskManager = new DynamicDiskManager();
-            foreach (var disk in disks)
+            foreach (var (_, disk) in disks)
             {
                 if (DynamicDiskManager.IsDynamicDisk(disk))
                 {
@@ -312,10 +316,8 @@ class Program : ProgramBase
 
         if (_showContent.IsPresent)
         {
-            foreach (var path in _inFiles.Values)
+            foreach (var (path, disk) in disks)
             {
-                var disk = VirtualDisk.OpenDisk(path, FileAccess.Read, UserName, Password, useAsync: false);
-
                 Console.WriteLine();
                 Console.WriteLine("DISK CONTENTS ({0})", path);
                 Console.WriteLine();
@@ -323,6 +325,23 @@ class Program : ProgramBase
                 Console.WriteLine();
             }
         }
+    }
+
+    private static void ShowSpace(string name, Func<long> readBytes)
+    {
+        long bytes;
+        try
+        {
+            bytes = readBytes();
+        }
+        catch (NotSupportedException)
+        {
+            // Some readers can enumerate files without knowing even the total filesystem size.
+            Console.WriteLine($"    {name}: <unsupported>");
+            return;
+        }
+
+        Console.WriteLine($"    {name}: {bytes} bytes ({SizeFormatting.FormatBytes(bytes)})");
     }
 
     private static void ShowDir(DiscDirectoryInfo dirInfo, int indent)
