@@ -31,6 +31,19 @@ namespace LibraryTests.Iso9660;
 public class IsoFileSystemTest
 {
     [Fact]
+    public void ReportsSizeWithoutClaimingAllocationSupport()
+    {
+        using var image = new CDBuilder().Build();
+        using var reader = new CDReader(image, false);
+        DiscUtils.IFileSystem fs = reader;
+        Assert.False(fs.SupportsUsedAvailableSpace);
+        Assert.Equal(image.Length, fs.Size);
+        Assert.Throws<NotSupportedException>(() => fs.AvailableSpace);
+        Assert.Throws<NotSupportedException>(() => fs.UsedSpace);
+        Assert.True(reader.Root.Exists);
+    }
+
+    [Fact]
     public void CanWrite()
     {
         var builder = new CDBuilder();

@@ -585,10 +585,8 @@ public abstract class DiscFileSystem :
     /// </summary>
     public abstract long AvailableSpace { get; }
 
-    /// <summary>
-    /// By default, disk file systems support reporting space
-    /// allocation. If not, this property should be overridden.
-    /// </summary>
+    /// <inheritdoc/>
+    /// <remarks>Override this property when allocation information is unavailable.</remarks>
     public virtual bool SupportsUsedAvailableSpace => true;
 
     #region IDisposable Members

@@ -376,8 +376,8 @@ public interface IFileSystem
     long AvailableSpace { get; }
 
     /// <summary>
-    /// Indication whether the file system supports AvailableSpace,
-    /// UsedSpace and Size properties
+    /// Gets whether the file system reports <see cref="AvailableSpace"/> and <see cref="UsedSpace"/>.
+    /// A file system without allocation information may still report <see cref="Size"/>.
     /// </summary>
     bool SupportsUsedAvailableSpace { get; }
 }
