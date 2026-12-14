@@ -143,6 +143,7 @@ public sealed class RegistrationTests
         using var opened = mapped.Open();
         Assert.Equal(4096, opened.Length);
         Assert.True(volume.Calls > 0);
+        Assert.Empty(new VolumeManager(stream).GetLogicalDisks());
     }
 
     [Fact]
@@ -159,6 +160,7 @@ public sealed class RegistrationTests
         Assert.Contains("reflectiondisk", VirtualDiskManager.SupportedDiskFormats);
         using var stream = MarkerStream();
         Assert.Single(FileSystemManager.DetectFileSystems(stream), f => f.Name == "ReflectionFS");
+        CheckLogicalDisk(stream, "reflection:1");
         using var disk = VirtualDisk.OpenDisk("reflectiontransport://localhost/disk", FileAccess.Read);
         Assert.NotNull(disk);
     }
@@ -173,6 +175,17 @@ public sealed class RegistrationTests
         Assert.Equal(1, GeneratedRegistrationPlugin.PrivateFileSystemFactory.Constructions);
         using var stream = MarkerStream();
         Assert.Single(FileSystemManager.DetectFileSystems(stream), f => f.Name == "GeneratedPrivateFS");
+        CheckLogicalDisk(stream, "generated:1");
+    }
+
+    private static void CheckLogicalDisk(Stream member, string identity)
+    {
+        var disk = Assert.Single(new VolumeManager(member).GetLogicalDisks(), info => info.Identity == identity);
+        using var opened = disk.OpenDisk();
+        Assert.Equal(4096, opened.Capacity);
+        opened.Content.Position = 0;
+        Assert.Equal(0x71, opened.Content.ReadByte());
+        Assert.Equal(0x93, opened.Content.ReadByte());
     }
 
     private static MemoryStream MarkerStream()

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using DiscUtils;
@@ -41,11 +42,33 @@ try
     using (var disk = VirtualDisk.CreateDisk("VHD", "dynamic", path, 8 * 1024 * 1024, null, null)!)
     {
         BiosPartitionTable.Initialize(disk, WellKnownPartitionType.WindowsFat);
+        disk.Content.Position = disk.Capacity - 4096;
+        disk.Content.WriteByte(0x5A);
     }
     using var opened = VirtualDisk.OpenDisk(path, FileAccess.Read);
     if (opened == null || opened.Capacity != 8 * 1024 * 1024) throw new Exception("VHD open failed.");
     if (!PartitionTable.IsPartitioned(opened)) throw new Exception("Partition discovery failed.");
     if (new VolumeManager(opened).GetLogicalVolumes().Length != 1) throw new Exception("Volume discovery failed.");
+    if (new VolumeManager(opened).GetLogicalDisks().Length != 0)
+    {
+        throw new Exception("A volume-only factory exposed a disk.");
+    }
+
+    VolumeManager.RegisterLogicalVolumeFactory(new SmokeDiskProvider());
+    var logical = new VolumeManager(opened).GetLogicalDisks().Single();
+    using (var view = logical.OpenDisk())
+    {
+        view.Content.Position = 0;
+        if (view.Capacity != 4096 || view.Content.ReadByte() != 0x5A)
+        {
+            throw new Exception("Explicit logical disk registration failed.");
+        }
+    }
+
+    if (!opened.Content.CanRead)
+    {
+        throw new Exception("Closing a logical disk closed its member.");
+    }
 
     var builder = DiskImageBuilder.GetBuilder("vhd", "dynamic");
     using var content = new SparseMemoryStream();
@@ -74,9 +97,27 @@ try
     using var external = VirtualDisk.OpenDisk(scheme + "://localhost/disk", FileAccess.Read);
     if (external == null || external.Capacity != 4096) throw new Exception("Explicit transport registration failed.");
     Console.WriteLine("PASS: " + (useContainers ? "SetupContainers" : "direct Formats.Register") +
-        "; VHD, FAT, partition/volume, builder and third-party transport registration.");
+        "; VHD, FAT, partition/volume, logical disk, builder and third-party transport registration.");
 }
 finally { File.Delete(path); }
+
+sealed class SmokeDiskProvider : LogicalVolumeFactory, ILogicalDiskProvider
+{
+    public override bool HandlesPhysicalVolume(PhysicalVolumeInfo volume) => false;
+
+    public override void MapDisks(IEnumerable<VirtualDisk> disks, Dictionary<string, LogicalVolumeInfo> result)
+    {
+    }
+
+    public void MapLogicalDisks(IEnumerable<VirtualDisk> disks, Dictionary<string, LogicalDiskInfo> result)
+    {
+        var member = disks.Single();
+        var info = new LogicalDiskInfo("smoke:1", null, "Smoke disk", 4096, LogicalDiskStatus.Healthy,
+            () => new DiscUtils.Raw.Disk(new SubStream(member.Content, Ownership.None, member.Capacity - 4096, 4096),
+                Ownership.Dispose));
+        result.Add(info.Identity, info);
+    }
+}
 
 sealed class SmokeTransport : VirtualDiskTransport
 {
