@@ -2,9 +2,17 @@
 
 This repository is the LTRData fork of DiscUtils. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the repository map, [BUILD.md](BUILD.md) for verification commands and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution expectations.
 
-For new or substantially extended filesystem and virtual disk format implementations, read [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) before planning or writing code. Use its architecture map, interface checklist, discovery/registration guidance, and test expectations. Inspect the current checkout for exact API signatures and honor existing target frameworks. Do not copy older DiscUtils implementations indiscriminately or introduce parallel shared abstractions without justification.
+For new or substantially extended filesystem and virtual disk format implementations, read [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) before planning, writing or reviewing code. Use its architecture map, interface checklist, discovery/registration guidance, and test expectations. Inspect the current checkout for exact API signatures and honor existing target frameworks. Do not copy older DiscUtils implementations indiscriminately or introduce parallel shared abstractions without justification.
 
 The shared correctness, testing and review requirements in the implementation guide apply to changes to existing code, including bug fixes, optimizations and refactoring, not just new formats. For protocol and transport changes, also read [docs/protocol-implementation-guidelines.md](docs/protocol-implementation-guidelines.md). Apply the relevant requirements proportionately to the change; do not expand unrelated scope merely to satisfy a checklist.
+
+## Pull request reviews
+
+Apply the review procedure below even when the task involves no edits. Before recommending acceptance, compare the full PR with its base, including support code outside the main feature. On follow-up reviews, revisit earlier changes affected by the latest fixes.
+
+- For new or changed helpers, extensions, inline equivalents and framework fallbacks, [search for existing implementations](IMPLEMENTATION_GUIDELINES.md#55-shared-helpers-and-compatibility-code). Include private code and copies introduced in different projects by the same PR.
+- For conditional code, extensions and dependency changes, check what each affected target exposes and which overloads the compiler selects. If the public or protected contract varies by target, follow the [cross-target consumer checks](BUILD.md#cross-target-consumer-checks).
+- Name the closest alternatives, cite the affected code and explain the reason to reuse or retain local code. Give a brief result per affected family even if no issue was found. Separate regressions from existing problems newly exposed by the PR and independent cleanup. Explain the impact on acceptance and state what remains unverified.
 
 ## Correctness and compatibility
 

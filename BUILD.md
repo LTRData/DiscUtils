@@ -73,6 +73,14 @@ For shared-library or large integration changes, record the baseline revision, p
 
 Distinguish product failures from runner acquisition, approval, testhost startup and dependency failures. A queued or unexecuted job is not a passing test. Inspect actual logs and failed assertions before retrying; do not weaken tests or change target declarations to obtain green CI. Preserve local working files and linked build outputs when redirecting build artifacts or cleaning intermediates.
 
+### Cross-target consumer checks
+
+When public or protected contracts vary by target, including conditional types, interface members and extension methods, check two independent cases. First compare the base and proposed assemblies for the same target using metadata and a caller compiled against the base. Also check that a consumer built for an older target works when a host selects another compatible asset of the **same package version**.
+
+- Pick a representative pair for each affected difference, for example a `netstandard2.0` library in a `net11.0` application or a `net46` library in a `net48` application. Inspect the selected reference and runtime assets.
+- Compile a small caller or external interface implementation once against the older target. Run that unchanged binary with the matching asset as a control and with the asset selected by the newer host. Verify the assembly actually loaded, type loading, member resolution and behavior, including dispatch where relevant.
+- Separately compile representative source on affected targets to check overload resolution and extension ambiguity. Compare failures against the base under the same conditions. Record the targets, runtime, selected assets, results and any checks that could not be run.
+
 ### Compiler, analyzer and style verification
 
 For code changes, inspect build output for affected library, utility and test projects on the relevant frameworks, not only test pass/fail summaries. Ensure compilation actually occurred; an incremental no-op build is not evidence that changed code is diagnostic-free. Compare baseline and changed builds under equivalent SDK, framework, configuration and analyzer settings when needed, recording diagnostic IDs, locations and causes rather than total counts alone. Fix newly introduced or newly exposed diagnostics attributable to the change (including consumers); report unavoidable residual warnings and pre-existing warnings separately. There is no requirement to clean unrelated historical diagnostics as part of a focused PR.
