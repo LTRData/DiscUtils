@@ -20,11 +20,17 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
+using System;
 using System.Collections.Generic;
 using System.IO;
 
 namespace DiscUtils;
 
+/// <summary>Provides filesystem enumeration with framework-specific options.</summary>
+/// <remarks>
+/// Older targets expose this interface without the options overloads. Their implementations
+/// must still load on newer hosts. Reject unsupported options instead of silently ignoring them.
+/// </remarks>
 public interface IFileSystemWithEnumerationOptions : IFileSystem
 {
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
@@ -36,7 +42,9 @@ public interface IFileSystemWithEnumerationOptions : IFileSystem
     /// <param name="searchPattern">The search string to match against.</param>
     /// <param name="options">An object that describes the search and enumeration configuration to use.</param>
     /// <returns>Array of directories matching the search pattern.</returns>
-    IEnumerable<string> GetDirectories(string path, string searchPattern, EnumerationOptions options);
+    /// <exception cref="NotSupportedException">The implementation does not support enumeration options.</exception>
+    IEnumerable<string> GetDirectories(string path, string searchPattern, EnumerationOptions options)
+        => throw new NotSupportedException("This filesystem does not support enumeration options.");
 
     /// <summary>
     /// Gets the names of files in a specified directory matching a specified
@@ -46,7 +54,9 @@ public interface IFileSystemWithEnumerationOptions : IFileSystem
     /// <param name="searchPattern">The search string to match against.</param>
     /// <param name="options">An object that describes the search and enumeration configuration to use.</param>
     /// <returns>Array of files matching the search pattern.</returns>
-    IEnumerable<string> GetFiles(string path, string searchPattern, EnumerationOptions options);
+    /// <exception cref="NotSupportedException">The implementation does not support enumeration options.</exception>
+    IEnumerable<string> GetFiles(string path, string searchPattern, EnumerationOptions options)
+        => throw new NotSupportedException("This filesystem does not support enumeration options.");
 
     /// <summary>
     /// Gets the names of files and subdirectories in a specified directory matching a specified
@@ -56,6 +66,8 @@ public interface IFileSystemWithEnumerationOptions : IFileSystem
     /// <param name="searchPattern">The search string to match against.</param>
     /// <param name="options">An object that describes the search and enumeration configuration to use.</param>
     /// <returns>Array of files and subdirectories matching the search pattern.</returns>
-    IEnumerable<string> GetFileSystemEntries(string path, string searchPattern, EnumerationOptions options);
+    /// <exception cref="NotSupportedException">The implementation does not support enumeration options.</exception>
+    IEnumerable<string> GetFileSystemEntries(string path, string searchPattern, EnumerationOptions options)
+        => throw new NotSupportedException("This filesystem does not support enumeration options.");
 #endif
 }

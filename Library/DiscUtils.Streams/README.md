@@ -14,6 +14,10 @@ dotnet add package LTRData.DiscUtils.Streams
 
 Use this package directly when you need sparse memory streams, stream composition, allocation extents, buffers or stream builders without depending on Core or a filesystem implementation. Ownership controls whether wrappers dispose the streams they wrap. No format registration is needed.
 
+### Using the package across target frameworks
+
+The runtime assembly retains the stream and encoding helpers called by libraries built for older targets. New code uses the framework members where available. The net46 hash accumulator remains loadable on newer hosts. Use the NuGet or project reference so only the appropriate `HashCode` type participates in source binding. When compiling against a runtime DLL directly, qualify `System.HashCode` if both namespaces are imported.
+
 ### Reporting full logical coverage
 
 Derive from `NonSparseStream` when every byte in a known logical length should be reported as data, including zero bytes. This makes no guarantee about physical allocation or seek support. Each access to `Extents` captures the current length in one extent starting at zero, even for an empty stream. Range queries omit empty intersections and respect overridden mappings.

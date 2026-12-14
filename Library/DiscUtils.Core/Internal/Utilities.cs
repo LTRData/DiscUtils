@@ -551,10 +551,21 @@ public static class Utilities
     #endregion
 
 #if NETFRAMEWORK && !NET462_OR_GREATER
+    /// <summary>Copies a read-only span to an immutable array.</summary>
     public static ImmutableArray<T> ToImmutableArray<T>(this ReadOnlySpan<T> source)
         => ImmutableArray.Create(source.ToArray());
 
+    /// <summary>Copies a span to an immutable array.</summary>
     public static ImmutableArray<T> ToImmutableArray<T>(this Span<T> source)
         => ImmutableArray.Create(source.ToArray());
+#else
+    // Retain the net46 binary signatures without competing with System.Collections.Immutable extensions.
+    /// <summary>Copies a read-only span to an immutable array.</summary>
+    public static ImmutableArray<T> ToImmutableArray<T>(ReadOnlySpan<T> source)
+        => source.ToImmutableArray();
+
+    /// <summary>Copies a span to an immutable array.</summary>
+    public static ImmutableArray<T> ToImmutableArray<T>(Span<T> source)
+        => source.ToImmutableArray();
 #endif
 }
