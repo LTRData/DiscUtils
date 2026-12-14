@@ -43,7 +43,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         | IncompatibleFeatures.SixtyFourBit
         | IncompatibleFeatures.ChecksumSeed;
 
-    private readonly BlockGroup[] _blockGroups;
+    private readonly List<BlockGroup> _blockGroups = [];
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new ExtFileSystemOptions(parameters))
@@ -79,32 +79,181 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             Options = (ExtFileSystemOptions)Options
         };
 
-        var numGroups = MathUtilities.Ceil(superblock.BlocksCount, superblock.BlocksPerGroup);
-        var blockDescStart = (superblock.FirstDataBlock + 1) * (long)superblock.BlockSize;
+        ValidateGeometry(superblock, stream.Length);
+        TotalClusters = (long)superblock.TotalBlocks;
 
-        stream.Position = blockDescStart;
-        var bgDescSize = superblock.Has64Bit ? superblock.DescriptorSize : BlockGroup.DescriptorSize;
-        var blockDescData = stream.ReadExactly((int)numGroups * bgDescSize);
-
-        _blockGroups = new BlockGroup[numGroups];
-        for (var i = 0; i < numGroups; ++i)
+        var groups = MathUtilities.Ceil(TotalClusters - superblock.FirstDataBlock, superblock.BlocksPerGroup);
+        if (groups > int.MaxValue || groups * superblock.InodesPerGroup != superblock.InodesCount)
         {
-            var bg = superblock.Has64Bit ? new BlockGroup64(bgDescSize) : new BlockGroup();
-            bg.ReadFrom(blockDescData, i * bgDescSize);
-            _blockGroups[i] = bg;
+            throw new IOException("Invalid ext block group count");
         }
 
-        var journalSuperBlock = new JournalSuperBlock();
-        if (superblock.JournalInode != 0)
+        var descriptorBlocks = MathUtilities.Ceil(groups * superblock.GroupDescriptorSize, superblock.BlockSize);
+        var free = ReadGroups((int)groups, descriptorBlocks);
+        var journalBlocks = ReadJournal();
+        var overhead = CalculateOverhead(descriptorBlocks, journalBlocks, free);
+        if (overhead > TotalClusters || free > TotalClusters - overhead)
         {
-            var journalInode = GetInode(superblock.JournalInode);
-            var journalDataStream = journalInode.GetContentBuffer(Context);
-            var journalData = journalDataStream.ReadExactly(0, 1024 + 12);
-            journalSuperBlock.ReadFrom(journalData, 0);
-            Context.JournalSuperblock = journalSuperBlock;
+            throw new IOException("Inconsistent ext metadata and free space counts");
         }
 
+        Size = (TotalClusters - overhead) * superblock.BlockSize;
+        AvailableSpace = free * superblock.BlockSize;
         RootDirectory = new Directory(Context, 2, GetInode(2));
+    }
+
+    private static void ValidateGeometry(SuperBlock sb, long length)
+    {
+        if (sb.LogBlockSize > 6 || sb.TotalBlocks <= sb.FirstDataBlock ||
+            sb.TotalBlocks > (ulong)(length / sb.BlockSize) || sb.BlocksPerGroup == 0 ||
+            sb.InodesPerGroup == 0 || sb.InodesPerGroup > sb.BlockSize * 8 ||
+            sb.InodeSize < 128 || sb.InodeSize > sb.BlockSize || !MathUtilities.IsPowerOfTwo(sb.InodeSize))
+        {
+            throw new IOException("Invalid ext block or inode geometry");
+        }
+
+        if (sb.Has64Bit && (sb.DescriptorSize < 64 || sb.DescriptorSize > sb.BlockSize ||
+            !MathUtilities.IsPowerOfTwo(sb.DescriptorSize)))
+        {
+            throw new IOException("Invalid ext group descriptor size");
+        }
+
+        if (sb.HasBigAlloc)
+        {
+            if (sb.LogClusterSize < sb.LogBlockSize || sb.LogClusterSize > 20 ||
+                sb.ClustersPerGroup > sb.BlockSize * 8 ||
+                sb.ClustersPerGroup * sb.BlocksPerCluster != sb.BlocksPerGroup)
+            {
+                throw new IOException("Invalid ext allocation cluster geometry");
+            }
+        }
+        else if (sb.BlocksPerGroup > sb.BlockSize * 8)
+        {
+            throw new IOException("Invalid ext blocks per group");
+        }
+    }
+
+    private long ReadGroups(int count, long descriptorBlocks)
+    {
+        var sb = Context.SuperBlock;
+        var stream = Context.RawStream;
+        var blocksPerCluster = sb.BlocksPerCluster;
+        var inodeBlocks = sb.InodeTableBlocks;
+
+        // The primary superblock is at byte 1024, even on 1 KiB bigalloc volumes with first_data_block = 0.
+        var start = 1024 / sb.BlockSize + 1;
+        if (start + descriptorBlocks > TotalClusters)
+        {
+            throw new IOException("Ext group descriptor table exceeds the filesystem");
+        }
+
+        stream.Position = start * sb.BlockSize;
+        var buffer = new byte[sb.BlockSize];
+        var descriptorSize = sb.GroupDescriptorSize;
+        var descriptorsPerBlock = buffer.Length / descriptorSize;
+        long free = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var offset = i % descriptorsPerBlock * descriptorSize;
+            if (offset == 0)
+            {
+                stream.ReadExactly(buffer, 0, buffer.Length);
+            }
+
+            var group = sb.Has64Bit ? new BlockGroup64(descriptorSize) : new BlockGroup();
+            group.ReadFrom(buffer.AsSpan(offset, descriptorSize));
+            var groupStart = sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
+            var groupBlocks = Math.Min(sb.BlocksPerGroup, TotalClusters - groupStart);
+            var freeBlocks = group.FreeBlocksCount * blocksPerCluster;
+            if (freeBlocks > groupBlocks || group.InodeTableBlock <= 0 || group.InodeTableBlock > TotalClusters - inodeBlocks)
+            {
+                throw new IOException($"Invalid ext block group {i}");
+            }
+
+            free += freeBlocks;
+            _blockGroups.Add(group);
+        }
+
+        return free;
+    }
+
+    private long ReadJournal()
+    {
+        var sb = Context.SuperBlock;
+        if ((sb.CompatibleFeatures & CompatibleFeatures.HasJournal) == 0 || sb.JournalInode == 0)
+        {
+            return 0;
+        }
+
+        var inode = GetInode(sb.JournalInode);
+        if (inode.FileSize <= 0 || inode.FileSize % sb.BlockSize != 0 || inode.FileSize > TotalClusters * sb.BlockSize)
+        {
+            throw new IOException("Invalid ext internal journal size");
+        }
+
+        var journal = new JournalSuperBlock();
+        journal.ReadFrom(inode.GetContentBuffer(Context).ReadExactly(0, journal.Size), 0);
+        Context.JournalSuperblock = journal;
+        // Like Linux with noload, use the complete internal journal inode, including any fast commit area.
+        return inode.FileSize / sb.BlockSize;
+    }
+
+    private long CalculateOverhead(long descriptorBlocks, long journalBlocks, long freeBlocks)
+    {
+        var sb = Context.SuperBlock;
+        // Linux ext4_calculate_overhead counts two bitmaps and one inode table per group.
+        var overhead = sb.FirstDataBlock + journalBlocks + _blockGroups.Count * (sb.InodeTableBlocks + 2);
+        if (sb.HasBigAlloc)
+        {
+            // The cached cluster count already includes the internal journal. Discard values
+            // that cannot cover even the primary metadata or conflict with the free count.
+            var blocksPerCluster = sb.BlocksPerCluster;
+            var cached = sb.OverheadClusters * blocksPerCluster;
+            if (cached >= overhead + 1 + descriptorBlocks && cached <= TotalClusters - freeBlocks)
+            {
+                return cached;
+            }
+
+            // Flex groups can place several groups' metadata in one allocation cluster.
+            var metadata = MetadataExtents(descriptorBlocks).OrderBy(static extent => extent.Start);
+            var clusters = StreamExtent.BlockCount(StreamExtent.Union(metadata), blocksPerCluster);
+            return (clusters + MathUtilities.Ceil(journalBlocks, blocksPerCluster)) * blocksPerCluster;
+        }
+
+        // Recompute ordinary ext overhead even when the cached value is nonzero, as Linux does.
+        // META_BG is unsupported, so each superblock copy has a complete descriptor table.
+        for (var i = 0; i < _blockGroups.Count; i++)
+        {
+            if (sb.HasSuperblock(i))
+            {
+                overhead += 1 + descriptorBlocks + sb.ReservedGDTBlocks;
+            }
+        }
+
+        return overhead;
+    }
+
+    private IEnumerable<StreamExtent> MetadataExtents(long descriptorBlocks)
+    {
+        var sb = Context.SuperBlock;
+        for (var i = 0; i < _blockGroups.Count; i++)
+        {
+            var group = _blockGroups[i];
+            if (group.BlockBitmapBlock < 0 || group.BlockBitmapBlock >= TotalClusters ||
+                group.InodeBitmapBlock < 0 || group.InodeBitmapBlock >= TotalClusters)
+            {
+                throw new IOException($"Invalid ext bitmap location in group {i}");
+            }
+
+            if (sb.HasSuperblock(i))
+            {
+                yield return new StreamExtent(sb.FirstDataBlock + (long)i * sb.BlocksPerGroup, 1 + descriptorBlocks);
+            }
+
+            yield return new StreamExtent(group.BlockBitmapBlock, 1);
+            yield return new StreamExtent(group.InodeBitmapBlock, 1);
+            yield return new StreamExtent(group.InodeTableBlock, sb.InodeTableBlocks);
+        }
     }
 
     public override string FriendlyName => "EXT-family";
@@ -173,13 +322,17 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
     private Inode GetInode(uint inodeNum)
     {
-        var index = inodeNum - 1;
-
         var superBlock = Context.SuperBlock;
+        if (inodeNum == 0 || inodeNum > superBlock.InodesCount)
+        {
+            throw new IOException("Invalid ext inode number");
+        }
+
+        var index = inodeNum - 1;
 
         var group = index / superBlock.InodesPerGroup;
         var groupOffset = index - group * superBlock.InodesPerGroup;
-        var inodeBlockGroup = GetBlockGroup(group);
+        var inodeBlockGroup = _blockGroups[(int)group];
 
         var inodesPerBlock = superBlock.BlockSize / superBlock.InodeSize;
         var block = groupOffset / inodesPerBlock;
@@ -195,100 +348,27 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return EndianUtilities.ToStruct<Inode>(inodeData);
     }
 
-    private BlockGroup GetBlockGroup(uint index)
-    {
-        return _blockGroups[index];
-    }
-
     public long ClusterToOffset(long cluster) => cluster * ClusterSize;
 
     public long OffsetToCluster(long offset) => offset / ClusterSize;
 
     public long GetAllocatedClustersCount(string path) => PathToClusters(path).Sum(static range => range.Count);
 
-    /// <summary>
-    /// Size of the Filesystem in bytes
-    /// </summary>
-    public override long Size
-    {
-        get
-        {
-            var superBlock = Context.SuperBlock;
-            ulong blockCount = (superBlock.BlocksCountHigh << 32) | superBlock.BlocksCount;
-            ulong inodeSize = superBlock.InodesCount * superBlock.InodeSize;
-            ulong overhead = 0;
-            ulong journalSize = 0;
-            if (superBlock.OverheadBlocksCount != 0)
-            {
-                overhead = superBlock.OverheadBlocksCount * superBlock.BlockSize;
-            }
+    /// <summary>Data capacity in bytes, excluding filesystem metadata and the internal journal.</summary>
+    public override long Size { get; }
 
-            if (Context.JournalSuperblock != null)
-            {
-                journalSize = Context.JournalSuperblock.MaxLength * Context.JournalSuperblock.BlockSize;
-            }
-
-            return (long)(superBlock.BlockSize * blockCount - (inodeSize + overhead + journalSize));
-        }
-    }
-
-    /// <summary>
-    /// Used space of the Filesystem in bytes
-    /// </summary>
+    /// <inheritdoc />
     public override long UsedSpace => Size - AvailableSpace;
 
-    /// <summary>
-    /// Available space of the Filesystem in bytes
-    /// </summary>
-    public override long AvailableSpace
-    {
-        get
-        {
-            var superBlock = Context.SuperBlock;
-            if (superBlock.Has64Bit)
-            {
-                ulong free = 0;
-                //ext4 64Bit Feature
-                foreach (BlockGroup64 blockGroup in _blockGroups)
-                {
-                    free += (uint)(blockGroup.FreeBlocksCountHigh << 16 | blockGroup.FreeBlocksCount);
-                }
+    /// <summary>Total free bytes, including blocks reserved for privileged users.</summary>
+    public override long AvailableSpace { get; }
 
-                return (long)(superBlock.BlockSize * free);
-            }
-            else
-            {
-                ulong free = 0;
-                //ext4 64Bit Feature
-                foreach (var blockGroup in _blockGroups)
-                {
-                    free += blockGroup.FreeBlocksCount;
-                }
+    // DiscUtils cluster indices for ext are filesystem block numbers, including metadata blocks.
+    public long ClusterSize => Context.SuperBlock.BlockSize;
 
-                return (long)(superBlock.BlockSize * free);
-            }
-        }
-    }
-
-    public long ClusterSize
-    {
-        get
-        {
-            var superBlock = Context.SuperBlock;
-            return superBlock.BlockSize;
-        }
-    }
-
-    public long TotalClusters
-    {
-        get
-        {
-            var superBlock = Context.SuperBlock;
-            return superBlock.BlocksCount;
-        }
-    }
+    public long TotalClusters { get; }
 
     public int SectorSize => 512;
 
-    public long TotalSectors => Size / SectorSize;
+    public long TotalSectors => TotalClusters * (ClusterSize / SectorSize);
 }

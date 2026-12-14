@@ -58,5 +58,8 @@ internal enum CompatibleFeatures : ushort
     /// <summary>
     /// Indicates that directory indexes are present (not used in mainline?).
     /// </summary>
-    DirectoryIndex = 0x0020
+    DirectoryIndex = 0x0020,
+
+    /// <summary>Backup superblock groups are listed explicitly in the superblock.</summary>
+    SparseSuperblock2 = 0x0200
 }

@@ -1,0 +1,248 @@
+using DiscUtils.Ext;
+using DiscUtils.Streams;
+using System;
+using System.Buffers.Binary;
+using System.IO;
+
+namespace LibraryTests.Ext;
+
+public class SpaceAccountingTests
+{
+    // Linux 7.0 statfs on the checked-in fixtures, mounted read-only without journal replay.
+    [Theory]
+    [InlineData("data.ext4.dat.gz", 1024, 63, 44)]
+    [InlineData("data.ext4.links.gz", 4096, 10966, 10956)]
+    public void ReportsDataAndFreeBlocks(string file, int blockSize, long dataBlocks, long freeBlocks)
+    {
+        using var image = Helpers.Helpers.LoadTestDataFileFromGZipFile("Ext", file);
+        using var fs = new ExtFileSystem(image);
+        Assert.Equal(dataBlocks * blockSize, fs.Size);
+        Assert.Equal(freeBlocks * blockSize, fs.AvailableSpace);
+        Assert.Equal((dataBlocks - freeBlocks) * blockSize, fs.UsedSpace);
+        Assert.Equal(image.Length, fs.TotalSectors * fs.SectorSize);
+        Assert.Equal(image.Length, fs.TotalClusters * fs.ClusterSize);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(1834)]
+    [InlineData(uint.MaxValue)]
+    public void InternalJournalIsCountedOnceRegardlessOfCachedOverhead(uint overhead)
+    {
+        using var image = Helpers.Helpers.LoadTestDataFileFromGZipFile("Ext", "data.ext4.links.gz");
+        image.Position = 1024 + 0x248;
+        var field = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(field, overhead);
+        image.Write(field, 0, field.Length);
+
+        using var fs = new ExtFileSystem(image);
+        Assert.Equal(10966 * 4096, fs.Size);
+        Assert.Equal(10 * 4096, fs.UsedSpace);
+        Assert.True(fs.FileExists("/dir4/file4"));
+    }
+
+    [Theory]
+    [InlineData(0, 0, 10)] // Every group
+    [InlineData(0, 1, 6)] // 0, 1, 3, 5, 7 and 9
+    [InlineData(0x200, 1, 3)] // sparse_super2 overrides sparse_super
+    public void CountsOnlyActualSuperblockAndDescriptorCopies(int compat, int readOnly, int copies)
+    {
+        const int groups = 10;
+        const int blocks = 1 + groups * 8192;
+        var header = Header(0, blocks, 8192, 16);
+        Write32(header, 92, compat);
+        Write32(header, 100, readOnly);
+        Write16(header, 206, 1); // One reserved GDT block per copy
+        Write32(header, 0x24C, 1);
+        Write32(header, 0x250, 9);
+        var descriptors = new byte[groups * 32];
+        for (var i = 0; i < groups; i++)
+        {
+            Write32(descriptors, i * 32 + 8, i * 8192 + 6);
+            Write16(descriptors, i * 32 + 12, 100);
+        }
+
+        using var image = CreateImage(header, descriptors, 1024, blocks);
+        using var fs = new ExtFileSystem(image);
+        // Exclude the boot block, two bitmaps and two inode table blocks per group,
+        // and three blocks for each superblock with its descriptor and reserve.
+        Assert.Equal((blocks - 1 - groups * 4 - copies * 3) * 1024, fs.Size);
+        Assert.Equal(1000 * 1024, fs.AvailableSpace);
+        Assert.Equal(fs.Size, fs.AvailableSpace + fs.UsedSpace);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)] // Smaller than the metadata itself
+    [InlineData(2)]
+    [InlineData(4)] // Would leave fewer blocks than are free
+    [InlineData(uint.MaxValue)]
+    public void BigAllocCountsSharedMetadataClustersOnce(uint overhead)
+    {
+        var header = Header(2, 128, 128, 128);
+        Write32(header, 28, 4); // 16 KiB clusters, 4 KiB blocks
+        Write32(header, 36, 32);
+        Write32(header, 100, 0x200); // BIGALLOC
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x248), overhead);
+        var descriptors = new byte[32];
+        Write32(descriptors, 0, 2);
+        Write32(descriptors, 4, 3);
+        Write32(descriptors, 8, 4);
+        Write16(descriptors, 12, 29);
+
+        using var image = CreateImage(header, descriptors, 4096, 128);
+        using var fs = new ExtFileSystem(image);
+        // The superblock, GDT and two bitmaps share cluster 0. The inode table fills cluster 1.
+        Assert.Equal(30 * 16384, fs.Size);
+        Assert.Equal(29 * 16384, fs.AvailableSpace);
+        Assert.Equal(16384, fs.UsedSpace);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(262144)] // A 4 GiB journal
+    public void HighBlockCountsAndLargeDescriptorTableUseFullWidth(int journalBlocks)
+    {
+        const int groups = 32770;
+        const int blocksPerGroup = 131072;
+        const long blocks = (long)groups * blocksPerGroup;
+        var header = Header(4, blocks, blocksPerGroup, 128);
+        Write32(header, 92, journalBlocks == 0 ? 0x200 : 0x204); // sparse_super2, optional journal
+        Write32(header, 96, 0x80); // 64bit
+        Write16(header, 254, 64);
+        Write32(header, 0x24C, 1);
+        Write32(header, 0x250, groups - 1);
+        var remainingJournalBlocks = journalBlocks;
+        var descriptors = new byte[groups * 64];
+        for (var i = 0; i < groups; i++)
+        {
+            var start = (long)i * blocksPerGroup;
+            var prefix = i == 0 || i == 1 || i == groups - 1 ? 130 : 0; // Superblock plus 129 descriptor blocks
+            var table = start + prefix + 2;
+            Write32(descriptors, i * 64 + 8, table);
+            Write32(descriptors, i * 64 + 0x28, table >> 32);
+            var free = blocksPerGroup - prefix - 3 - (i == 0 ? 1 : 0);
+            if (i >= 2 && remainingJournalBlocks > 0)
+            {
+                var journalInGroup = Math.Min(remainingJournalBlocks, free);
+                remainingJournalBlocks -= journalInGroup;
+                free -= journalInGroup;
+            }
+
+            Write16(descriptors, i * 64 + 12, free & 0xFFFF);
+            Write16(descriptors, i * 64 + 0x2C, free >> 16);
+        }
+
+        // Put the journal inode in the last group, exercising the high word of bg_inode_table.
+        const int lastGroup = groups - 1;
+        if (journalBlocks != 0)
+        {
+            Write32(header, 224, lastGroup * 128 + 8);
+        }
+
+        using var image = CreateImage(header, descriptors, 16384, blocks);
+        if (journalBlocks != 0)
+        {
+            var inode = new byte[128];
+            Write16(inode, 0, 0x8180); // Regular file
+            var length = (long)journalBlocks * 16384;
+            Write32(inode, 4, length);
+            Write32(inode, 108, length >> 32); // i_size_high
+            const int journalStart = 2 * blocksPerGroup + 3;
+            Write32(inode, 40, journalStart);
+            image.Position = ((long)lastGroup * blocksPerGroup + 132) * 16384 + 7 * 128;
+            image.Write(inode, 0, inode.Length);
+
+            var journal = new byte[1024];
+            BinaryPrimitives.WriteUInt32BigEndian(journal, 0xC03B3998);
+            BinaryPrimitives.WriteUInt32BigEndian(journal.AsSpan(4), 4);
+            BinaryPrimitives.WriteUInt32BigEndian(journal.AsSpan(12), 16384);
+            BinaryPrimitives.WriteUInt32BigEndian(journal.AsSpan(16), (uint)journalBlocks);
+            image.Position = (long)journalStart * 16384;
+            image.Write(journal, 0, journal.Length);
+        }
+
+        using var fs = new ExtFileSystem(image);
+        Assert.Equal(blocks, fs.TotalClusters);
+        Assert.Equal(blocks * 32, fs.TotalSectors);
+        Assert.Equal((blocks - 3 * groups - 3 * 130 - journalBlocks) * 16384, fs.Size);
+        Assert.Equal(fs.Size - 16384, fs.AvailableSpace);
+        Assert.Equal(16384, fs.UsedSpace);
+    }
+
+    [Theory]
+    [InlineData(4, 65)] // Beyond the source length
+    [InlineData(24, 32)] // Invalid block size shift
+    [InlineData(32, 0)] // Zero blocks per group
+    [InlineData(40, 0)] // Zero inodes per group
+    [InlineData(96, 0x80)] // 64bit without a large enough descriptor
+    public void RejectsInvalidGeometry(int field, int value)
+    {
+        var header = Header(0, 64, 8192, 16);
+        Write32(header, field, value);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 5);
+        using var image = CreateImage(header, descriptors, 1024, 64);
+        Assert.ThrowsAny<IOException>(() => new ExtFileSystem(image));
+        Assert.True(image.CanRead);
+    }
+
+    [Fact]
+    public void ImpossibleFreeCountIsRejected()
+    {
+        var header = Header(0, 64, 8192, 16);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 5);
+        Write16(descriptors, 12, 58); // Only 57 data blocks
+        using var image = CreateImage(header, descriptors, 1024, 64);
+        Assert.ThrowsAny<IOException>(() => new ExtFileSystem(image));
+        Assert.True(image.CanRead);
+
+        Write16(descriptors, 12, 57);
+        image.Position = 2048;
+        image.Write(descriptors, 0, descriptors.Length);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(57 * 1024, reopened.Size);
+        Assert.Equal(reopened.Size, reopened.AvailableSpace);
+        Assert.Equal(0, reopened.UsedSpace);
+    }
+
+    // Only the superblock, descriptors and zero-filled root inode are needed for space queries.
+    private static byte[] Header(int logBlockSize, long blocks, int blocksPerGroup, int inodesPerGroup)
+    {
+        var header = new byte[1024];
+        var first = logBlockSize == 0 ? 1 : 0;
+        var groups = (blocks - first + blocksPerGroup - 1) / blocksPerGroup;
+        Write32(header, 0, groups * inodesPerGroup);
+        Write32(header, 4, blocks);
+        Write32(header, 20, first);
+        Write32(header, 24, logBlockSize);
+        Write32(header, 28, logBlockSize);
+        Write32(header, 32, blocksPerGroup);
+        Write32(header, 36, blocksPerGroup);
+        Write32(header, 40, inodesPerGroup);
+        Write16(header, 56, 0xEF53);
+        Write32(header, 76, 1);
+        Write16(header, 88, 128);
+        Write32(header, 336, blocks >> 32);
+        return header;
+    }
+
+    private static SparseMemoryStream CreateImage(byte[] header, byte[] descriptors, int blockSize, long blocks)
+    {
+        var image = new SparseMemoryStream(new SparseMemoryBuffer(65536), FileAccess.ReadWrite);
+        image.SetLength(blocks * blockSize);
+        image.Position = 1024;
+        image.Write(header, 0, header.Length);
+        image.Position = Math.Max(2048, blockSize);
+        image.Write(descriptors, 0, descriptors.Length);
+        return image;
+    }
+
+    private static void Write16(byte[] buffer, int offset, int value) =>
+        BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(offset), checked((ushort)value));
+
+    private static void Write32(byte[] buffer, int offset, long value) =>
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(offset), unchecked((uint)value));
+}
