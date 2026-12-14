@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Iscsi;
 
@@ -312,32 +313,19 @@ public static class ScsiSenseParser
     /// </summary>
     /// <param name="buffer">Sense data buffer.</param>
     /// <param name="offset">Offset into the buffer where sense data starts.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> is outside the buffer.</exception>
+    /// <exception cref="ArgumentException">The remaining buffer is too short for the sense data.</exception>
     public static ScsiSenseData Parse(byte[] buffer, int offset = 0)
     {
-#if NET7_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(buffer);
-
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(offset, buffer.Length);
-
-        ArgumentOutOfRangeException.ThrowIfLessThan(buffer.Length - offset, 4);
-#else
-        if (buffer == null)
-        {
-            throw new ArgumentNullException(nameof(buffer));
-        }
-
-        if (offset < 0 || offset >= buffer.Length)
-        {
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        }
 
         if (buffer.Length - offset < 4)
         {
             throw new ArgumentException("Sense buffer is too short.", nameof(buffer));
         }
-#endif
 
         // Byte 0: Response code (low 7 bits) and VALID bit (bit 7 in fixed format).
         var raw0 = buffer[offset + 0];
@@ -357,11 +345,6 @@ public static class ScsiSenseParser
             // Byte 1: Sense key
             // Byte 2: ASC
             // Byte 3: ASCQ
-            if (buffer.Length - offset < 4)
-            {
-                throw new ArgumentException("Descriptor sense buffer is too short.", nameof(buffer));
-            }
-
             senseKey = (ScsiSenseKey)(buffer[offset + 1] & 0x0F);
             asc = buffer[offset + 2];
             ascq = buffer[offset + 3];

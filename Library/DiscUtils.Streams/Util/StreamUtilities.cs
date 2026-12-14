@@ -26,6 +26,7 @@ using System.Buffers;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Streams;
 
@@ -51,34 +52,19 @@ public static class StreamUtilities
     /// <param name="buffer">The byte array to read from / write to.</param>
     /// <param name="offset">The starting offset in <c>buffer</c>.</param>
     /// <param name="count">The number of bytes to read / write.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> or <paramref name="count"/> is negative.</exception>
+    /// <exception cref="ArgumentException">The requested range exceeds the buffer.</exception>
     public static void AssertBufferParameters(byte[] buffer, int offset, int count)
     {
-#if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(buffer);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
-        ArgumentOutOfRangeException.ThrowIfLessThan((long)buffer.Length, (long)offset + count, nameof(buffer));
-#else
-        if (buffer == null)
-        {
-            throw new ArgumentNullException(nameof(buffer));
-        }
 
-        if (offset < 0)
+        if (count > buffer.Length - offset)
         {
-            throw new ArgumentOutOfRangeException(nameof(offset), offset, "Offset is negative");
+            throw new ArgumentException("Buffer is too small.", nameof(buffer));
         }
-
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count), count, "Count is negative");
-        }
-
-        if (buffer.Length < (long)offset + count)
-        {
-            throw new ArgumentException("buffer is too small", nameof(buffer));
-        }
-#endif
     }
 
     #region Stream Manipulation

@@ -1,4 +1,5 @@
 using System;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Core.WindowsSecurity;
 
@@ -6,40 +7,22 @@ public sealed class NTAccount : IdentityReference
 {
     public override string Value { get; }
 
+    /// <summary>Creates an account identity from its name.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> is null.</exception>
+    /// <exception cref="ArgumentException">The name is empty or consists entirely of whitespace.</exception>
     public NTAccount(string name)
     {
-#if NET8_0_OR_GREATER
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-#else
-        if (name == null)
-        {
-            throw new ArgumentNullException(nameof(name));
-        }
-
-        if (name.Length == 0)
-        {
-            throw new ArgumentException("empty", nameof(name));
-        }
-#endif
 
         Value = name;
     }
 
+    /// <summary>Creates an account identity from a domain and an account name.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="accountName"/> is null.</exception>
+    /// <exception cref="ArgumentException">The account name is empty or consists entirely of whitespace.</exception>
     public NTAccount(string domainName, string accountName)
     {
-#if NET8_0_OR_GREATER
         ArgumentException.ThrowIfNullOrWhiteSpace(accountName);
-#else
-        if (accountName == null)
-        {
-            throw new ArgumentNullException(nameof(accountName));
-        }
-
-        if (accountName.Length == 0)
-        {
-            throw new ArgumentException("empty", nameof(accountName));
-        }
-#endif
 
         if (domainName == null)
         {
