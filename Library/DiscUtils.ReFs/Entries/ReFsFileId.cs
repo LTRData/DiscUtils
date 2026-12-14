@@ -1,10 +1,9 @@
 using System.Globalization;
-#if !NET8_0_OR_GREATER
-using DiscUtils.ReFs.Compat;
-#else
+#if NET8_0_OR_GREATER
 using System.Numerics;
 #endif
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.ReFs.Entries;
 

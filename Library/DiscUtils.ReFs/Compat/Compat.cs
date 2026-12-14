@@ -2,7 +2,6 @@
 // framework always win over these extensions, so they are only compiled where needed.
 
 #if !NET8_0_OR_GREATER
-using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace DiscUtils.ReFs.Compat;
@@ -83,36 +82,6 @@ internal static class Compat
     extension(uint)
     {
         public static bool IsPow2(uint value) => value != 0 && (value & (value - 1)) == 0;
-    }
-
-    extension(ArgumentNullException)
-    {
-        public static void ThrowIfNull(object? argument, [CallerArgumentExpression(nameof(argument))] string? paramName = null)
-        {
-            if (argument is null)
-            {
-                throw new ArgumentNullException(paramName);
-            }
-        }
-    }
-
-    extension(ArgumentOutOfRangeException)
-    {
-        public static void ThrowIfNegative(long value, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-        {
-            if (value < 0)
-            {
-                throw new ArgumentOutOfRangeException(paramName);
-            }
-        }
-
-        public static void ThrowIfGreaterThanOrEqual(long value, long other, [CallerArgumentExpression(nameof(value))] string? paramName = null)
-        {
-            if (value >= other)
-            {
-                throw new ArgumentOutOfRangeException(paramName);
-            }
-        }
     }
 
     extension<TKey, TValue>(KeyValuePair<TKey, TValue> pair)
