@@ -141,10 +141,13 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 | --- | --- | --- |
 | [DiskClone](Utilities/DiskClone) | Clone a live physical Windows disk or selected NTFS volumes into a virtual disk image | Windows, administrator privileges and VSS; NTFS source volumes on conventional BIOS/MBR-partitioned disks |
 | [VirtualDiskConvert](Utilities/VirtualDiskConvert) | Convert virtual disks between supported input/output formats | Output is limited to formats/layouts with builders |
-| [DiskDump](Utilities/DiskDump) | Inspect disks, partitioning and detected filesystems | Depends on the selected format and transport |
+| [DiskDump](Utilities/DiskDump) | Inspect disks, partitioning and detected filesystems | `-sf` lists files and shows supported space information |
+| [VolInfo](Utilities/VolInfo) | Inspect physical and logical volumes, including type and health | Supply all members of a multi-disk volume together |
 | [FileExtract](Utilities/FileExtract) | Extract files from supported disk/filesystem images | Depends on the selected format and transport |
 | [ISOCreate](Utilities/ISOCreate) | Build an ISO or UDF image from source files | ISO 9660 by default; `-udf` selects UDF 2.01 |
 | [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image interactively | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
+
+`DiskDump` and `VolInfo` select the disk format from the filename by default. To force a type for all inputs, use a registered identifier such as `-dt RAW` or `-dt Optical`. Run `-help` for the available identifiers. Both tools return a nonzero exit code for an unknown type, a disk that failed to open or a failed logical volume. Missing space information alone does not prevent file listings.
 
 The source tree contains further tools, including BCD, NTFS, VHD and VHDX diagnostics. Consult each utility's help for arguments and restrictions.
 

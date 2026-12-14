@@ -323,6 +323,9 @@ public class LvmMappingTests
 
     private static Disk OpenDisk(byte[] image) => new(new MemoryStream(image), Ownership.Dispose);
 
+    /// <summary>Builds one member of a small synchronized mirror for command-line tests.</summary>
+    internal static byte[] Raid1Member(int member) => Image(member, Volumes(Raid1), mirror: true);
+
     private static VolumeManager Discover(params Disk[] disks)
     {
         DiscUtils.Lvm.Formats.Register();
