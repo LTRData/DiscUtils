@@ -15,13 +15,19 @@ dotnet add package LTRData.DiscUtils.Lvm
 | Capability | Support |
 | --- | --- |
 | Discover LVM physical / logical volumes | Yes |
-| Read supported logical volumes | Yes: single-stripe (linear) segments |
+| Read supported logical volumes | Linear, multi-stripe, RAID0 and synchronized RAID1 |
 | Discover Linux MD arrays | RAID 1 partition members |
 | Create / edit LVM or MD metadata | No |
 
 ## Usage notes
 
-LVM requires all referenced physical volumes and supports segments recorded as striped with exactly one stripe; multi-stripe, thin, snapshot and RAID segment layouts are not implemented. The MD provider currently discovers RAID 1 partition members. These are mapping APIs, not volume-management or array-repair tools. Mapped streams may forward writes to writable storage; open source disks read-only for inspection.
+Supply all referenced physical volumes together. LVM resolves physical volumes by UUID and RAID components by name within their volume group. Only visible logical volumes are listed. Check `LogicalVolumeInfo.Status` before opening a volume. Incomplete, conflicting or unsupported mappings have `Failed` status and include a reason in `TypeAsString`. Malformed metadata can still prevent scanning a volume group.
+
+* A linear volume consists of one or more single-stripe segments. Linear streams may forward writes when the LV and backing storage allow them.
+* Multi-stripe segments and plain LVM `raid0` are read-only. The stripe size is expressed in 512-byte sectors. Each member must cover its share of the segment.
+* LVM `raid1` is read-only and requires a complete, synchronized mirror with separate metadata and image LVs, dm-raid 1.9 superblock extensions, matching event generations and clean version 4 write-intent bitmaps. Reads use the first validated image. The reader does not compare the data copies or attempt failover, recovery or repair.
+
+Use stable, offline images. Nested RAID, `raid0_meta`, thin volumes, snapshots, degraded arrays and reshaping are unsupported. The separate Linux MD provider discovers RAID 1 partition members. Open the source disks read-only for inspection.
 
 ## Registration
 

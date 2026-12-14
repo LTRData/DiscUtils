@@ -97,7 +97,7 @@ For this table, Modify means partition/volume **metadata** management. Mapped co
 | --- | :---: | :---: | :---: | --- |
 | [BIOS / MBR partition tables](Library/DiscUtils.Core/README.md) | Yes | Yes | Yes | Discovery, initialization, partition creation and deletion |
 | [GPT partition tables](Library/DiscUtils.Core/README.md) | Yes | Yes | Yes | Discovery, initialization, partition creation and deletion |
-| [Linux LVM](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Single-stripe (linear) segments; all referenced physical volumes must be available |
+| [Linux LVM](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Linear segments, read-only multi-stripe, RAID0 and synchronized RAID1 with all members present |
 | [Linux MD RAID](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Current discovery is limited to RAID 1 partition members; not an array-management tool |
 | [Linux swap](Library/DiscUtils.Swap/README.md) | Header | No | No | Signature and header metadata inspection, not an ordinary file/directory filesystem |
 
