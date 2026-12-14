@@ -31,17 +31,25 @@ namespace DiscUtils.Ext;
 /// <summary>
 /// Read-only access to ext file system.
 /// </summary>
+/// <remarks>
+/// <see cref="DiscFileSystem.Size"/> excludes filesystem metadata and the internal journal.
+/// <see cref="DiscFileSystem.AvailableSpace"/> includes free blocks reserved for privileged users.
+/// </remarks>
 public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClusterBasedFileSystem
 {
+    /// <summary>Size in bytes of a filesystem block, the unit of ext allocation mappings.</summary>
     public long ClusterSize
         => GetRealFileSystem<VfsExtFileSystem>().ClusterSize;
 
+    /// <summary>Total filesystem blocks, including metadata blocks.</summary>
     public long TotalClusters
         => GetRealFileSystem<VfsExtFileSystem>().TotalClusters;
 
+    /// <inheritdoc />
     public int SectorSize
         => GetRealFileSystem<VfsExtFileSystem>().SectorSize;
 
+    /// <summary>Total sectors spanned by the filesystem, including metadata.</summary>
     public long TotalSectors
         => GetRealFileSystem<VfsExtFileSystem>().TotalSectors;
 

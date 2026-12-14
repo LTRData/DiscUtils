@@ -34,6 +34,8 @@ internal class SuperBlock : IByteArraySerializable
     /// </summary>
     public const uint OldRevision = 0;
 
+    public uint BackupGroup1;
+    public uint BackupGroup2;
     public ushort BlockGroupNumber;
     public uint BlocksCount;
     public uint BlocksCountHigh;
@@ -55,7 +57,7 @@ internal class SuperBlock : IByteArraySerializable
     public uint FirstInode;
     public uint FirstMetablockBlockGroup;
     public uint Flags;
-    public uint FragsPerGroup;
+    public uint ClustersPerGroup;
     public uint FreeBlocksCount;
     public uint FreeBlocksCountHigh;
     public uint FreeInodesCount;
@@ -74,9 +76,9 @@ internal class SuperBlock : IByteArraySerializable
     public string LastMountPoint;
     public uint LastOrphan;
     public uint LogBlockSize;
-    public uint LogFragSize;
+    public uint LogClusterSize;
     public byte LogGroupsPerFlex;
-    public uint OverheadBlocksCount;
+    public uint OverheadClusters;
     public ushort Magic;
     public ushort MaxMountCount;
     public ushort MinimumExtraInodeSize;
@@ -100,12 +102,48 @@ internal class SuperBlock : IByteArraySerializable
     public ushort WantExtraInodeSize;
     public uint WriteTime;
 
-    public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) ==
-                   IncompatibleFeatures.SixtyFourBit && DescriptorSize >= 64;
+    public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) != 0;
+
+    public bool HasBigAlloc => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.BigAlloc) != 0;
+
+    public ulong TotalBlocks => Has64Bit ? ((ulong)BlocksCountHigh << 32) | BlocksCount : BlocksCount;
+
+    public long BlocksPerCluster => HasBigAlloc ? 1L << (int)(LogClusterSize - LogBlockSize) : 1;
+
+    public long InodeTableBlocks => MathUtilities.Ceil((long)InodesPerGroup * InodeSize, BlockSize);
+
+    public int GroupDescriptorSize => Has64Bit ? DescriptorSize : BlockGroup.DescriptorSize;
 
     public uint BlockSize => (uint)(1024 << (int)LogBlockSize);
 
     public int Size => 1024;
+
+    // ext4_bg_has_super in Linux fs/ext4/balloc.c. The primary superblock is always present.
+    public bool HasSuperblock(int group)
+    {
+        if (group == 0)
+        {
+            return true;
+        }
+
+        if ((CompatibleFeatures & CompatibleFeatures.SparseSuperblock2) != 0)
+        {
+            return group == BackupGroup1 || group == BackupGroup2;
+        }
+
+        return (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.SparseSuperblock) == 0 ||
+            group == 1 || IsPower(group, 3) || IsPower(group, 5) || IsPower(group, 7);
+
+        static bool IsPower(int value, int factor)
+        {
+            while (value > 1 && value % factor == 0)
+            {
+                value /= factor;
+            }
+
+            return value == 1;
+        }
+    }
 
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
@@ -122,9 +160,9 @@ internal class SuperBlock : IByteArraySerializable
         FreeInodesCount = EndianUtilities.ToUInt32LittleEndian(buffer[16..]);
         FirstDataBlock = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
         LogBlockSize = EndianUtilities.ToUInt32LittleEndian(buffer[24..]);
-        LogFragSize = EndianUtilities.ToUInt32LittleEndian(buffer[28..]);
+        LogClusterSize = EndianUtilities.ToUInt32LittleEndian(buffer[28..]);
         BlocksPerGroup = EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
-        FragsPerGroup = EndianUtilities.ToUInt32LittleEndian(buffer[36..]);
+        ClustersPerGroup = EndianUtilities.ToUInt32LittleEndian(buffer[36..]);
         InodesPerGroup = EndianUtilities.ToUInt32LittleEndian(buffer[40..]);
         MountTime = EndianUtilities.ToUInt32LittleEndian(buffer[44..]);
         WriteTime = EndianUtilities.ToUInt32LittleEndian(buffer[48..]);
@@ -189,7 +227,9 @@ internal class SuperBlock : IByteArraySerializable
         RaidStripeWidth = EndianUtilities.ToUInt32LittleEndian(buffer[368..]);
         LogGroupsPerFlex = buffer[372];
 
-        OverheadBlocksCount = EndianUtilities.ToUInt32LittleEndian(buffer[584..]);
+        OverheadClusters = EndianUtilities.ToUInt32LittleEndian(buffer[584..]);
+        BackupGroup1 = EndianUtilities.ToUInt32LittleEndian(buffer[588..]);
+        BackupGroup2 = EndianUtilities.ToUInt32LittleEndian(buffer[592..]);
 
         return 1024;
     }
