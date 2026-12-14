@@ -31,6 +31,7 @@ using System.Threading.Tasks;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Formatting;
 using LTRData.Extensions.Split;
 using Buffer = DiscUtils.Streams.Buffer;
 
@@ -122,21 +123,6 @@ internal sealed class DiscContentBuffer : Buffer
         return StreamExtent.Intersect(
             SingleValueEnumerable.Get(new StreamExtent(0, Capacity)),
             new StreamExtent(start, count));
-    }
-
-    private static string ToHexString(byte[] p)
-    {
-        var result = new StringBuilder();
-
-        for (var i = 0; i < p.Length; ++i)
-        {
-            var j = (p[i] >> 4) & 0xf;
-            result.Append((char)(j <= 9 ? '0' + j : 'a' + (j - 10)));
-            j = p[i] & 0xf;
-            result.Append((char)(j <= 9 ? '0' + j : 'a' + (j - 10)));
-        }
-
-        return result.ToString();
     }
 
     private static Dictionary<string, string> ParseAuthenticationHeader(string header, out string authMethod)
@@ -271,14 +257,14 @@ internal sealed class DiscContentBuffer : Buffer
     private string CalcDigestResponse(string nonce, string uriPath, string method, string realm)
     {
         var a2 = $"{method}:{uriPath}";
-        var ha2 = ToHexString(CalcMD5Hash(Encoding.ASCII.GetBytes(a2)));
+        var ha2 = CalcMD5Hash(Encoding.ASCII.GetBytes(a2)).ToHexString();
 
         var a1 = $"{_userName}:{realm}:{_password}";
-        var ha1 = ToHexString(CalcMD5Hash(Encoding.ASCII.GetBytes(a1)));
+        var ha1 = CalcMD5Hash(Encoding.ASCII.GetBytes(a1)).ToHexString();
 
         var toHash = $"{ha1}:{nonce}:{ha2}";
         var hash = CalcMD5Hash(Encoding.ASCII.GetBytes(toHash));
-        return ToHexString(hash);
+        return hash.ToHexString();
     }
 
     internal delegate HttpWebRequest WebRequestCreator();

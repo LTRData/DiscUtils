@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Udf;
 
@@ -230,15 +231,12 @@ internal sealed class UdfImageWriter
 
     public static byte[] EncodeName(string value)
     {
-        if (value == null)
-        {
-            throw new ArgumentNullException(nameof(value));
-        }
+        ArgumentNullException.ThrowIfNull(value);
 
         bool wide = value.Any(character => character > 255);
         Encoding encoding = wide
             ? new UnicodeEncoding(true, false, true)
-            : Encoding.GetEncoding("ISO-8859-1");
+            : EncodingUtilities.GetLatin1Encoding();
         byte[] name = encoding.GetBytes(value);
         if (name.Length > 254)
         {
@@ -257,13 +255,9 @@ internal sealed class UdfImageWriter
     public static byte[] EncodeDString(string value, int size)
     {
         var bytes = new byte[size];
-        if (string.IsNullOrEmpty(value))
+        ArgumentNullException.ThrowIfNull(value);
+        if (value.Length == 0)
         {
-            if (value == null)
-            {
-                throw new ArgumentNullException(nameof(value));
-            }
-
             return bytes;
         }
 
