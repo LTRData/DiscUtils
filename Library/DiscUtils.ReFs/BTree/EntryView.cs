@@ -1,5 +1,4 @@
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
 
 namespace DiscUtils.ReFs.BTree;
 

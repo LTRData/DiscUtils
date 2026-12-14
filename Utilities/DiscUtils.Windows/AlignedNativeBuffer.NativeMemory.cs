@@ -2,6 +2,7 @@
 
 using System;
 using System.Runtime.InteropServices;
+using DiscUtils.Streams;
 
 namespace DiscUtils.Windows;
 
@@ -14,7 +15,7 @@ internal sealed unsafe class AlignedNativeBuffer : SafeBuffer
             throw new ArgumentOutOfRangeException(nameof(byteLength));
         }
 
-        if (alignment <= 0 || (alignment & (alignment - 1)) != 0)
+        if (!MathUtilities.IsPowerOfTwo(alignment))
         {
             throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "Alignment must be a positive power of two.");
         }

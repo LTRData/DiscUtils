@@ -50,7 +50,7 @@ internal static class Raid1Metadata
         // Match dm-raid's validate_region_size bounds before walking any bitmap bytes.
         if (regionSize == 0 || regionSize > sectors || regionSize < (sectors >> 21) ||
             regionSize > uint.MaxValue / PhysicalVolume.SECTOR_SIZE ||
-            (regionSize & (regionSize - 1)) != 0)
+            !MathUtilities.IsPowerOfTwo(regionSize))
         {
             throw new IOException("Invalid RAID1 region size");
         }

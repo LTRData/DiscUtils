@@ -1,6 +1,6 @@
 using System;
+using System.Buffers.Binary;
 using DiscUtils.ReFs;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.SystemTables;
 using static LibraryTests.ReFs.ReFsFixtureTest;
 
@@ -69,11 +69,11 @@ public class ReFsAllocatorSummaryTest
     private static byte[] Summary(ulong covered, ulong free, ulong reserve, ulong metadata, int length)
     {
         var bytes = new byte[length];
-        BitConverter.TryWriteBytes(bytes.AsSpan(0x00), 2UL);
-        BitConverter.TryWriteBytes(bytes.AsSpan(0x08), covered);
-        BitConverter.TryWriteBytes(bytes.AsSpan(0x10), free);
-        BitConverter.TryWriteBytes(bytes.AsSpan(0x18), reserve);
-        BitConverter.TryWriteBytes(bytes.AsSpan(0x20), metadata);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x00), 2UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x08), covered);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x10), free);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x18), reserve);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x20), metadata);
         return bytes;
     }
 }

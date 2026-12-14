@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using DiscUtils.ReFs.Checksums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount.Enums;
 using DiscUtils.ReFs.Replay;
 

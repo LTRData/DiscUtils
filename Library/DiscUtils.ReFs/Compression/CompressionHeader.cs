@@ -1,5 +1,4 @@
 using DiscUtils.ReFs.Checksums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Compression.Enums;
 
 namespace DiscUtils.ReFs.Compression;

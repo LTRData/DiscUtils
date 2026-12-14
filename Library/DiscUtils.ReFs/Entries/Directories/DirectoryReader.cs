@@ -8,6 +8,7 @@ using DiscUtils.ReFs.Entries.Files;
 using DiscUtils.ReFs.Mount;
 using DiscUtils.ReFs.Replay;
 using DiscUtils.ReFs.SystemTables;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Entries.Directories;
 
@@ -484,7 +485,7 @@ internal sealed class DirectoryReader(PageReader pages, TreeReader tree, ObjectT
 
         // A link record the log wrote (or moved) lives in the overlay of its holder directory.
         var linkKey = new byte[24];
-        BitConverter.TryWriteBytes(linkKey.AsSpan(0), (uint)RowType.LinkRecord);
+        EndianUtilities.WriteBytesLittleEndian((uint)RowType.LinkRecord, linkKey, 0);
         record.ToByteArray().CopyTo(linkKey, 8);
 
         if (overlay.TryGetTable(record.Directory, out var replayed) && replayed!.TryGet(linkKey, out var linkRow))

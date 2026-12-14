@@ -1,8 +1,8 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Files;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.BTree.Editing;
 
@@ -41,7 +41,7 @@ internal sealed class EmbeddedTableEditor
     public IReadOnlyList<EmbeddedRow> Rows => _rows;
 
     /// <summary>Sets the u16 at +0x16 of a run table's header: the checksum kind of its runs (0 none, 1 CRC-32C, 2 CRC-64).</summary>
-    public void SetChecksumKind(ushort kind) => BitConverter.TryWriteBytes(_prefix.AsSpan(0x16), kind);
+    public void SetChecksumKind(ushort kind) => EndianUtilities.WriteBytesLittleEndian(kind, _prefix, 0x16);
 
     /// <summary>
     ///     Parses an embedded table. When its node is a branch (ReFS 3.1 keeps the rows of every file record in a page of
@@ -99,11 +99,9 @@ internal sealed class EmbeddedTableEditor
             throw new NotSupportedException($"a new run table row of {rowValue.Length} bytes is not understood");
         }
 
-        var table = CreateStreamTable();
-        BitConverter.TryWriteBytes(table._prefix.AsSpan(0x0C), schema);
-        BitConverter.TryWriteBytes(table._prefix.AsSpan(0x10), schema);
+        var table = CreateStreamTable(schema);
         table.Payload.AsSpan().Clear();
-        BitConverter.TryWriteBytes(table.Payload.AsSpan(), 1UL);
+        EndianUtilities.WriteBytesLittleEndian(1UL, table.Payload, 0);
         rowValue.CopyTo(table.Payload.AsSpan(LegacyStreamUserOffset));
         return table;
     }
@@ -116,12 +114,7 @@ internal sealed class EmbeddedTableEditor
     /// </summary>
     public static EmbeddedTableEditor CreateFileRecord()
     {
-        var prefix = new byte[0x28];
-        BitConverter.TryWriteBytes(prefix.AsSpan(4), 0x28);
-        BitConverter.TryWriteBytes(prefix.AsSpan(6), 1);
-        BitConverter.TryWriteBytes(prefix.AsSpan(8), 1u);
-        BitConverter.TryWriteBytes(prefix.AsSpan(0x14), 2u);
-
+        var prefix = CreatePrefix(0);
         var nodeHeader = new byte[NodeHeaderLength];
         nodeHeader[13] = (byte)NodeProperties.Root;
         return new EmbeddedTableEditor(prefix, new byte[FileRecordPayloadLength], nodeHeader, []);
@@ -134,20 +127,26 @@ internal sealed class EmbeddedTableEditor
     /// </summary>
     public static EmbeddedTableEditor CreateStreamTable(uint schema = 0x200)
     {
-        var prefix = new byte[0x28];
-        BitConverter.TryWriteBytes(prefix.AsSpan(4), 0x28);
-        BitConverter.TryWriteBytes(prefix.AsSpan(6), 1);
-        BitConverter.TryWriteBytes(prefix.AsSpan(8), 1u);
-        BitConverter.TryWriteBytes(prefix.AsSpan(0x0C), schema);
-        BitConverter.TryWriteBytes(prefix.AsSpan(0x10), schema);
-        BitConverter.TryWriteBytes(prefix.AsSpan(0x14), 2u);
-
+        var prefix = CreatePrefix(schema);
         var payload = new byte[96];
-        BitConverter.TryWriteBytes(payload.AsSpan(4), 0x28u);
+        EndianUtilities.WriteBytesLittleEndian(0x28u, payload, 4);
 
         var nodeHeader = new byte[NodeHeaderLength];
         nodeHeader[13] = 0x06; // run table leaf (0x0E / 0x06 seen on disk)
         return new EmbeddedTableEditor(prefix, payload, nodeHeader, []);
+    }
+
+    /// <summary>Builds the shared table descriptor with two adjacent 16-bit fields after the node offset.</summary>
+    private static byte[] CreatePrefix(uint schema)
+    {
+        var prefix = new byte[IndexRoot.DescriptorLength];
+        EndianUtilities.WriteBytesLittleEndian((ushort)IndexRoot.DescriptorLength, prefix, 4);
+        EndianUtilities.WriteBytesLittleEndian((ushort)1, prefix, 6);
+        EndianUtilities.WriteBytesLittleEndian(1u, prefix, 8);
+        EndianUtilities.WriteBytesLittleEndian(schema, prefix, 0x0C);
+        EndianUtilities.WriteBytesLittleEndian(schema, prefix, 0x10);
+        EndianUtilities.WriteBytesLittleEndian(2u, prefix, 0x14);
+        return prefix;
     }
 
     /// <summary>Replaces all rows (used after a run table was edited as a whole).</summary>
@@ -226,17 +225,17 @@ internal sealed class EmbeddedTableEditor
 
         var result = new byte[nodeOffset + nodeLength];
         _prefix.CopyTo(result, 0);
-        BitConverter.TryWriteBytes(result.AsSpan(0), (uint)nodeOffset);
+        EndianUtilities.WriteBytesLittleEndian((uint)nodeOffset, result, 0);
         Payload.CopyTo(result, _prefix.Length);
 
         var node = result.AsSpan(nodeOffset);
         _nodeHeader.CopyTo(node);
-        BitConverter.TryWriteBytes(node[..], (uint)dataStart);
-        BitConverter.TryWriteBytes(node[4..], (uint)dataEnd);
-        BitConverter.TryWriteBytes(node[8..], (uint)GapBeforeSlots);
-        BitConverter.TryWriteBytes(node[16..], (uint)slotOffset);
-        BitConverter.TryWriteBytes(node[20..], (uint)_rows.Count);
-        BitConverter.TryWriteBytes(node[0x20..], (uint)nodeLength);
+        EndianUtilities.WriteBytesLittleEndian((uint)dataStart, node);
+        EndianUtilities.WriteBytesLittleEndian((uint)dataEnd, node[4..]);
+        EndianUtilities.WriteBytesLittleEndian((uint)GapBeforeSlots, node[8..]);
+        EndianUtilities.WriteBytesLittleEndian((uint)slotOffset, node[16..]);
+        EndianUtilities.WriteBytesLittleEndian((uint)_rows.Count, node[20..]);
+        EndianUtilities.WriteBytesLittleEndian((uint)nodeLength, node[0x20..]);
         node[13] = (byte)(wide ? node[13] | (byte)NodeProperties.WideSlots : node[13] & ~(byte)NodeProperties.WideSlots);
 
         var position = dataStart;
@@ -247,12 +246,12 @@ internal sealed class EmbeddedTableEditor
 
             if (wide)
             {
-                BitConverter.TryWriteBytes(node[(slotOffset + (4 * i))..], (uint)position);
+                EndianUtilities.WriteBytesLittleEndian((uint)position, node[(slotOffset + (4 * i))..]);
             }
             else
             {
-                BitConverter.TryWriteBytes(node[(slotOffset + (4 * i))..], (ushort)position);
-                BitConverter.TryWriteBytes(node[(slotOffset + (4 * i) + 2)..], SlotAux);
+                EndianUtilities.WriteBytesLittleEndian((ushort)position, node[(slotOffset + (4 * i))..]);
+                EndianUtilities.WriteBytesLittleEndian(SlotAux, node[(slotOffset + (4 * i) + 2)..]);
             }
 
             position += entries[i].Length;
@@ -310,12 +309,12 @@ internal sealed class EmbeddedTableEditor
         var valueOffset = (EntryHeaderLength + row.Key.Length + 7) & ~7;
         var size = (valueOffset + row.Value.Length + 7) & ~7;
         var entry = new byte[size];
-        BitConverter.TryWriteBytes(entry.AsSpan(0), (uint)size);
-        BitConverter.TryWriteBytes(entry.AsSpan(4), EntryHeaderLength);
-        BitConverter.TryWriteBytes(entry.AsSpan(6), (ushort)row.Key.Length);
-        BitConverter.TryWriteBytes(entry.AsSpan(8), (ushort)row.Flags);
-        BitConverter.TryWriteBytes(entry.AsSpan(10), (ushort)valueOffset);
-        BitConverter.TryWriteBytes(entry.AsSpan(12), (uint)row.Value.Length);
+        EndianUtilities.WriteBytesLittleEndian((uint)size, entry, 0);
+        EndianUtilities.WriteBytesLittleEndian((ushort)EntryHeaderLength, entry, 4);
+        EndianUtilities.WriteBytesLittleEndian((ushort)row.Key.Length, entry, 6);
+        EndianUtilities.WriteBytesLittleEndian((ushort)row.Flags, entry, 8);
+        EndianUtilities.WriteBytesLittleEndian((ushort)valueOffset, entry, 10);
+        EndianUtilities.WriteBytesLittleEndian((uint)row.Value.Length, entry, 12);
         row.Key.CopyTo(entry, EntryHeaderLength);
         row.Value.CopyTo(entry, valueOffset);
         return entry;

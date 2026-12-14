@@ -3,6 +3,7 @@ using DiscUtils.ReFs.BTree;
 using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount;
 using DiscUtils.ReFs.SystemTables.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.SystemTables;
 

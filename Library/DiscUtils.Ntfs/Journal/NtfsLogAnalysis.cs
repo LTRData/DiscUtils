@@ -24,6 +24,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using DiscUtils.Streams;
 using static DiscUtils.Ntfs.Journal.JournalUtilities;
 
 namespace DiscUtils.Ntfs.Journal;
@@ -223,7 +224,7 @@ internal sealed class NtfsLogAnalysis
             }
         }
 
-        if (ClustersPerPage < 1 || (ClustersPerPage & (ClustersPerPage - 1)) != 0)
+        if (!MathUtilities.IsPowerOfTwo(ClustersPerPage))
         {
             throw new JournalException($"A dirty page covers {ClustersPerPage} clusters, which is not a power of two");
         }

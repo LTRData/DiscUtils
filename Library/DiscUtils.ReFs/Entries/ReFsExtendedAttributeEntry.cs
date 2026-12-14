@@ -1,8 +1,7 @@
-using System.Text;
 using DiscUtils.ReFs.BTree;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.ReFs.Entries.Files;
+using DiscUtils.Streams;
 #if NET46
 using DiscUtils.Streams.Compatibility;
 #endif
@@ -142,7 +141,7 @@ internal sealed record ReFsExtendedAttributeEntry(string Name, ReFsExtendedAttri
             }
 
             result.Add(new ReFsExtendedAttributeEntry(
-                Encoding.Latin1.GetString(entry.Slice(EntryHeaderLength, nameLength)),
+                EncodingUtilities.GetLatin1Encoding().GetString(entry.Slice(EntryHeaderLength, nameLength)),
                 flags,
                 entry.Slice(EntryHeaderLength + nameLength + 1, valueLength).ToArray()));
 

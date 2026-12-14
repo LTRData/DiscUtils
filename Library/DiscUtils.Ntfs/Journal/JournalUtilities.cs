@@ -161,7 +161,7 @@ internal static class JournalUtilities
         }
 
         stride = length / (usaCount - 1);
-        return stride is >= 256 and <= 4096 && (stride & (stride - 1)) == 0 && usaOffset + (2 * usaCount) <= stride - 2;
+        return stride is >= 256 and <= 4096 && MathUtilities.IsPowerOfTwo(stride) && usaOffset + (2 * usaCount) <= stride - 2;
     }
 
     public static void ReadExactly(Stream stream, long position, byte[] buffer, int offset, int count)
@@ -205,7 +205,7 @@ internal sealed class JournalVolumeLayout
     public bool ContainsClusters(long lcn, long count) => lcn > 0 && count > 0 &&
         lcn < TotalClusters && count <= TotalClusters - lcn;
 
-    public static bool IsRecordSize(long size) => size is >= 256 and <= MaxClusterSize && (size & (size - 1)) == 0;
+    public static bool IsRecordSize(long size) => size is >= 256 and <= MaxClusterSize && MathUtilities.IsPowerOfTwo(size);
 
     public static JournalVolumeLayout Read(Stream volume)
     {
@@ -223,7 +223,7 @@ internal sealed class JournalVolumeLayout
         if (bpb.TotalSectors16 != 0 || bpb.TotalSectors32 != 0 || bpb.TotalSectors64 <= 0 ||
             bpb.BytesPerSector is < 256 or > 4096 || (bpb.BytesPerSector & (bpb.BytesPerSector - 1)) != 0 ||
             bpb.TotalSectors64 > long.MaxValue / bpb.BytesPerSector || bytes[0x0D] is > 0x80 and < (256 - 13) ||
-            clusterSize < bpb.BytesPerSector || clusterSize > MaxClusterSize || (clusterSize & (clusterSize - 1)) != 0 ||
+            clusterSize < bpb.BytesPerSector || clusterSize > MaxClusterSize || !MathUtilities.IsPowerOfTwo(clusterSize) ||
             !IsRecordSize(mftRecordSize) || !IsRecordSize(indexBufferSize))
         {
             throw new JournalException("The NTFS boot sector has invalid volume or record sizes");

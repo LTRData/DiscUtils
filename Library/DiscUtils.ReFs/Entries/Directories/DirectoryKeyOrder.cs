@@ -1,4 +1,3 @@
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Entries.Enums;
 using DiscUtils.ReFs.SystemTables;
 

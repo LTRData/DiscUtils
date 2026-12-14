@@ -1,7 +1,7 @@
 using DiscUtils.ReFs.BTree.Editing;
 using DiscUtils.ReFs.BTree.Enums;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Replay.Enums;
+using DiscUtils.Streams;
 
 namespace DiscUtils.ReFs.Replay;
 
@@ -238,7 +238,7 @@ internal static class RedoStreamReplay
         }
 
         var snapshotKey = (byte[])live.Key.Clone();
-        BitConverter.TryWriteBytes(snapshotKey.AsSpan(8 + tail), newId);
+        EndianUtilities.WriteBytesLittleEndian(newId, snapshotKey, 8 + tail);
         fileRecord.Remove(live.Key);
         fileRecord.Set(live with { Key = snapshotKey });
 
@@ -246,8 +246,8 @@ internal static class RedoStreamReplay
         table.ReplaceRows([]);
         var value = table.Build();
         var liveKey = (byte[])live.Key.Clone();
-        BitConverter.TryWriteBytes(liveKey.AsSpan(0), (ulong)value.Length);
-        BitConverter.TryWriteBytes(liveKey.AsSpan(8 + tail + 8), newId);
+        EndianUtilities.WriteBytesLittleEndian((ulong)value.Length, liveKey, 0);
+        EndianUtilities.WriteBytesLittleEndian(newId, liveKey, 8 + tail + 8);
         fileRecord.Set(new EmbeddedRow(live.Flags, liveKey, value));
 
         CountStreamSetTable(fileRecord, suffix, tail, newId);
@@ -293,8 +293,8 @@ internal static class RedoStreamReplay
         }
 
         var counts = (byte[])control.Value.Clone();
-        BitConverter.TryWriteBytes(counts.AsSpan(0), Math.Max(counts.AsSpan().U64(0), id + 1));
-        BitConverter.TryWriteBytes(counts.AsSpan(8), counts.AsSpan().U32(8) + 1);
+        EndianUtilities.WriteBytesLittleEndian(Math.Max(counts.AsSpan().U64(0), id + 1), counts, 0);
+        EndianUtilities.WriteBytesLittleEndian(counts.AsSpan().U32(8) + 1, counts, 8);
         fileRecord.Set(control with { Value = counts });
     }
 
@@ -303,7 +303,7 @@ internal static class RedoStreamReplay
     private static void StoreStreamTable(EmbeddedTableEditor fileRecord, EmbeddedRow? existing, byte[] suffix, byte[] table, EntryProperties flags)
     {
         var key = new byte[8 + suffix.Length];
-        BitConverter.TryWriteBytes(key.AsSpan(0), (ulong)table.Length);
+        EndianUtilities.WriteBytesLittleEndian((ulong)table.Length, key, 0);
         suffix.CopyTo(key, 8);
 
         if (existing is not null)

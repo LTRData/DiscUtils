@@ -1,5 +1,4 @@
 using System.Buffers;
-using DiscUtils.ReFs.Compat;
 using DiscUtils.ReFs.Mount;
 
 namespace DiscUtils.ReFs.Checksums;
