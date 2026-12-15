@@ -162,8 +162,9 @@ slab      = offset / slabSize,  within = offset % slabSize
 ```
 
 The extents of the slab are the space's (or its tier's) extents whose virtual offset is that slab's start, one per column and copy.
-- **No extent:** a thin hole, which reads as zeros.
-- **An extent:** the column data is at `drive data area + extent physical offset + offset in column`.
+- A slab with no extents in a thin space reads as zeros before applying any overlays.
+- A missing column in an allocated slab, a missing fixed allocation or an I/O error requires another copy or parity reconstruction. If neither can supply the requested data, the read fails.
+- A recorded extent locates column data at `drive data area + extent physical offset + offset in column`.
 
 Data is striped over the columns in units of the interleave (16 KiB to 16 MiB, a power of two). With one column there is nothing to stripe,
 and the interleave is fixed: 256 KiB when the space has a journal, 16 MiB otherwise.
@@ -292,9 +293,10 @@ does not read a per-space store that is split over two runs. It reads that space
 1. The volume manager finds the Storage Spaces partitions on the disks it is given.
 2. It groups them by pool GUID and opens each pool: it chooses the store copy, checks quorum, decodes every record and loads each space's
    column states and helpers.
-3. Each top-level data space becomes a logical volume. When the space holds a partition table, its partitions become the volumes instead.
+3. `GetLogicalDisks()` exposes one disk descriptor per top-level data space with a known capacity. Each opened disk preserves the pool’s logical sector size and the space’s sparse extents.
+4. `GetLogicalVolumes()` separately probes the spaces for partitions. An unpartitioned space gives one volume. A failed probe gives a failed whole-space volume for that scan and can be retried.
 
-The dirty-region table is read when the pool opens and reported with the space's health; it does not change the bytes a read returns.
+Both queries reuse the same pool metadata for a given set of members in a manager. The dirty-region table is informational. A dedicated child that failed to load is reported as `NotLoaded`.
 
 Opening a pool reads only metadata. The status of each space is worked out from its extents and the drives present, without reading data.
 `StorageSpacesPool` and `StorageSpace` give the same information directly, with the pool's drives, tiers, layout and copy faults. The

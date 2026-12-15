@@ -121,7 +121,9 @@ or register the instance directly. Register providers before querying a manager.
   create a new, caller-owned `VirtualDisk` of the advertised capacity each time.
   It must preserve access restrictions and leave the borrowed members open.
   A degraded disk is usable. A failed disk can carry diagnostics without an opener.
-  See the [Core example](../Library/DiscUtils.Core/README.md#reconstructed-disks).
+  See the [Core example](../Library/DiscUtils.Core/README.md#reconstructed-disks) and the
+  [Storage Spaces factory](../Library/DiscUtils.StorageSpaces/Volumes/StorageSpacesVolumeFactory.cs),
+  which uses the same member snapshot for disk and volume discovery.
 
 ## Optional generation in a private library
 

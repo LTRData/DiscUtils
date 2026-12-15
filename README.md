@@ -100,7 +100,7 @@ For this table, Modify means partition/volume **metadata** management. Mapped co
 | [Linux LVM](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Linear segments, read-only multi-stripe, RAID0 and synchronized RAID1 with all members present |
 | [Linux MD RAID](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Current discovery is limited to RAID 1 partition members; not an array-management tool |
 | [Linux swap](Library/DiscUtils.Swap/README.md) | Header | No | No | Signature and header metadata inspection, not an ordinary file/directory filesystem |
-| [Windows Storage Spaces](Library/DiscUtils.StorageSpaces/README.md) | Yes (experimental) | No | No | Simple, mirror, single and dual parity spaces, thin provisioning and tiers, from Windows Server 2012 pools onward; pools with missing members open degraded; one volume per space, or per partition inside a space |
+| [Windows Storage Spaces](Library/DiscUtils.StorageSpaces/README.md) | Yes (experimental) | No | No | Simple, mirror, single and dual parity spaces, thin provisioning and tiers from Windows Server 2012 pools onward. Discover whole disks with `GetLogicalDisks()` or their volumes with `GetLogicalVolumes()`. |
 
 Core also includes Windows dynamic-volume discovery and stream mapping for supported layouts. For providers that assemble entire disks, [`VolumeManager.GetLogicalDisks()`](Library/DiscUtils.Core/README.md#reconstructed-disks) exposes those disks independently of volume discovery. Existing volume-only providers contribute no disks.
 
