@@ -1,12 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using DiscUtils.StorageSpaces.Records;
+using DiscUtils.Streams;
 using LTRData.Extensions.Compatibility;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-
-#else
-using System.Numerics;
-#endif
 
 namespace DiscUtils.StorageSpaces.Overlays;
 
@@ -82,6 +77,11 @@ internal sealed class DirtyRegionTable
         ArgumentNullException.ThrowIfNull(copies);
         ArgumentNullException.ThrowIfNull(logger);
         table = null;
+        if (!MathUtilities.IsPowerOfTwo(slabSize))
+        {
+            return false;
+        }
+
         DirtyRegionTableHeader? best = null;
         (int Copy, ulong Offset) from = default;
         var buffer = new byte[DirtyRegionTableHeader.CopySize];
@@ -112,7 +112,7 @@ internal sealed class DirtyRegionTable
         }
 
         OverlayLog.DrtLoaded(logger, best.Sequence, best.Count, from.Copy, from.Offset);
-        table = new DirtyRegionTable(best, BitOperations.Log2(slabSize));
+        table = new DirtyRegionTable(best, MathUtilities.Log2(slabSize));
         return true;
     }
 }

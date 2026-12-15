@@ -9,8 +9,6 @@ namespace DiscUtils.StorageSpaces;
 /// </summary>
 public sealed class StorageSpacesDrive
 {
-    private const int LegacyUnitShift = 28;
-
     internal StorageSpacesDrive(PoolDrive drive, VirtualDisk? disk)
     {
         var layout = drive.Record.Layout;
@@ -33,7 +31,7 @@ public sealed class StorageSpacesDrive
         Size = layout switch
         {
             IDriveLayoutV1To4 => null,
-            IDriveLayoutV5To6 v => v.Size << LegacyUnitShift,
+            IDriveLayoutV5To6 v => checked(v.Size * PoolRecord.DefaultSlabSize),
             IDriveLayoutSinceV7 v => v.Size
         };
 

@@ -68,7 +68,16 @@ internal sealed class DriveRecord : DecodedRecord
             return false;
         }
 
-        drive = new DriveRecord(record, id, RecordLayouts.Drive(version, image, regions));
+        var layout = RecordLayouts.Drive(version, image, regions);
+        // Validate legacy lengths before discovery or the public drive snapshot converts them to bytes.
+        const ulong maxUnits = ulong.MaxValue / PoolRecord.DefaultSlabSize;
+        if (layout is IDriveLayoutV1To4 { DataLength: > maxUnits }
+            or IDriveLayoutV5To6 { DataLength: > maxUnits } or IDriveLayoutV5To6 { Size: > maxUnits })
+        {
+            return false;
+        }
+
+        drive = new DriveRecord(record, id, layout);
         return true;
     }
 }

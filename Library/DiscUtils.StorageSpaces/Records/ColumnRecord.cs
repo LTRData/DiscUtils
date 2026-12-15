@@ -12,8 +12,6 @@ namespace DiscUtils.StorageSpaces.Records;
 /// </summary>
 internal sealed class ColumnRecord : DecodedRecord
 {
-    private const int LegacyUnitShift = 28;
-
     private ColumnRecord(StoreRecord record, uint recordId, ColumnLayout layout) : base(record, recordId)
     {
         Layout = layout;
@@ -25,7 +23,7 @@ internal sealed class ColumnRecord : DecodedRecord
     /// <summary>The slab's offset in the space in bytes: stored in 256 MiB units before version 5 (Windows' decoder shifts it by 28).</summary>
     public static ulong SlabOffset(ColumnLayout column) => column switch
     {
-        IColumnLayoutV2To4 v => v.SlabOffset << LegacyUnitShift,
+        IColumnLayoutV2To4 v => checked(v.SlabOffset * PoolRecord.DefaultSlabSize),
         ColumnLayoutV5 v => v.SlabOffset
     };
 

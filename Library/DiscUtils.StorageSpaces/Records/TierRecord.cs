@@ -2,9 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Records.Internal;
 using DiscUtils.StorageSpaces.Store;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Records;
 
@@ -94,7 +92,7 @@ internal sealed class TierRecord : DecodedRecord
                 return false;
             }
 
-            regions[i] = new TierRegion(BitConverter.ToUInt64(entry), BitConverter.ToUInt64(entry[8..]));
+            regions[i] = new TierRegion(EndianUtilities.ToUInt64LittleEndian(entry), EndianUtilities.ToUInt64LittleEndian(entry[8..]));
         }
 
         if (!image.IsComplete)

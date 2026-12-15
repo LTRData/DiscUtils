@@ -1,7 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Overlays.Internal;
 
@@ -52,7 +50,7 @@ internal sealed class SlotLog
     public int SlotsAccepted { get; private set; }
 
     /// <summary>The pool's logical sector size: a power of two from 512 to 4096, as Windows checks when it loads the pool.</summary>
-    internal static bool IsValidSectorSize(uint sectorSize) => sectorSize is >= 512 and <= 4096 && (sectorSize & (sectorSize - 1)) == 0;
+    internal static bool IsValidSectorSize(uint sectorSize) => sectorSize is >= 512 and <= 4096 && MathUtilities.IsPowerOfTwo(sectorSize);
 
     /// <summary>
     ///     Reads the header unit at child offset 0 (one sector) and creates the header with <paramref name="create" />. Fails when the unit is not

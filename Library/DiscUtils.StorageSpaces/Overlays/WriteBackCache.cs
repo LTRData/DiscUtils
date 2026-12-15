@@ -2,10 +2,8 @@ using System.Diagnostics.CodeAnalysis;
 using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Overlays.Internal;
 using DiscUtils.StorageSpaces.Records;
+using DiscUtils.Streams;
 using LTRData.Extensions.Compatibility;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
 
 namespace DiscUtils.StorageSpaces.Overlays;
 

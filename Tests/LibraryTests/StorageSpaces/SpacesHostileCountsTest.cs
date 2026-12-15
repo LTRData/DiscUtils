@@ -120,6 +120,31 @@ public class SpacesHostileCountsTest
         Assert.Equal((int)count, tier.Layout.Regions.Count());
     }
 
+    [Fact]
+    public void Tier_RegionKeepsBothBigEndianValues()
+    {
+        var body = TierBody(1, 1);
+        const ulong start = 0x0102030405060708;
+        const ulong length = 0x1020304050607080;
+        BinaryPrimitives.WriteUInt64BigEndian(body.AsSpan(body.Length - 16), start);
+        BinaryPrimitives.WriteUInt64BigEndian(body.AsSpan(body.Length - 8), length);
+        Assert.True(TierRecord.TryCreate(Record(RecordType.Tier, 1, body), out var tier));
+        Assert.NotNull(tier);
+        Assert.Equal(new TierRegion(start, length), Assert.Single(tier.Layout.Regions));
+    }
+
+    [Theory]
+    [InlineData(0, 1u)]
+    [InlineData(31, 0x80000000u)]
+    [InlineData(255, 0u)]
+    public void Log2Field_AcceptsRepresentableExponentsAndTheZeroSentinel(byte exponent, uint expected)
+    {
+        WireField[] fields = [new WireField(WireFieldType.Log2, 4, 1, 0)];
+        Assert.True(RecordImage.TryCreateRaw(new byte[] { exponent }, fields, out var image));
+        Assert.NotNull(image);
+        Assert.Equal(expected, image.U32(0));
+    }
+
     [Theory]
     [InlineData(1u, 0)]
     [InlineData(6u, 5)]

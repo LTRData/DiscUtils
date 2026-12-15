@@ -1,25 +1,13 @@
-// Polyfills for BCL APIs the reader uses that are missing on the targets before .NET 8 (netstandard2.0, netstandard2.1,
-// net46, net48). They live in the library's root namespace, so the call sites are the same on every target; a member the framework
-// has always wins over these extensions. Built with CheckForOverflowUnderflow: arithmetic that may wrap is written so it cannot.
-
+// Internal fallbacks for BCL APIs without an equivalent in DiscUtils or LTRData.Extensions.
 #if !NET8_0_OR_GREATER
 using System.Buffers.Binary;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using LTRData.Extensions.Compatibility;
-using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Compat;
 
 /// <summary>Extension-member polyfills for the targets before .NET 8.</summary>
 internal static class Compat
 {
-    extension(uint)
-    {
-        /// <summary>As <c>uint.IsPow2</c> (.NET 7).</summary>
-        public static bool IsPow2(uint value) => MathUtilities.IsPowerOfTwo(value);
-    }
-
     extension(BinaryPrimitives)
     {
         /// <summary>As <c>BinaryPrimitives.ReverseEndianness(ReadOnlySpan&lt;ulong&gt;, Span&lt;ulong&gt;)</c> (.NET 8), for equal or same spans.</summary>
@@ -34,57 +22,6 @@ internal static class Compat
             {
                 destination[i] = BinaryPrimitives.ReverseEndianness(source[i]);
             }
-        }
-    }
-
-    extension<T>(ReadOnlySpan<T> span) where T : IEquatable<T>
-    {
-        /// <summary>As <c>MemoryExtensions.ContainsAnyExcept(ReadOnlySpan&lt;T&gt;, T)</c> (.NET 8).</summary>
-        public bool ContainsAnyExcept(T value)
-        {
-            foreach (var item in span)
-            {
-                if (!item.Equals(value))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-    }
-
-    extension(Stream stream)
-    {
-        /// <summary>As <c>Stream.ReadExactly(Span&lt;byte&gt;)</c> (.NET 7): throws <see cref="EndOfStreamException" /> on a short read.</summary>
-        public void ReadExactly(Span<byte> buffer) => StreamUtilities.ReadExactly(stream, buffer);
-
-        /// <summary>As <c>Stream.ReadAtLeast(Span&lt;byte&gt;, int, bool)</c> (.NET 7).</summary>
-        public int ReadAtLeast(Span<byte> buffer, int minimumBytes, bool throwOnEndOfStream = true)
-        {
-            if (minimumBytes < 0 || minimumBytes > buffer.Length)
-            {
-                throw new ArgumentOutOfRangeException(nameof(minimumBytes));
-            }
-
-            var total = 0;
-            while (total < minimumBytes)
-            {
-                var read = stream.ReadMaximum(buffer[total..]);
-                if (read == 0)
-                {
-                    if (throwOnEndOfStream)
-                    {
-                        throw new EndOfStreamException();
-                    }
-
-                    break;
-                }
-
-                total += read;
-            }
-
-            return total;
         }
     }
 
@@ -140,27 +77,6 @@ internal static class Compat
             var hash = algorithm.ComputeHash(source.ToArray());
             hash.CopyTo(destination);
             bytesWritten = hash.Length;
-            return true;
-        }
-    }
-
-    extension(BitConverter)
-    {
-        /// <summary>As <c>BitConverter.ToUInt64(ReadOnlySpan&lt;byte&gt;)</c> (.NET Standard 2.1): native byte order.</summary>
-        public static ulong ToUInt64(ReadOnlySpan<byte> value) => MemoryMarshal.Read<ulong>(value);
-    }
-
-    extension(Guid guid)
-    {
-        /// <summary>As <c>Guid.TryWriteBytes(Span&lt;byte&gt;)</c> (.NET Standard 2.1): the bytes of <see cref="Guid.ToByteArray" />.</summary>
-        public bool TryWriteBytes(Span<byte> destination)
-        {
-            if (destination.Length < 16)
-            {
-                return false;
-            }
-
-            guid.ToByteArray().CopyTo(destination);
             return true;
         }
     }
@@ -220,30 +136,6 @@ internal static class BitOperations
         }
 
         return count;
-    }
-
-    /// <summary>The integer log2 (index of the highest set bit); 0 for zero, as the BCL's.</summary>
-    public static int Log2(uint value)
-    {
-        var log = 0;
-        while ((value >>= 1) != 0)
-        {
-            log++;
-        }
-
-        return log;
-    }
-
-    /// <summary>The integer log2 (index of the highest set bit); 0 for zero, as the BCL's.</summary>
-    public static int Log2(ulong value)
-    {
-        var log = 0;
-        while ((value >>= 1) != 0)
-        {
-            log++;
-        }
-
-        return log;
     }
 }
 #endif

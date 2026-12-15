@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Overlays.Internal;
 
@@ -79,7 +77,7 @@ internal static class BitmapEncoder
     {
         var whole = (int)(bits >> 3);
 
-        if (bitmap[..whole].ContainsAnyExcept((byte)0))
+        if (!BufferUtilities.IsAllZeros(bitmap[..whole]))
         {
             return false;
         }

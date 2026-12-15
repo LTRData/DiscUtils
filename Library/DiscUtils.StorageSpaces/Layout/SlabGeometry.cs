@@ -1,10 +1,7 @@
 ﻿using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Records;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#else
-using System.Numerics;
-#endif
+using DiscUtils.Streams;
+
 namespace DiscUtils.StorageSpaces.Layout;
 
 /// <summary>The resiliency geometry of a run of slabs: the space's own, or a tier's (the tier record's resiliency fields).</summary>
@@ -23,7 +20,7 @@ internal sealed class SlabGeometry
         Groups = Math.Max(groups, 1u);
         DataColumns = resiliency == ResiliencyType.Parity ? columns + 1 - Groups - faultTolerance : columns;
         Interleave = interleave == 0 ? 0x40000u : interleave;
-        Shift = BitOperations.Log2(Interleave);
+        Shift = MathUtilities.Log2(Interleave);
         AllocationSize = allocationSize == 0 ? PoolRecord.DefaultSlabSize : allocationSize;
         Rotated = resiliency == ResiliencyType.Parity && maxFaultDomain == FaultDomainType.PhysicalDisk;
 

@@ -146,11 +146,12 @@ internal sealed class RecordImage
                         return false;
                     }
 
-                    EndianUtilities.ToGuidBigEndian(guid).TryWriteBytes(dest);
+                    EndianUtilities.WriteBytesLittleEndian(EndianUtilities.ToGuidBigEndian(guid), dest);
                     break;
 
                 case WireFieldType.Log2:
-                    if (!TryTake(wire, 1, out var shift))
+                    // A C# uint shift masks the count to five bits even in a checked build. Only FF denotes zero.
+                    if (!TryTake(wire, 1, out var shift) || shift[0] is >= 32 and not 0xFF)
                     {
                         return false;
                     }

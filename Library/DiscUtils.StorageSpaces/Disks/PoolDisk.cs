@@ -3,11 +3,8 @@ using DiscUtils.Partitions;
 using DiscUtils.StorageSpaces.Disks.Internal;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.StorageSpaces.Store;
+using DiscUtils.Streams;
 using LTRData.Extensions.Compatibility;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
-
 
 namespace DiscUtils.StorageSpaces.Disks;
 
@@ -19,9 +16,6 @@ internal sealed class PoolDisk
 {
     /// <summary>Offset of the pool store in the Spaces partition.</summary>
     public const long StoreOffset = 0x1000;
-
-    /// <summary>Lengths before DRIVE version 7 are in 256 MiB units (Windows' drive record decoder shifts them by 28).</summary>
-    private const int LegacyUnitShift = 28;
 
     /// <summary>MBR partition type of a Storage Spaces member.</summary>
     private const byte MbrSpacesType = 0xE7;
@@ -139,8 +133,8 @@ internal sealed class PoolDisk
         ArgumentNullException.ThrowIfNull(store);
         return drive switch
         {
-            IDriveLayoutV1To4 v => AfterStore(v.DataLength << LegacyUnitShift),
-            IDriveLayoutV5To6 v => AfterStore(v.DataLength << LegacyUnitShift),
+            IDriveLayoutV1To4 v => AfterStore(checked(v.DataLength * PoolRecord.DefaultSlabSize)),
+            IDriveLayoutV5To6 v => AfterStore(checked(v.DataLength * PoolRecord.DefaultSlabSize)),
             DriveLayoutV7 v => AfterStore(v.DataLength),
             DriveLayoutV8 v when v.DataOffset != ulong.MaxValue => [new DriveRegion(v.DataOffset, v.DataLength)],
             DriveLayoutV8 v => AfterStore(v.DataLength),

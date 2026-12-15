@@ -1,6 +1,4 @@
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
+using DiscUtils.Streams;
 
 namespace DiscUtils.StorageSpaces.Overlays;
 
@@ -23,7 +21,7 @@ internal static class JournalChildReader
             }
 
             copy.Position = (long)offset;
-            return copy.ReadAtLeast(buffer, buffer.Length, false) == buffer.Length;
+            return copy.ReadMaximum(buffer) == buffer.Length;
         }
         catch (IOException)
         {
