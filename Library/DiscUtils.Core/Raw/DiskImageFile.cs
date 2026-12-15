@@ -61,7 +61,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
             _ownsContent = Ownership.Dispose;
         }
 
-        Geometry = geometry ?? DetectGeometry(Content);
+        Geometry = NormalizeGeometry(geometry) ?? DetectGeometry(Content);
     }
 
     public override long Capacity => Content.Length;
@@ -95,16 +95,18 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
-    /// <param name="geometry">The geometry of the new disk.</param>
+    /// <param name="capacity">The requested capacity in bytes, rounded up to a whole logical sector.</param>
+    /// <param name="geometry">The geometry of the new disk. A null or default geometry uses 512-byte sectors.</param>
     /// <returns>An object that accesses the stream as a raw disk image.</returns>
     public static DiskImageFile Initialize(Stream stream, Ownership ownsStream, long capacity, Geometry? geometry = null)
     {
-        stream.SetLength(MathUtilities.RoundUp(capacity, Sizes.Sector));
+        var sectorSize = NormalizeGeometry(geometry)?.BytesPerSector ?? Sizes.Sector;
+        var length = MathUtilities.RoundUp(capacity, sectorSize);
+        stream.SetLength(length);
 
-        // Wipe any pre-existing master boot record / BPB
+        // Clear only the 512-byte MBR/BPB prefix, even on disks with larger logical sectors.
         stream.Position = 0;
-        Span<byte> buffer = stackalloc byte[Sizes.Sector];
+        Span<byte> buffer = stackalloc byte[(int)Math.Min(length, Sizes.Sector)];
         buffer.Clear();
         stream.Write(buffer);
         stream.Position = 0;
@@ -176,6 +178,10 @@ public sealed class DiskImageFile : VirtualDiskLayer
     }
 
     public override void Flush() => Content?.Flush();
+
+    // A default-initialized Geometry has no sector size. Treat it as unspecified.
+    private static Geometry? NormalizeGeometry(Geometry? geometry)
+        => geometry is { BytesPerSector: 0 } ? null : geometry;
 
     /// <summary>
     /// Calculates the best guess geometry of a disk.

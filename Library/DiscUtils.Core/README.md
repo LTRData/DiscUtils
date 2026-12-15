@@ -23,6 +23,8 @@ dotnet add package LTRData.DiscUtils.Core
 
 Includes partition/volume discovery, Windows dynamic-volume mapping and file transport. Core does not contain the NTFS, FAT, ISO, VHD or other individual format implementations; reference those packages separately. Register Core for generic RAW disk and local-file transport access. Filesystem constructors generally expect a volume stream, not a whole partitioned disk.
 
+When opening a raw image with a known logical sector size, pass the geometry to `DiscUtils.Raw.Disk`, for example `Geometry.FromCapacity(stream.Length, 4096)` for a 4 KiB logical sector. DiscUtils can infer the size from a GPT header, but an MBR alone does not record it. Opening preserves the stream length. `Disk.Initialize` rounds the requested capacity up to a whole logical sector, using 512 bytes when the geometry is omitted.
+
 An implementation of `IFileSystemWithEnumerationOptions` built for an older target can load on a host with `EnumerationOptions`. The options overloads throw `NotSupportedException` unless the implementation supplies them. The original enumeration methods remain available.
 
 ## Block compression
