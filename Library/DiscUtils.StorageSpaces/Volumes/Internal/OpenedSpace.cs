@@ -2,9 +2,6 @@ using DiscUtils.Partitions;
 using DiscUtils.StorageSpaces.Enums;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.Streams;
-#if !NET8_0_OR_GREATER
-#endif
-
 
 namespace DiscUtils.StorageSpaces.Volumes.Internal;
 
@@ -35,17 +32,18 @@ internal sealed class OpenedSpace
         // which may instead be the dirty-region table; the write-back cache from the CacheLines child.
         var storage = pool.Pool;
         var children = storage.SpaceRecords.Where(s => s.Layout.ParentId == stream.Record.RecordId).ToList();
-        var hasJournalChild = children.Any(s => s.Layout.Usage is SpaceUsage.CacheLog or SpaceUsage.Journal);
+        var hasCacheLog = children.Any(s => s.Layout.Usage == SpaceUsage.CacheLog);
+        var hasLegacyLog = children.Any(s => s.Layout.Usage == SpaceUsage.Journal);
+        var hasDirtyRegions = children.Any(s => s.Layout.Usage == SpaceUsage.DirtyRegionTracking);
         var hasCacheChild = children.Any(s => s.Layout.Usage == SpaceUsage.CacheLines);
 
         JournalState = stream.Journal is { } journal ? journal.IsClean ? StorageSpaceOverlayState.Clean : StorageSpaceOverlayState.Dirty
-            : stream.DirtyRegions is not null ? StorageSpaceOverlayState.None
-            : hasJournalChild ? StorageSpaceOverlayState.NotLoaded
+            : hasCacheLog || (hasLegacyLog && stream.DirtyRegions is null) ? StorageSpaceOverlayState.NotLoaded
             : StorageSpaceOverlayState.None;
 
         DirtyRegionsState = stream.DirtyRegions is { } table
             ? table.IsEmpty ? StorageSpaceOverlayState.Clean : StorageSpaceOverlayState.Dirty
-            : StorageSpaceOverlayState.None;
+            : hasDirtyRegions ? StorageSpaceOverlayState.NotLoaded : StorageSpaceOverlayState.None;
 
         CacheState = stream.Cache is { } cache ? cache.IsClean ? StorageSpaceOverlayState.Clean : StorageSpaceOverlayState.Dirty
             : hasCacheChild ? StorageSpaceOverlayState.NotLoaded
@@ -70,6 +68,9 @@ internal sealed class OpenedSpace
 
     /// <summary>The space's resiliency.</summary>
     public ResiliencyType Resiliency => Record.Layout.ResiliencyType;
+
+    /// <summary>Bytes per stripe unit, after applying the default for an unspecified interleave.</summary>
+    public uint Interleave => _stream.Layout.Interleave;
 
     /// <summary>The provisioned size in bytes.</summary>
     public long Length { get; }
@@ -108,9 +109,8 @@ internal sealed class OpenedSpace
     public IReadOnlyList<TierRecord> Tiers { get; }
 
     /// <summary>
-    ///     The partitions of the partition table inside the space, each with its offset and length in the space; null when the space has
-    ///     none, or it cannot be read. Read the first time it is asked for (the volume factory's scan, or <see cref="StorageSpace.GetVolumeIdentities" />)
-    ///     and kept: the space is read-only, so its content does not change.
+    ///     The partitions inside the space, or null if no table was found. Cache only a completed probe.
+    ///     If a member read fails, the next request must be able to retry.
     /// </summary>
     public IReadOnlyList<(PartitionInfo Partition, long Offset, long Length)>? Partitions
     {
@@ -197,9 +197,10 @@ internal sealed class OpenedSpace
 
         var allocated = extents.Aggregate(0L, (sum, extent) => checked(sum + extent.Length));
 
-        // Logged writes and cached lines are applied over the home data, and may land in a slab without extents: report the whole space
-        // rather than a hole that does not read as zeros. (A clean cache can still hold lines, which Apply copies.)
-        if (stream.Journal is { IsClean: false } || stream.Cache is { LineCount: > 0 })
+        // Logged writes and even clean cached lines can supply data outside the home extents.
+        // Keep missing fixed slabs visible too, so sparse copies encounter any read error.
+        if (stream.Journal is { IsClean: false } || stream.Cache is { LineCount: > 0 }
+            || (space.Layout.ProvisioningType != ProvisioningType.Thin && allocated != stream.Length))
         {
             extents = stream.Length == 0 ? [] : [new StreamExtent(0, stream.Length)];
         }

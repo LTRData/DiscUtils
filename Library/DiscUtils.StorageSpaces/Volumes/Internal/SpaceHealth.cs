@@ -6,7 +6,6 @@ using LTRData.Extensions.Buffers;
 using LTRData.Extensions.Compatibility;
 #if !NET8_0_OR_GREATER
 using DiscUtils.StorageSpaces.Compat;
-
 #else
 using System.Numerics;
 #endif
@@ -19,8 +18,7 @@ namespace DiscUtils.StorageSpaces.Volumes.Internal;
 ///     its drive's regions.
 ///     <list type="bullet">
 ///         <item>
-///             A slab is allocated when any copy of any column has an extent there, readable or not; a slab without one is a thin hole and
-///             reads as zeros.
+///             A slab is allocated when any copy of any column has an extent there, readable or not; only a fully absent thin slab reads as zeros.
 ///         </item>
 ///         <item><see cref="LogicalVolumeStatus.Healthy" />: every copy of every allocated column of every slab is readable.</item>
 ///         <item>
@@ -62,7 +60,7 @@ internal static class SpaceHealth
             // one up to 128, which the masks cannot hold and the plan does not need.
             var parity = geometry.Resiliency == ResiliencyType.Parity;
             uint unreadable = 0;
-            uint holes = 0;
+            var missingColumn = false;
 
             for (uint column = 0; column < geometry.Columns; column++)
             {
@@ -95,24 +93,14 @@ internal static class SpaceHealth
                     }
                 }
 
-                if (!hasExtent)
-                {
-                    if (parity)
-                    {
-                        holes |= 1u << (int)column;
-                    }
-
-                    continue;
-                }
-
-                any = true;
-
-                if (copyWithoutExtent)
+                any |= hasExtent;
+                missingColumn |= !hasExtent;
+                if (hasExtent && copyWithoutExtent)
                 {
                     faults |= StorageSpaceCopyFaults.CopyWithoutExtent;
                 }
 
-                if (readable < geometry.Copies)
+                if (hasExtent && readable < geometry.Copies)
                 {
                     status = Worse(status, LogicalVolumeStatus.FailedRedundancy);
                 }
@@ -134,32 +122,45 @@ internal static class SpaceHealth
             }
 
             allocated.Add(slab);
+            if (missingColumn)
+            {
+                faults |= StorageSpaceCopyFaults.MissingAllocation;
+                status = Worse(status, LogicalVolumeStatus.FailedRedundancy);
+            }
 
             // Only parity rebuilds a column that has no readable copy.
-            if (anyUnreadable && !(parity && Recoverable(reconstructor, slab, unreadable, holes)))
+            if (anyUnreadable && !(parity && Recoverable(reconstructor, slab, unreadable)))
             {
                 status = LogicalVolumeStatus.Failed;
             }
         }
 
-        return (status, Merge(allocated, slabSize, length), faults);
+        var extents = Merge(allocated, slabSize, length);
+        // A completely missing fixed slab never appeared in CandidateSlabs. Check coverage without
+        // walking the unallocated address range of a potentially very large space.
+        if (layout.Space.Layout.ProvisioningType != ProvisioningType.Thin && length != 0
+            && (extents.Length != 1 || extents[0].Length != stream.Length))
+        {
+            faults |= StorageSpaceCopyFaults.MissingAllocation;
+            status = LogicalVolumeStatus.Failed;
+        }
+
+        return (status, extents, faults);
     }
 
     /// <summary>The worse of two statuses.</summary>
     public static LogicalVolumeStatus Worse(LogicalVolumeStatus a, LogicalVolumeStatus b) => (LogicalVolumeStatus)Math.Max((int)a, (int)b);
 
     /// <summary>
-    ///     Whether every unreadable data column of a parity slab can be rebuilt (<c>SpaceStream.ReadColumn</c> reconstructs only parity slabs;
-    ///     a column without any extent reads as zeros, but is missing as a reconstruction input, as in <c>TryReadColumn</c>).
+    ///     Whether every unreadable data column of a parity slab can be rebuilt (<c>SpaceStream.ReadColumn</c> reconstructs only parity slabs).
     /// </summary>
-    private static bool Recoverable(StripeReconstructor reconstructor, ulong slab, uint unreadable, uint holes)
+    private static bool Recoverable(StripeReconstructor reconstructor, ulong slab, uint unreadable)
     {
         if (!reconstructor.TryGetCode(slab, out var code))
         {
             return false;
         }
 
-        var missing = unreadable | holes;
         // The logical order of the physical columns repeats every N rows when parity rotates.
         ulong rows = code.Rotated ? code.Columns : 1u;
 
@@ -172,12 +173,13 @@ internal static class SpaceHealth
             {
                 var logical = code.LogicalColumn(row, physical);
 
-                if ((missing & (1u << (int)physical)) != 0)
+                if ((unreadable & (1u << (int)physical)) == 0)
                 {
-                    unavailable |= 1u << (int)logical;
+                    continue;
                 }
 
-                if ((unreadable & (1u << (int)physical)) != 0 && logical < code.DataColumns)
+                unavailable |= 1u << (int)logical;
+                if (logical < code.DataColumns)
                 {
                     needed |= 1u << (int)logical;
                 }

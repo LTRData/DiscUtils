@@ -4,9 +4,6 @@ using DiscUtils.StorageSpaces.Layout.Internal;
 using DiscUtils.StorageSpaces.Records;
 using LTRData.Extensions.Buffers;
 using LTRData.Extensions.Compatibility;
-#if !NET8_0_OR_GREATER
-using DiscUtils.StorageSpaces.Compat;
-#endif
 
 namespace DiscUtils.StorageSpaces.Layout;
 
@@ -148,6 +145,29 @@ internal sealed class SpaceMap
         {
             throw new InvalidDataException($"{owner} has a column count of {columns} (1 to {MaxColumns} are allowed).");
         }
+    }
+
+    /// <summary>Missing data is zero only when no column in the entire thin slab has an extent.</summary>
+    public bool IsThinHole(ulong slabStart)
+    {
+        if (Space.Layout.ProvisioningType != ProvisioningType.Thin)
+        {
+            return false;
+        }
+
+        var geometry = GeometryAt(slabStart);
+        for (uint column = 0; column < geometry.Columns; column++)
+        {
+            for (uint copy = 0; copy < geometry.Copies; copy++)
+            {
+                if (TryGetExtent(column, copy, slabStart, out _, out _))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>The geometry of the slab that starts at <paramref name="slabStart" />: its tier's when a tier region holds it.</summary>

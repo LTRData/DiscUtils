@@ -33,5 +33,8 @@ public enum StorageSpaceCopyFaults : uint
     ///     A column copy has no extent in a slab where another copy of the column has one. In a pool that lost a member while online, Windows
     ///     recorded the replacement under a copy number above the space's copy count, which is not read.
     /// </summary>
-    CopyWithoutExtent = 0x40
+    CopyWithoutExtent = 0x40,
+
+    /// <summary>A fixed slab or an entire column of an allocated slab has no extent.</summary>
+    MissingAllocation = 0x80
 }

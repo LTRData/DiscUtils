@@ -13,8 +13,6 @@ namespace DiscUtils.StorageSpaces.Records;
 /// </summary>
 internal sealed class SpaceRecord : DecodedRecord
 {
-    private const int LegacyUnitShift = 28;
-    private const ulong DefaultAllocationSize = 0x10000000;
     private const ulong LegacyParityWriteCacheSize = 0x2000000;
 
     private SpaceRecord(StoreRecord record, uint recordId, SpaceLayout layout) : base(record, recordId)
@@ -25,17 +23,35 @@ internal sealed class SpaceRecord : DecodedRecord
     /// <summary>The fields as this record's version stores them.</summary>
     public SpaceLayout Layout { get; }
 
-    /// <summary>The provisioned capacity in bytes: stored in 256 MiB units before version 11 (Windows' decoder shifts it by 28).</summary>
-    public static ulong ProvisionedCapacity(SpaceLayout space) => space switch
+    /// <summary>The display type for the disk and its whole-space volume.</summary>
+    public string TypeAsString => $"Storage Spaces {Layout.ResiliencyType} space";
+
+    /// <summary>Gets the capacity if a DiscUtils stream can represent it, including for a space that failed to open.</summary>
+    public static bool TryGetLength(SpaceLayout space, out long length)
     {
-        ISpaceLayoutV1To10 v => v.ProvisionedCapacity << LegacyUnitShift,
-        ISpaceLayoutSinceV11 v => v.ProvisionedCapacity
-    };
+        switch (space)
+        {
+            case ISpaceLayoutV1To10 legacy when legacy.ProvisionedCapacity <= long.MaxValue / PoolRecord.DefaultSlabSize:
+                length = (long)(legacy.ProvisionedCapacity * PoolRecord.DefaultSlabSize);
+                return true;
+            case ISpaceLayoutSinceV11 current when current.ProvisionedCapacity <= long.MaxValue:
+                length = (long)current.ProvisionedCapacity;
+                return true;
+            default:
+                length = 0;
+                return false;
+        }
+    }
+
+    /// <summary>The provisioned capacity in bytes, stored in 256 MiB units before version 11.</summary>
+    public static ulong ProvisionedCapacity(SpaceLayout space) => TryGetLength(space, out var length)
+        ? (ulong)length
+        : throw new InvalidDataException($"The capacity of space {space.Name} exceeds the supported stream length.");
 
     /// <summary>The bytes per column per slab: 256 MiB (Windows' default) in version 1.</summary>
     public static ulong AllocationSize(SpaceLayout space) => space switch
     {
-        SpaceLayoutV1 => DefaultAllocationSize,
+        SpaceLayoutV1 => PoolRecord.DefaultSlabSize,
         ISpaceLayoutSinceV2 v => v.AllocationSize
     };
 

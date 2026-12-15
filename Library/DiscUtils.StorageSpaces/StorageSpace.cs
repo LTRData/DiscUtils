@@ -16,7 +16,7 @@ public sealed class StorageSpace
         Resiliency = layout.ResiliencyType;
         Copies = layout.Copies;
         Columns = SpaceRecord.Columns(layout);
-        Interleave = layout.Interleave;
+        Interleave = space.Interleave;
         Provisioning = layout.ProvisioningType;
         RecordVersion = space.Record.Version;
         Tiers = space.Tiers.Select(t => new StorageSpaceTier(t)).ToArray();
@@ -96,13 +96,19 @@ public sealed class StorageSpace
     ///     Opens the space's content as a read-only disk with its own position. Dispose it when done; the pool and other disks opened from it
     ///     stay usable. Its geometry uses the pool's logical sector size, so a partition table inside the space is found.
     /// </summary>
+    /// <remarks>
+    ///     <see cref="VirtualDisk.Content" /> reports allocated logical slabs through <see cref="Streams.SparseStream.Extents" />.
+    ///     Unallocated thin slabs read as zeros. Pending journal writes or cached lines can supply data in those gaps,
+    ///     in which case the stream reports the whole disk. <see cref="AllocatedLength" /> still counts only home allocations.
+    ///     A missing fixed allocation or unreadable column is never a sparse hole.
+    /// </remarks>
     /// <returns>The space as a disk.</returns>
     public VirtualDisk OpenDisk() => SpaceVolumes.OpenDisk(_space);
 
     /// <summary>
-    ///     Gets the identities (<see cref="LogicalVolumeInfo.Identity" />) of the logical volumes a <see cref="VolumeManager" /> shows for this space:
-    ///     one per partition inside it, or one for the whole space. Reads the space's partition table the first time it is called (or the volume
-    ///     manager's scan of the same opening reads it, <see cref="StorageSpacesPool.ShareDiscovery" />), and keeps it.
+    ///     Gets the identities of the logical volumes a <see cref="VolumeManager" /> shows for this space.
+    ///     A successful partition probe is cached. An unreadable table gives a failed whole-space volume for this
+    ///     request and is probed again on the next call.
     /// </summary>
     /// <returns>The identities, in partition table order.</returns>
     public IReadOnlyList<string> GetVolumeIdentities() => SpaceVolumes.Map(_space).Select(v => v.Identity).ToArray();

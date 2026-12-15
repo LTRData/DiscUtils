@@ -75,7 +75,7 @@ internal static partial class SpacesTestSupport
         }
     }
 
-    private static byte[] RfcBytes(Guid guid)
+    internal static byte[] RfcBytes(Guid guid)
     {
         var bytes = guid.ToByteArray();
         Array.Reverse(bytes, 0, 4);

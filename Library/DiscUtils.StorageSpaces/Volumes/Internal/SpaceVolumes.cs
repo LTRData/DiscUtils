@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using DiscUtils.Partitions;
 using DiscUtils.Raw;
 using DiscUtils.StorageSpaces.Disks.Internal;
@@ -19,7 +18,7 @@ internal static class SpaceVolumes
     /// </summary>
     public static List<LogicalVolumeInfo> Map(OpenedSpace space)
     {
-        return Map(space.Partitions, space.Open, space.Length, space.Pool.Id, space.Id, space.Status, $"Storage Spaces {space.Resiliency} space");
+        return Map(() => space.Partitions, space.Open, space.Length, space.Pool.Id, space.Id, space.Status, space.Record.TypeAsString);
     }
 
     /// <summary>
@@ -27,18 +26,27 @@ internal static class SpaceVolumes
     ///     space (split out so the partition handling can be tested on synthetic content, which no Windows-made fixture has).
     /// </summary>
     internal static List<LogicalVolumeInfo> Map(Func<SparseStream> open, long spaceLength, int sectorSize, Guid poolId, Guid spaceId, LogicalVolumeStatus status, string wholeSpaceType) =>
-        Map(Partitions(open, spaceLength, sectorSize), open, spaceLength, poolId, spaceId, status, wholeSpaceType);
+        Map(() => Partitions(open, spaceLength, sectorSize), open, spaceLength, poolId, spaceId, status, wholeSpaceType);
 
-    /// <summary>The partitions inside an opened space (null when it has no partition table, or it cannot be read).</summary>
+    /// <summary>The partitions inside an opened space (null when it has no partition table).</summary>
     internal static List<(PartitionInfo Partition, long Offset, long Length)>? Partitions(OpenedSpace space) => Partitions(space.Open, space.Length, SectorSize(space));
 
-    private static List<(PartitionInfo Partition, long Offset, long Length)>? Partitions(Func<SparseStream> open, long spaceLength, int sectorSize) =>
-        TryGetPartitions(open, spaceLength, sectorSize, out var partitions) ? partitions : null;
-
-    private static List<LogicalVolumeInfo> Map(IReadOnlyList<(PartitionInfo Partition, long Offset, long Length)>? partitions, Func<SparseStream> open,
+    private static List<LogicalVolumeInfo> Map(Func<IReadOnlyList<(PartitionInfo Partition, long Offset, long Length)>?> probe, Func<SparseStream> open,
         long spaceLength, Guid poolId, Guid spaceId, LogicalVolumeStatus status, string wholeSpaceType)
     {
         var volumes = new List<LogicalVolumeInfo>();
+
+        IReadOnlyList<(PartitionInfo Partition, long Offset, long Length)>? partitions;
+        try
+        {
+            partitions = probe();
+        }
+        catch (Exception e) when (OpenedPool.IsDataError(e))
+        {
+            // Keep the whole disk available for recovery, but distinguish an unreadable table from no table.
+            status = LogicalVolumeStatus.Failed;
+            partitions = null;
+        }
 
         if (partitions is not null)
         {
@@ -65,42 +73,24 @@ internal static class SpaceVolumes
 
     private static Disk OpenDisk(SparseStream content, long length, int sectorSize) => new Disk(content, Ownership.Dispose, Geometry.FromCapacity(length, sectorSize));
 
-    /// <summary>
-    ///     The partitions inside a space, each inside the space; false when the space has no partition table, or it cannot be read (a failed
-    ///     space then maps whole, with its status).
-    /// </summary>
-    private static bool TryGetPartitions(Func<SparseStream> open, long spaceLength, int sectorSize, [NotNullWhen(true)] out List<(PartitionInfo, long, long)>? partitions)
+    private static List<(PartitionInfo, long, long)>? Partitions(Func<SparseStream> open, long spaceLength, int sectorSize)
     {
-        partitions = null;
-
-        try
+        using var disk = OpenDisk(open(), spaceLength, sectorSize);
+        if (disk.Partitions is not { } table)
         {
-            using var disk = OpenDisk(open(), spaceLength, sectorSize);
+            return null;
+        }
 
-            if (disk.Partitions is not { } table)
+        var partitions = new List<(PartitionInfo, long, long)>();
+        foreach (var partition in table.Partitions)
+        {
+            if (PartitionOffsets.TryGet(disk, table, partition, out var offset, out var length) && offset >= 0 && length > 0 && offset <= spaceLength - length)
             {
-                return false;
-            }
-
-            partitions = new List<(PartitionInfo, long, long)>();
-
-            foreach (var partition in table.Partitions)
-            {
-                if (!PartitionOffsets.TryGet(disk, table, partition, out var offset, out var length) || offset < 0 || length <= 0 || offset > spaceLength - length)
-                {
-                    continue;
-                }
-
                 partitions.Add((partition, offset, length));
             }
+        }
 
-            return true;
-        }
-        catch (Exception e) when (OpenedPool.IsDataError(e))
-        {
-            partitions = null;
-            return false;
-        }
+        return partitions;
     }
 
     private static int SectorSize(OpenedSpace space)

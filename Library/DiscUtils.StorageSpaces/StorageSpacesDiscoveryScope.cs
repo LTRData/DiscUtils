@@ -9,7 +9,8 @@ namespace DiscUtils.StorageSpaces;
 /// <remarks>
 ///     <para>
 ///         While the scope is open, <see cref="StorageSpacesPool.Discover" />, <see cref="StorageSpacesPool.OpenAll" /> and the Storage Spaces
-///         scan of a <see cref="VolumeManager" /> (<see cref="VolumeManager.GetLogicalVolumes" />), when given exactly the scope's disk objects in
+///         scans of a <see cref="VolumeManager" /> (<see cref="VolumeManager.GetLogicalDisks" /> and
+///         <see cref="VolumeManager.GetLogicalVolumes" />), when given exactly the scope's disk objects in
 ///         the same order, use one opening of the pools: the first of them opens the pools, the others reuse what it found. Any other set of
 ///         disks opens its pools as without the scope.
 ///     </para>

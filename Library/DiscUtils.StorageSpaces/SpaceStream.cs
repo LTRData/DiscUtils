@@ -5,9 +5,7 @@ using DiscUtils.StorageSpaces.Layout.Internal;
 using DiscUtils.StorageSpaces.Overlays;
 using DiscUtils.StorageSpaces.Records;
 using DiscUtils.StorageSpaces.Store;
-#if !NET8_0_OR_GREATER
 using DiscUtils.Streams;
-#endif
 
 namespace DiscUtils.StorageSpaces;
 
@@ -37,10 +35,11 @@ internal sealed class SpaceStream : Stream
         _logger = logger;
         _onlyCopy = onlyCopy;
         Record = space;
+        Length = (long)SpaceRecord.ProvisionedCapacity(space.Layout);
         Config = config;
         Layout = new SpaceMap(space, pool.Pool, pool.Extents, pool.Tiers);
         _reconstructor = new StripeReconstructor(Layout, pool.Pool.Layout.LogicalSectorSize);
-        _readColumn = (slab, column, offset, destination) => TryReadColumn(column, slab, offset, destination, out _);
+        _readColumn = (slab, column, offset, destination) => TryReadColumn(column, slab, offset, destination, out _, out _);
 
         if (config is not null)
         {
@@ -92,7 +91,7 @@ internal sealed class SpaceStream : Stream
     public override bool CanWrite => false;
 
     /// <inheritdoc />
-    public override long Length => (long)SpaceRecord.ProvisionedCapacity(Record.Layout);
+    public override long Length { get; }
 
     /// <inheritdoc />
     public override long Position
@@ -132,12 +131,12 @@ internal sealed class SpaceStream : Stream
 
     private void ReadColumn(uint column, ulong slabStart, ulong columnOffset, Span<byte> piece)
     {
-        if (TryReadColumn(column, slabStart, columnOffset, piece, out var hole))
+        if (TryReadColumn(column, slabStart, columnOffset, piece, out var hasExtent, out var error))
         {
             return;
         }
 
-        if (hole)
+        if (!hasExtent && Layout.IsThinHole(slabStart))
         {
             piece.Clear();
             return;
@@ -150,17 +149,18 @@ internal sealed class SpaceStream : Stream
             return;
         }
 
-        throw new IOException($"Space {Record.Layout.Name}: no readable copy of column {column} at slab {slabStart}.");
+        throw new IOException($"Space {Record.Layout.Name}: no readable copy of column {column} at slab {slabStart}.", error);
     }
 
     /// <summary>
-    ///     Reads a physical column of a slab from its first readable copy. False when no copy is readable; <paramref name="hole" /> then says
-    ///     whether no copy has an extent at all (a thin-provisioning hole, which reads as zeros).
+    ///     Reads a physical column from its first usable copy. Missing records and failed I/O are both unavailable to the parity planner.
+    ///     The caller must distinguish a wholly unallocated thin slab from a missing column of an allocated slab.
     /// </summary>
-    private bool TryReadColumn(uint column, ulong slabStart, ulong columnOffset, Span<byte> piece, out bool hole)
+    private bool TryReadColumn(uint column, ulong slabStart, ulong columnOffset, Span<byte> piece, out bool hasExtent, out IOException? error)
     {
         var copies = Layout.GeometryAt(slabStart).Copies;
-        var holes = 0;
+        hasExtent = false;
+        error = null;
 
         // Windows' readability test of a copy, without in-flight state: the copy is Active (no COLUMN record), its extent is not stale and its drive is
         // present. The first such copy is read.
@@ -168,10 +168,10 @@ internal sealed class SpaceStream : Stream
         {
             if (!Layout.TryGetExtent(column, copy, slabStart, out var extent, out var offsetInExtent))
             {
-                holes++;
                 continue;
             }
 
+            hasExtent = true;
             if (!IsCopyReadable(extent, column, copy, slabStart, out var drive))
             {
                 continue;
@@ -181,16 +181,21 @@ internal sealed class SpaceStream : Stream
             // one region into the next.
             var dataOffset = checked((extent.Layout.PhysicalOffset * Layout.ExtentUnit) + offsetInExtent + columnOffset);
 
-            if (!TryReadDataArea(drive, dataOffset, piece))
+            try
             {
-                continue;
+                if (TryReadDataArea(drive, dataOffset, piece))
+                {
+                    return true;
+                }
             }
-
-            hole = false;
-            return true;
+            catch (IOException e)
+            {
+                // A short read or media error affects this copy for this request only. Retry the entire
+                // piece on the next copy so a partial read can never leak into a successful result.
+                error = e;
+            }
         }
 
-        hole = holes == copies;
         return false;
     }
 
