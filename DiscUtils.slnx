@@ -40,6 +40,7 @@
     <Project Path="Library/DiscUtils.Registry/DiscUtils.Registry.csproj" />
     <Project Path="Library/DiscUtils.Sdi/DiscUtils.Sdi.csproj" />
     <Project Path="Library/DiscUtils.SquashFs/DiscUtils.SquashFs.csproj" />
+    <Project Path="Library/DiscUtils.StorageSpaces/DiscUtils.StorageSpaces.csproj" />
     <Project Path="Library/DiscUtils.Streams/DiscUtils.Streams.csproj" />
     <Project Path="Library/DiscUtils.Swap/DiscUtils.Swap.csproj" />
     <Project Path="Library/DiscUtils.Transports/DiscUtils.Transports.csproj" />

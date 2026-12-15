@@ -8,6 +8,7 @@ public static class SetupHelper
         Core.Formats.Register();
         Dmg.Formats.Register();
         Lvm.Formats.Register();
+        StorageSpaces.Formats.Register();
         Vhd.Formats.Register();
         Vhdx.Formats.Register();
         Vmdk.Formats.Register();

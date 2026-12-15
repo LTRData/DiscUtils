@@ -28,5 +28,6 @@ public static class SetupHelper
         Xfs.Formats.Register();
         Xva.Formats.Register();
         Lvm.Formats.Register();
+        StorageSpaces.Formats.Register();
     }
 }

@@ -45,6 +45,8 @@ internal static class CliRunner
             config.AddCommand<ExtractCommand>("extract").WithData(cli).WithExample("extract", @"D:\images\disk.vhdx", "Users", @"C:\recovered");
             config.AddCommand<ValidateCommand>("validate").WithData(cli);
             config.AddCommand<LogCommand>("log").WithData(cli);
+            config.AddCommand<BrowseCommand>("browse").WithData(cli)
+                  .WithExample("browse", @"D:\images\pool.d0.vhdx", "--disk", @"D:\images\pool.d1.vhdx", "--disk", @"D:\images\pool.d2.vhdx");
         });
 
         try

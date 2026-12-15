@@ -225,6 +225,14 @@ internal static class Details
         table.AddColumn(new TableColumn("Offset").RightAligned()).AddColumn(new TableColumn("Size").RightAligned())
              .AddColumn("Type").AddColumn("File system").AddColumn("Identity");
 
+        // The space column only when a volume is on a Storage Spaces space.
+        var showSpace = volumes.Any(v => v.Space is not null);
+
+        if (showSpace)
+        {
+            table.AddColumn("Space");
+        }
+
         if (title is not null)
         {
             table.Title($"[bold]{Markup.Escape(title)}[/]");
@@ -240,14 +248,21 @@ internal static class Details
                 cells.Add(new Text(volume.Disk ?? string.Empty));
             }
 
-            table.AddRow([
-                .. cells,
+            cells.AddRange(
+            [
                 new Text(Size(volume.Start)),
                 new Text(Size(volume.Length)),
                 new Text(volume.Type),
                 volume.FileSystem is null ? new Markup("[grey]none detected[/]") : new Markup($"[green]{Markup.Escape(volume.FileSystem)}[/]"),
                 new Markup($"[grey]{Markup.Escape(volume.Identity)}[/]")
             ]);
+
+            if (showSpace)
+            {
+                cells.Add(new Text(volume.Space ?? string.Empty));
+            }
+
+            table.AddRow(cells);
         }
 
         return table;

@@ -21,7 +21,7 @@ DiscUtils is organized into focused packages so applications can reference the s
 | Package | Purpose |
 | --- | --- |
 | [LTRData.DiscUtils](Library/DiscUtils/README.md) | Broad library meta-package covering disk images, filesystems, protocols and related storage formats |
-| [LTRData.DiscUtils.Containers](Library/DiscUtils.Containers/README.md) | Disk/image container packages and Linux volume mapping |
+| [LTRData.DiscUtils.Containers](Library/DiscUtils.Containers/README.md) | Disk/image container packages, Linux and Windows Storage Spaces volume mapping |
 | [LTRData.DiscUtils.FileSystems](Library/DiscUtils.FileSystems/README.md) | Filesystem implementations, including ISO/UDF through OpticalDisk |
 | [LTRData.DiscUtils.Transports](Library/DiscUtils.Transports/README.md) | iSCSI, NFS, local-file transport and optical-disc detection |
 | [LTRData.DiscUtils.Core](Library/DiscUtils.Core/README.md) | Common disk/filesystem abstractions, RAW disks, partitioning, volumes and discovery infrastructure |
@@ -100,6 +100,7 @@ For this table, Modify means partition/volume **metadata** management. Mapped co
 | [Linux LVM](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Linear segments, read-only multi-stripe, RAID0 and synchronized RAID1 with all members present |
 | [Linux MD RAID](Library/DiscUtils.Lvm/README.md) | Yes | No | No | Current discovery is limited to RAID 1 partition members; not an array-management tool |
 | [Linux swap](Library/DiscUtils.Swap/README.md) | Header | No | No | Signature and header metadata inspection, not an ordinary file/directory filesystem |
+| [Windows Storage Spaces](Library/DiscUtils.StorageSpaces/README.md) | Yes (experimental) | No | No | Simple, mirror, single and dual parity spaces, thin provisioning and tiers from Windows Server 2012 pools onward. Discover whole disks with `GetLogicalDisks()` or their volumes with `GetLogicalVolumes()`. |
 
 Core also includes Windows dynamic-volume discovery and stream mapping for supported layouts. For providers that assemble entire disks, [`VolumeManager.GetLogicalDisks()`](Library/DiscUtils.Core/README.md#reconstructed-disks) exposes those disks independently of volume discovery. Existing volume-only providers contribute no disks.
 
@@ -145,7 +146,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 | [VolInfo](Utilities/VolInfo) | Inspect physical and logical volumes, including type and health | Supply all members of a multi-disk volume together |
 | [FileExtract](Utilities/FileExtract) | Extract files from supported disk/filesystem images | Depends on the selected format and transport |
 | [ISOCreate](Utilities/ISOCreate) | Build an ISO or UDF image from source files | ISO 9660 by default; `-udf` selects UDF 2.01 |
-| [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image interactively | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
+| [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image or a disk set interactively; shows Storage Spaces pools and their spaces | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
 
 `DiskDump` and `VolInfo` select the disk format from the filename by default. To force a type for all inputs, use a registered identifier such as `-dt RAW` or `-dt Optical`. Run `-help` for the available identifiers. Both tools return a nonzero exit code for an unknown type, a disk that failed to open or a failed logical volume. Missing space information alone does not prevent file listings.
 

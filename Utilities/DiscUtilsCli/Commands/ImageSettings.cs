@@ -19,7 +19,8 @@ internal class ImageSettings : CommandSettings
     public string[] Disks { get; init; } = [];
 
     [CommandOption("--volume <n>")]
-    [Description("Index of the volume to open, as 'info' lists them (default: the first volume with a file system)")]
+    [Description(
+        "Index of the volume to open, as 'info' lists them (default: the first volume with a file system). The partitions of every disk come first, in disk order, then the volumes built from several partitions (dynamic disks, LVM, Storage Spaces spaces); the partitions a pool or dynamic disk group is made of are not numbered")]
     public int? Volume { get; init; }
 
     [CommandOption("--no-verify")]
@@ -42,24 +43,25 @@ internal class ImageSettings : CommandSettings
             return ValidationResult.Error("--volume takes a number from 0.");
         }
 
-        if (Disks.Length == 0)
-        {
-            return ValidationResult.Success();
-        }
+        return Disks.Length == 0 ? ValidationResult.Success() : ValidateDisks(Image, Disks);
+    }
 
-        if (ImageCommand<ImageSettings>.HasWildcard(Image))
+    /// <summary>The checks of <c>--disk</c>: not with a wildcard image, no pattern, and no disk given twice.</summary>
+    internal static ValidationResult ValidateDisks(string image, IReadOnlyList<string> disks)
+    {
+        if (ImageCommand<ImageSettings>.HasWildcard(image))
         {
             return ValidationResult.Error("--disk cannot be used with a wildcard image: give every disk of the set by name.");
         }
 
-        if (Disks.FirstOrDefault(ImageCommand<ImageSettings>.HasWildcard) is { } pattern)
+        if (disks.FirstOrDefault(ImageCommand<ImageSettings>.HasWildcard) is { } pattern)
         {
             return ValidationResult.Error($"--disk takes one disk, not a pattern: '{pattern}'.");
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var path in DiskPaths(Image))
+        foreach (var path in (IEnumerable<string>)[image, .. disks])
         {
             if (!seen.Add(FullPath(path)))
             {
@@ -71,7 +73,7 @@ internal class ImageSettings : CommandSettings
     }
 
     /// <summary>A path to compare: a file's full path; a device path, a URI or a path that does not parse is compared as given.</summary>
-    private static string FullPath(string path)
+    internal static string FullPath(string path)
     {
         if (DeviceDisk.IsDevicePath(path) || Uri.TryCreate(path, UriKind.Absolute, out var uri) && !uri.IsFile)
         {

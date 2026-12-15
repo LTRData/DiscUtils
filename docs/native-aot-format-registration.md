@@ -121,7 +121,9 @@ or register the instance directly. Register providers before querying a manager.
   create a new, caller-owned `VirtualDisk` of the advertised capacity each time.
   It must preserve access restrictions and leave the borrowed members open.
   A degraded disk is usable. A failed disk can carry diagnostics without an opener.
-  See the [Core example](../Library/DiscUtils.Core/README.md#reconstructed-disks).
+  See the [Core example](../Library/DiscUtils.Core/README.md#reconstructed-disks) and the
+  [Storage Spaces factory](../Library/DiscUtils.StorageSpaces/Volumes/StorageSpacesVolumeFactory.cs),
+  which uses the same member snapshot for disk and volume discovery.
 
 ## Optional generation in a private library
 
@@ -215,7 +217,7 @@ Run the published executable twice, in separate processes:
 
 Both paths check that VHD is absent before setup. The direct path registers VHD
 twice and verifies that **only VHD** was registered, then explicitly registers Core,
-FAT and LVM. The helper path calls `SetupContainers()` twice and uses its VHD/Core
+FAT, LVM and Storage Spaces. The helper path calls `SetupContainers()` twice and uses its VHD/Core
 registrations, with a separate FAT registration for the file-system check. Both
 exercise VHD type/extension lookup and create/open, image-builder lookup, FAT
 detection/open, partition/volume discovery, an explicitly registered logical disk

@@ -3,7 +3,8 @@ using System.Globalization;
 
 namespace DiscUtilsCli.Commands;
 
-[Description("Show the volumes of an image and the details of the file system opened; with --detail also the disks, partitions and physical volumes")]
+[Description(
+    "Show the volumes of an image and the details of the file system opened, and any Storage Spaces pools of the disks; with --detail also the disks, partitions and physical volumes, and each pool's drives and space layouts")]
 internal sealed class InfoCommand : ImageCommand<InfoSettings>
 {
     /// <summary>
@@ -91,10 +92,10 @@ internal sealed class InfoCommand : ImageCommand<InfoSettings>
         {
             foreach (var volume in volumes)
             {
-                cli.Output.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0} {1,-4} {2}offset {3,14} size {4,14}  {5,-24} {6}{7}",
+                cli.Output.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0} {1,-4} {2}offset {3,14} size {4,14}  {5,-24} {6}{7}{8}",
                     volume.Index == current ? "*" : " ", volume.Index == OpenedImage.WholeDisk ? "disk" : volume.Index.ToString(CultureInfo.InvariantCulture),
                     volume.Disk is null ? string.Empty : $"disk {volume.Disk,-6} ", volume.Start, volume.Length, volume.Type, volume.FileSystem ?? "(no file system detected)",
-                    $"  {volume.Identity}"));
+                    $"  {volume.Identity}", volume.Space is null ? string.Empty : $"  {volume.Space}"));
             }
 
             cli.Output.WriteLine();
@@ -103,5 +104,8 @@ internal sealed class InfoCommand : ImageCommand<InfoSettings>
         {
             cli.Render(terminal => terminal.Write(Details.VolumeTable(volumes, current)));
         }
+
+        // Storage Spaces pools, opened or not (a pool that does not open gives no volume, so its reason is shown here).
+        PoolDetails.Write(cli, disks, volumes, settings.Detail);
     }
 }

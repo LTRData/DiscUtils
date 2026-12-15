@@ -1,6 +1,6 @@
 # LTRData.DiscUtils.Containers
 
-DiscUtils meta-package for disk and image containers, with Linux volume mapping and related image readers.
+DiscUtils meta-package for disk and image containers, with Linux and Windows Storage Spaces volume mapping and related image readers.
 
 Part of the [LTRData DiscUtils fork](https://github.com/LTRData/DiscUtils). Package IDs use `LTRData.DiscUtils`; C# namespaces remain `DiscUtils`.
 
@@ -20,6 +20,7 @@ Direct package dependencies are listed below; their own dependencies are restore
 | [LTRData.DiscUtils.Dmg](https://www.nuget.org/packages/LTRData.DiscUtils.Dmg) | .NET support for reading Apple DMG/UDIF disk images and decompressing supported image data. |
 | [LTRData.DiscUtils.Iso9660](https://www.nuget.org/packages/LTRData.DiscUtils.Iso9660) | Managed .NET support for reading ISO 9660 optical-disc filesystems and building ISO images with Joliet and boot-image support. |
 | [LTRData.DiscUtils.Lvm](https://www.nuget.org/packages/LTRData.DiscUtils.Lvm) | Managed .NET discovery and stream mapping for supported Linux LVM logical volumes and Linux MD RAID 1 members. |
+| [LTRData.DiscUtils.StorageSpaces](https://www.nuget.org/packages/LTRData.DiscUtils.StorageSpaces) | Managed .NET support for reading Windows Storage Spaces pools (experimental, read-only). |
 | [LTRData.DiscUtils.Vhd](https://www.nuget.org/packages/LTRData.DiscUtils.Vhd) | Managed .NET support for reading, creating and modifying fixed, dynamic and differencing Microsoft VHD virtual disk images. |
 | [LTRData.DiscUtils.Vhdx](https://www.nuget.org/packages/LTRData.DiscUtils.Vhdx) | Managed .NET support for reading, creating and modifying fixed, dynamic and differencing Microsoft VHDX virtual disk images. |
 | [LTRData.DiscUtils.Vmdk](https://www.nuget.org/packages/LTRData.DiscUtils.Vmdk) | Managed .NET support for reading, creating and modifying supported VMware VMDK layouts, including differencing disk chains. |
@@ -34,7 +35,7 @@ Direct package dependencies are listed below; their own dependencies are restore
 DiscUtils.Containers.SetupHelper.SetupContainers();
 ```
 
-This helper explicitly registers providers from: `Core`, `Dmg`, `Lvm`, `Vhd`, `Vhdx`, `Vmdk`, `Vdi`, `Xva`. It is safe to repeat and supports trimming and Native AOT registration. Referencing the package alone does not register providers.
+This helper explicitly registers providers from: `Core`, `Dmg`, `Lvm`, `StorageSpaces`, `Vhd`, `Vhdx`, `Vmdk`, `Vdi`, `Xva`. It is safe to repeat and supports trimming and Native AOT registration. Referencing the package alone does not register providers.
 
 Package dependencies and registration scope are distinct. WIM has no discovery provider and is used through its direct APIs.
 

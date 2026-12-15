@@ -57,6 +57,7 @@ using System.Runtime.InteropServices;
 [assembly: InternalsVisibleTo("DiscUtils.ReFs")]
 [assembly: InternalsVisibleTo("DiscUtils.Sdi")]
 [assembly: InternalsVisibleTo("DiscUtils.SquashFs")]
+[assembly: InternalsVisibleTo("DiscUtils.StorageSpaces")]
 [assembly: InternalsVisibleTo("DiscUtils.Streams")]
 [assembly: InternalsVisibleTo("DiscUtils.Swap")]
 [assembly: InternalsVisibleTo("DiscUtils.Transports")]

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Managed .NET support for reading Windows Storage Spaces pools (experimental, read-only).</Description>
+    <PackageTags>DiscUtils;Storage Spaces;StorageSpaces;Pool;RAID</PackageTags>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The reader computes offsets and sizes from untrusted on-disk values and relies on overflow throwing instead of wrapping. -->
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LibraryTests" />
+  </ItemGroup>
+
+  <!-- TensorPrimitives XORs parity packets. The package has no .NET 8 or 9 build; there ParityMath uses its own XOR. -->
+  <ItemGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net10.0'))">
+    <PackageReference Include="System.Numerics.Tensors" Version="*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DiscUtils.Core\DiscUtils.Core.csproj" />
+  </ItemGroup>
+
+</Project>
