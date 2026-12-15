@@ -106,6 +106,11 @@ public sealed class Disk : VirtualDisk
     }
 
     /// <summary>
+    /// Gets the logical sector size, in bytes, from the supplied or detected geometry.
+    /// </summary>
+    public override int BlockSize => _file.Geometry.BytesPerSector;
+
+    /// <summary>
     /// Gets a value indicating whether the layer data is opened for writing.
     /// </summary>
     public override bool CanWrite => _file.CanWrite;
@@ -151,7 +156,7 @@ public sealed class Disk : VirtualDisk
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The requested capacity in bytes, rounded up to a multiple of 512.</param>
     /// <returns>An object that accesses the stream as a disk.</returns>
     public static Disk Initialize(Stream stream, Ownership ownsStream, long capacity)
     {
@@ -163,8 +168,8 @@ public sealed class Disk : VirtualDisk
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
-    /// <param name="geometry">The desired geometry of the new disk, or <c>null</c> for default.</param>
+    /// <param name="capacity">The requested capacity in bytes, rounded up to a whole logical sector.</param>
+    /// <param name="geometry">The geometry of the new disk. A null or default geometry uses 512-byte sectors.</param>
     /// <returns>An object that accesses the stream as a disk.</returns>
     public static Disk Initialize(Stream stream, Ownership ownsStream, long capacity, Geometry? geometry)
     {
