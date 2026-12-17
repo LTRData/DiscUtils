@@ -80,6 +80,11 @@ public static class Program
             return 0;
         }
 
+        if (args.Length >= 4 && args[0] == Corpus.Ext4HoleProbe.Switch)
+        {
+            return Corpus.Ext4HoleProbe.Run(args);
+        }
+
         if (args.Length != 3
             || args[0] != ScenarioSwitch
             || FindGroup(args[1]) is not { } group

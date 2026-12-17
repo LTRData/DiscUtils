@@ -1,0 +1,421 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using DiscUtils;
+using LibraryTests.Dataset;
+using Row = System.Collections.Generic.Dictionary<string, object?>;
+
+namespace LibraryTests.Corpus;
+
+/// <summary>Consume the parent-first reference walk one record at a time. Only a complete listing
+/// on both sides can establish absence. Never descend into an unexpected or unresolved subtree.</summary>
+internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture)
+{
+    private const int MaxDepth = 64;
+    private const int MaxEntries = 1_000_000;
+    private readonly Dictionary<string, HashSet<string>> _listings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _directories = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+
+    private static object? Get(Row? row, string key) => row != null && row.TryGetValue(key, out var value) ? value : null;
+
+    internal void Walk(TextReader reader, string? label, bool mounted)
+    {
+        if (label != null)
+        {
+            report.Field("volume").Available++;
+            if (mounted && session.Run("/", "volume", f => f.VolumeLabel, out var actual))
+            {
+                report.Compare("volume", "/", actual == label, $"label '{actual}', view says '{label}'");
+                report.FinishEntry("/");
+            }
+        }
+
+        while (reader.ReadLine() is { } line)
+        {
+            var entry = (Row)MiniJson.Parse(line)!;
+            var path = DatasetManifest.Str(entry, "path") ?? throw new InvalidDataException("Missing path");
+            var type = DatasetManifest.Str(entry, "type") ?? throw new InvalidDataException("Missing type");
+            if (!path.StartsWith("/", StringComparison.Ordinal) || (report.Entries == 0 && path != "/"))
+            {
+                throw new InvalidDataException($"Invalid path or missing root at {path}");
+            }
+
+            report.Entries++;
+            var errors = Get(entry, "errors") as Row;
+            Account(entry, path, type, errors);
+            if (!_seen.Add(path))
+            {
+                report.Fail("duplicate-view", path, $"record {report.Entries}, object {Get(entry, "object")}");
+                continue;
+            }
+
+            var parent = Parent(path);
+            if (!_seen.Contains(parent))
+            {
+                throw new InvalidDataException($"Missing or out-of-order parent for {path}");
+            }
+
+            if (!mounted || (path != "/" && !_listings.ContainsKey(parent)))
+            {
+                report.Blocked++;
+                report.Note("blocked", path, mounted ? parent : "mount");
+                continue;
+            }
+
+            if (path == "/" || report.CompareAttempt("presence", path, _listings[parent].Remove(path), type, "missing"))
+            {
+                Check(entry, path, type, errors);
+            }
+
+            report.FinishEntry(path);
+        }
+
+        if (report.Entries == 0)
+        {
+            report.Fail("view", "/", "Listed volume has no root");
+        }
+
+        foreach (var listing in _listings.Values)
+        {
+            foreach (var extra in listing)
+            {
+                report.Fail("extra", extra, "listed by reader only");
+            }
+        }
+    }
+
+    private static string Parent(string path) => path.Substring(0, Math.Max(1, path.LastIndexOf('/')));
+
+    private void Account(Row entry, string path, string type, Row? errors)
+    {
+        void Available(string key, string? field = null, bool unsupported = false)
+        {
+            if (Get(entry, key) == null) { return; }
+            report.Field(field ?? key).Available++;
+            if (unsupported) { report.Unsupported(key); }
+        }
+
+        if (path != "/") { report.Field("presence").Available++; }
+        if (Get(errors, "lstat") == null) { report.Field("type").Available++; }
+        if (type == "dir" && Get(errors, "readdir") == null) { report.Field("readdir").Available++; }
+        Available("mode_octal", "mode");
+        Available("owner");
+        Available("nlink");
+        Available("ext4:rdev", "rdev");
+        Available("atime");
+        Available("mtime");
+        Available("btime");
+        Available("ctime", unsupported: true);
+        Available("target", unsupported: true);
+        Available("xattrs", unsupported: true);
+        Available("name_raw", unsupported: true);
+        if (type == "file")
+        {
+            Available("size", "length");
+            var content = Get(entry, "content") as Row;
+            if (Get(content, "sha256") != null) { report.Field("content").Available++; }
+            if (Get(content, "holes") is List<object?> { Count: > 0 })
+            {
+                report.Field("hole-sample").Available++;
+                report.Unsupported("hole-map");
+            }
+        }
+
+        if (errors == null) { return; }
+        foreach (var error in errors)
+        {
+            report.Note("reference-error", path, $"{error.Key} {error.Value}");
+            report.Field("error." + error.Key).Available++;
+            if (error.Key is not ("open" or "read" or "lstat" or "readdir"))
+            {
+                report.Unsupported("error." + error.Key);
+            }
+        }
+    }
+
+    private void Check(Row entry, string path, string type, Row? errors)
+    {
+        // The public Unix lookup resolves the final link. Its referent cannot establish lstat metadata.
+        if (type == "symlink" || Get(entry, "name_raw") != null || path.IndexOf('\\') >= 0)
+        {
+            report.Note("unobserved", path, type == "symlink" ? "no lstat" : "raw name");
+            return;
+        }
+
+        if (path.Count(c => c == '/') > MaxDepth)
+        {
+            report.Fail("limit", path, $"depth exceeds {MaxDepth}");
+            return;
+        }
+
+        var name = path.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+        var lstat = Get(errors, "lstat") as string;
+        var readdir = Get(errors, "readdir") as string;
+        var found = session.Run(path, "lstat", f => Lookup(f, name), out var result, lstat);
+        if (readdir != null) { List(path, name, readdir); }
+        if (!found || !report.Compare("type", path, result.Type == type, $"{result.Type}, view says {type}"))
+        {
+            return;
+        }
+
+        if (result.Info != null) { Metadata(path, entry, result.Info); }
+        Time(path, entry, "mtime", f => f.GetLastWriteTimeUtc(name));
+        Time(path, entry, "atime", f => f.GetLastAccessTimeUtc(name));
+        Time(path, entry, "btime", f => f.GetCreationTimeUtc(name));
+
+        if (type == "file")
+        {
+            FileData(path, name, entry, errors);
+        }
+        else if (type == "dir" && readdir == null)
+        {
+            if (result.Info is { Inode: > 0 } info)
+            {
+                for (var ancestor = path; ancestor != "/";)
+                {
+                    ancestor = Parent(ancestor);
+                    if (_directories.TryGetValue(ancestor, out var inode) && inode == info.Inode)
+                    {
+                        report.Fail("cycle", path, $"directory inode {inode} already at {ancestor}");
+                        return;
+                    }
+                }
+
+                _directories.Add(path, info.Inode);
+            }
+
+            List(path, name, null);
+        }
+    }
+
+    private void List(string path, string name, string? errno)
+    {
+        if (!session.Run(path, "readdir", f => f.GetFileSystemEntries(name).Take(MaxEntries + 1).ToList(), out var entries, errno))
+        {
+            return;
+        }
+
+        if (entries.Count > MaxEntries)
+        {
+            report.Fail("limit", path, $"listing exceeds {MaxEntries}");
+            return;
+        }
+
+        report.Compare("readdir", path, true, string.Empty);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in entries)
+        {
+            var child = "/" + item.TrimStart('\\', '/').Replace('\\', '/');
+            if (child == path || child.EndsWith("/.", StringComparison.Ordinal) || child.EndsWith("/..", StringComparison.Ordinal)
+                || Parent(child) != path || child.EndsWith("/", StringComparison.Ordinal))
+            {
+                report.Fail("invalid-name", path, item);
+            }
+            else if (!names.Add(child))
+            {
+                report.Fail("duplicate-reader", child, "repeated listing");
+            }
+        }
+
+        _listings.Add(path, names);
+    }
+
+    private static (string Type, UnixFileSystemInfo? Info) Lookup(DiscFileSystem fs, string name)
+    {
+        if (fs is not IUnixFileSystem unix)
+        {
+            return ((fs.GetAttributes(name) & FileAttributes.Directory) != 0 ? "dir" : "file", null);
+        }
+
+        var info = unix.GetUnixFileInfo(name);
+        return (info.FileType switch
+        {
+            UnixFileType.Regular => "file",
+            UnixFileType.Directory => "dir",
+            UnixFileType.Link => "symlink",
+            UnixFileType.Character => "chardev",
+            UnixFileType.Block => "blockdev",
+            UnixFileType.Fifo => "fifo",
+            UnixFileType.Socket => "socket",
+            var other => other.ToString()
+        }, info);
+    }
+
+    private void Metadata(string path, Row entry, UnixFileSystemInfo info)
+    {
+        if (Get(entry, "mode_octal") is string text)
+        {
+            var expected = Convert.ToInt32(text, 8) & 0xfff;
+            var actual = (int)info.Permissions & 0xfff;
+            report.CompareAttempt("mode", path, expected == actual, $"view {text}, read {Convert.ToString(actual, 8)}");
+        }
+
+        if (Get(entry, "owner") is Row owner && Number(Get(owner, "uid")) is { } uid && Number(Get(owner, "gid")) is { } gid)
+        {
+            report.CompareAttempt("owner", path, uid == (uint)info.UserId && gid == (uint)info.GroupId,
+                $"view {uid}:{gid}, read {(uint)info.UserId}:{(uint)info.GroupId}");
+        }
+
+        if (Number(Get(entry, "nlink")) is { } nlink)
+        {
+            report.CompareAttempt("nlink", path, nlink == info.LinkCount, $"view {nlink}, read {info.LinkCount}");
+        }
+
+        if (Get(entry, "ext4:rdev") is List<object?> { Count: 2 } dev && Number(dev[0]) is { } major && Number(dev[1]) is { } minor)
+        {
+            // Linux new_decode_dev on the raw i_block value returned by the reader.
+            var raw = (uint)info.DeviceId;
+            var readMajor = (raw & 0xfff00) >> 8;
+            var readMinor = (raw & 0xff) | ((raw >> 12) & 0xfff00);
+            report.CompareAttempt("rdev", path, readMajor == major && readMinor == minor, $"view {major}:{minor}, read {readMajor}:{readMinor}");
+        }
+    }
+
+    private void Time(string path, Row entry, string field, Func<DiscFileSystem, DateTime> read)
+    {
+        if (Get(entry, field) is not string iso) { return; }
+        // Keep the original whole-second comparison. Birth time and inode change time are distinct.
+        var dot = iso.IndexOf('.');
+        var whole = dot < 0 ? iso : iso.Substring(0, dot) + "Z";
+        var expected = DateTimeOffset.Parse(whole, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+        if (session.Run(path, field, read, out var actual))
+        {
+            report.Compare(field, path, actual.Ticks / TimeSpan.TicksPerSecond == expected.UtcDateTime.Ticks / TimeSpan.TicksPerSecond,
+                $"{field} view {iso}, read {actual:O}", "time");
+        }
+    }
+
+    private void FileData(string path, string name, Row entry, Row? errors)
+    {
+        var length = Number(Get(entry, "size"));
+        var sameLength = false;
+        if (length.HasValue)
+        {
+            sameLength = session.Run(path, "length", f => f.GetFileLength(name), out var actual)
+                && report.Compare("length", path, actual == length, $"{actual}, view says {length}");
+        }
+
+        if (Get(errors, "open") is string open)
+        {
+            session.Run(path, "open", f =>
+            {
+                using var stream = f.OpenFile(name, FileMode.Open, FileAccess.Read);
+                return true;
+            }, out _, open);
+            return;
+        }
+
+        if (Get(errors, "read") is string read)
+        {
+            // A failure opening the file cannot satisfy an expected failure during read.
+            if (session.Run(path, "open", f => f.OpenFile(name, FileMode.Open, FileAccess.Read), out var stream))
+            {
+                session.Run(path, "read", _ =>
+                {
+                    using (stream) { stream.CopyTo(Stream.Null); }
+                    return true;
+                }, out _, read);
+            }
+
+            return;
+        }
+
+        if (!sameLength || !length.HasValue || Get(entry, "content") is not Row content) { return; }
+        var holes = Holes(content, length.Value);
+        if (Get(content, "sha256") is string digest)
+        {
+            if (session.Run(path, "content", f => HashDataRanges(f, name, length.Value, holes), out var hash))
+            {
+                report.Compare("content", path, hash == digest, $"SHA-256 {hash}, view says {digest}");
+            }
+        }
+
+        if (holes.Count > 0)
+        {
+            var offsets = new[] { holes.First(), holes.Last() }
+                .SelectMany(hole => new[] { hole.Start, hole.End - 1 }).Distinct().ToArray();
+            if (extFixture != null && Get(errors, "FS_IOC_FIEMAP") != null)
+            {
+                // A failed mapping ioctl does not establish a read error. The extra probe can
+                // encounter cyclic extent trees, so protect the test host and the remaining entries.
+#if NETCOREAPP
+                Ext4HoleProbe.CompareInChild(report, extFixture, path, name, offsets);
+#else
+                report.Note("unobserved", path, "hole-sample requires process isolation after FIEMAP error");
+#endif
+            }
+            else if (session.Run(path, "hole-sample", f => Ext4HoleProbe.Sample(f, name, offsets), out var difference))
+            {
+                report.Compare("hole-sample", path, difference == null, difference ?? string.Empty);
+            }
+        }
+    }
+
+    /// <summary>The view's holes of a file, as sorted [offset, end) pairs.</summary>
+    private static List<(long Start, long End)> Holes(Row content, long length)
+    {
+        var holes = new List<(long, long)>();
+        if (content.TryGetValue("holes", out var h) && h is List<object?> list)
+        {
+            foreach (var item in list)
+            {
+                if (item is List<object?> { Count: 2 } pair && Number(pair[0]) is { } o && Number(pair[1]) is { } l && o >= 0 && l > 0 && o <= length - l)
+                {
+                    holes.Add((o, o + l));
+                }
+                else
+                {
+                    throw new InvalidDataException("Invalid hole range");
+                }
+            }
+        }
+
+        holes.Sort();
+        return holes;
+    }
+
+    private static long? Number(object? v) => v switch { long l => l, double d => (long)d, int i => i, _ => null };
+
+    /// <summary>SHA-256 of the bytes of [0, length) outside <paramref name="holes" />, in offset order; hole bytes are never read.</summary>
+    private static string HashDataRanges(DiscFileSystem fileSystem, string path, long length, List<(long Start, long End)> holes)
+    {
+        using var stream = fileSystem.OpenFile(path, FileMode.Open, FileAccess.Read);
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[64 * 1024];
+        long position = 0;
+        void Range(long start, long end)
+        {
+            if (end <= start)
+            {
+                return;
+            }
+
+            stream.Position = start;
+            var left = end - start;
+            while (left > 0)
+            {
+                var n = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, left));
+                if (n <= 0)
+                {
+                    throw new EndOfStreamException($"the stream ended at {end - left}, before {end}");
+                }
+
+                sha.AppendData(buffer, 0, n);
+                left -= n;
+            }
+        }
+
+        foreach (var (start, end) in holes)
+        {
+            Range(position, Math.Min(start, length));
+            position = Math.Max(position, Math.Min(end, length));
+        }
+
+        Range(position, length);
+        return BitConverter.ToString(sha.GetHashAndReset()).Replace("-", "").ToLowerInvariant();
+    }
+}
