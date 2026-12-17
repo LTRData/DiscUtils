@@ -25,10 +25,10 @@ using System;
 namespace DiscUtils.Ext;
 
 /// <summary>
-/// Feature flags for features backwards compatible with read-only mounting.
+/// Features that the reader must understand before opening the filesystem.
 /// </summary>
 [Flags]
-internal enum IncompatibleFeatures : ushort
+internal enum IncompatibleFeatures : uint
 {
     /// <summary>
     /// File compression used (not used in mainline?).
@@ -74,4 +74,10 @@ internal enum IncompatibleFeatures : ushort
     /// Metadata checksum seed stored in super block
     /// </summary>
     ChecksumSeed = 0x2000,
+
+    /// <summary>Inodes can contain encrypted names and data.</summary>
+    Encrypt = 0x10000,
+
+    /// <summary>Directories can use case-insensitive name lookup.</summary>
+    Casefold = 0x20000,
 }

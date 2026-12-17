@@ -28,7 +28,7 @@ namespace DiscUtils.Ext;
 /// Feature flags for features backwards compatible with read-only mounting.
 /// </summary>
 [Flags]
-internal enum ReadOnlyCompatibleFeatures : ushort
+internal enum ReadOnlyCompatibleFeatures : uint
 {
     /// <summary>
     /// Indicates that not all block groups contain a backup superblock.

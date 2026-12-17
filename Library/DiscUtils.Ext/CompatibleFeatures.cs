@@ -28,7 +28,7 @@ namespace DiscUtils.Ext;
 /// Feature flags for backwards compatible features.
 /// </summary>
 [Flags]
-internal enum CompatibleFeatures : ushort
+internal enum CompatibleFeatures : uint
 {
     /// <summary>
     /// Indicates pre-allocation hints are present.

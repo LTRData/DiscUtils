@@ -24,6 +24,10 @@ Includes Unix metadata and file-to-cluster/extent mapping. This is a reader, not
 
 `Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
 
+## Compatibility change
+
+Opening an image now checks all 32 bits of the ext incompatible feature mask. Earlier versions could open images with unsupported high bits, including `ENCRYPT` and `CASEFOLD`, and return unreliable filenames or file contents. Detection still identifies these images as ext. Opening them throws `IOException` before directory traversal, even if individual files are unencrypted. Unknown compatible and read-only-compatible bits alone do not prevent read-only access.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:
