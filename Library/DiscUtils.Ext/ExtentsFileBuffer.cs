@@ -50,7 +50,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
     public override long Capacity => _inode.FileSize;
 
-    public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
+    private long GetBlockSize()
     {
         var blockSize = _context.SuperBlock.BlockSize;
         if (_inode.FileSize < 0 || blockSize == 0 || _inode.FileSize > (long)uint.MaxValue * blockSize)
@@ -58,26 +58,42 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             throw new IOException("Invalid extent file size");
         }
 
-        // DiscUtils reports filesystem blocks even on bigalloc volumes. Count the
-        // partial final block, but exclude preallocation wholly beyond EOF.
-        var blocks = MathUtilities.Ceil(_inode.FileSize, blockSize);
-        if (blocks == 0)
-        {
-            yield break;
-        }
+        return blockSize;
+    }
 
-        var root = _inode.Extents;
-        var path = new long[root.Header.Depth];
-        foreach (var extent in EnumerateExtents(root, blocks, uint.MaxValue, path, 0))
+    public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
+    {
+        // DiscUtils reports filesystem blocks even on bigalloc volumes.
+        var blockSize = GetBlockSize();
+        var blocks = MathUtilities.Ceil(_inode.FileSize, blockSize);
+        foreach (var extent in EnumerateExtents(0, blocks))
         {
             var count = Math.Min(blocks - extent.FirstLogicalBlock, extent.NumBlocks);
             yield return new((long)extent.FirstPhysicalBlock, count);
         }
     }
 
+    public IEnumerable<StreamExtent> EnumerateAllocationExtents()
+    {
+        var blockSize = GetBlockSize();
+        var blocks = MathUtilities.Ceil(_inode.FileSize, blockSize);
+        foreach (var extent in EnumerateExtents(0, blocks))
+        {
+            var remaining = _inode.FileSize - (extent.FirstLogicalBlock * blockSize);
+            var length = Math.Min(remaining, extent.NumBlocks * blockSize);
+            yield return new((long)extent.FirstPhysicalBlock * blockSize, length);
+        }
+    }
+
+    private IEnumerable<Extent> EnumerateExtents(long first, long blocks)
+    {
+        var root = _inode.Extents;
+        return EnumerateExtents(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0);
+    }
+
     // Visit each mapped run once in logical order. The next index key bounds the
     // entire preceding subtree, including a final run that starts before EOF.
-    private IEnumerable<Extent> EnumerateExtents(ExtentBlock node, long blocks, uint limit, long[] path, int depth)
+    private IEnumerable<Extent> EnumerateExtents(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
     {
         if (node.Index != null)
         {
@@ -95,9 +111,14 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 }
 
                 var end = i + 1 < node.Index.Length ? Math.Min(limit, node.Index[i + 1].FirstLogicalBlock) : limit;
+                if (end <= first)
+                {
+                    continue;
+                }
+
                 path[depth] = index.LeafPhysicalBlock;
                 var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
-                foreach (var extent in EnumerateExtents(child, blocks, end, path, depth + 1))
+                foreach (var extent in EnumerateExtents(child, first, blocks, end, path, depth + 1))
                 {
                     yield return extent;
                 }
@@ -127,241 +148,102 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 throw new IOException("Invalid allocation extent range");
             }
 
-            yield return extent;
+            if ((long)extent.FirstLogicalBlock + extent.NumBlocks > first)
+            {
+                yield return extent;
+            }
         }
     }
 
-    public IEnumerable<StreamExtent> EnumerateAllocationExtents()
+    // Partition the requested byte interval at initialized runs. Gaps and unwritten
+    // allocations both read as zeroes, but only gaps disappear from physical mappings.
+    private IEnumerable<(long? Offset, int Count)> ReadRuns(long pos, int count)
     {
-        var blockSize = (int)_context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = _inode.FileSize;
-
-        var extents = _inode.Extents;
-
-        while (totalBytesRemaining > 0)
+        if (pos < 0)
         {
-            var logicalBlock = (uint)(totalRead / blockSize);
-            var blockOffset = (int)(totalRead - logicalBlock * blockSize);
-            int numRead;
-
-            var extent = FindExtent(extents, logicalBlock);
-
-            if (extent == null)
-            {
-                numRead = (int)Math.Min(totalBytesRemaining, blockSize - blockOffset);
-            }
-            else if (extent.Value.FirstLogicalBlock > logicalBlock)
-            {
-                numRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.FirstLogicalBlock - logicalBlock) * blockSize - blockOffset);
-            }
-            else
-            {
-                var physicalBlock = logicalBlock - extent.Value.FirstLogicalBlock + (long)extent.Value.FirstPhysicalBlock;
-                var toRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.NumBlocks - (logicalBlock - extent.Value.FirstLogicalBlock)) * blockSize - blockOffset);
-
-                if (toRead == 0)
-                {
-                    numRead = blockSize;
-                }
-                else
-                {
-                    var position = physicalBlock * blockSize + blockOffset;
-
-                    yield return new(position, toRead);
-
-                    numRead = toRead;
-                }
-            }
-
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
-        }
-    }
-
-    /// <summary>Logical reads see zeroes for unwritten allocations. Bound the clear by
-    /// the request (already clipped to EOF) and the next possible data boundary.</summary>
-    private static int ZeroBytes(Extent? extent, uint logicalBlock, int blockOffset, int blockSize, int remaining)
-    {
-        if (!extent.HasValue)
-        {
-            return Math.Min(remaining, blockSize - blockOffset);
+            throw new ArgumentOutOfRangeException(nameof(pos));
         }
 
-        var run = extent.Value;
-        long blocks = (long)run.FirstLogicalBlock - logicalBlock;
-        if (blocks <= 0)
+        var blockSize = GetBlockSize();
+        if (count == 0 || pos >= _inode.FileSize)
         {
-            if (!run.IsUnwritten)
-            {
-                return 0;
-            }
-
-            blocks += run.NumBlocks;
+            yield break;
         }
 
-        return (int)Math.Min(remaining, blocks * blockSize - blockOffset);
+        var end = pos + Math.Min(count, _inode.FileSize - pos);
+        foreach (var extent in EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize)))
+        {
+            if (extent.IsUnwritten)
+            {
+                continue;
+            }
+
+            var start = extent.FirstLogicalBlock * blockSize;
+            if (pos < start)
+            {
+                yield return (null, (int)(start - pos));
+                pos = start;
+            }
+
+            var offset = ((long)extent.FirstPhysicalBlock * blockSize) + (pos - start);
+            var next = Math.Min(end, start + (extent.NumBlocks * blockSize));
+            yield return (offset, (int)(next - pos));
+            pos = next;
+        }
+
+        if (pos < end)
+        {
+            yield return (null, (int)(end - pos));
+        }
     }
 
     public override int Read(long pos, byte[] buffer, int offset, int count)
+        => Read(pos, buffer.AsSpan(offset, count));
+
+    public override int Read(long pos, Span<byte> buffer)
     {
-        if (pos > _inode.FileSize)
+        var total = 0;
+        foreach (var run in ReadRuns(pos, buffer.Length))
         {
-            return 0;
-        }
-
-        var blockSize = (int)_context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(count, _inode.FileSize - pos);
-
-        var extents = _inode.Extents;
-
-        while (totalBytesRemaining > 0)
-        {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            var extent = FindExtent(extents, logicalBlock);
-            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
-            if (numRead > 0)
+            var destination = buffer.Slice(total, run.Count);
+            if (run.Offset.HasValue)
             {
-                Array.Clear(buffer, offset + totalRead, numRead);
+                _context.RawStream.Position = run.Offset.Value;
+                _context.RawStream.ReadExactly(destination);
             }
             else
             {
-                var physicalBlock = logicalBlock - extent.Value.FirstLogicalBlock + (long)extent.Value.FirstPhysicalBlock;
-                var toRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.NumBlocks - (logicalBlock - extent.Value.FirstLogicalBlock)) * blockSize - blockOffset);
-
-                if (toRead == 0)
-                {
-                    buffer.AsSpan(offset + totalRead, blockSize).Clear();
-                    numRead = blockSize;
-                }
-                else
-                {
-                    _context.RawStream.Position = physicalBlock * blockSize + blockOffset;
-                    numRead = _context.RawStream.Read(buffer, offset + totalRead, toRead);
-                }
+                destination.Clear();
             }
 
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
+            total += run.Count;
         }
 
-        return totalRead;
+        return total;
     }
 
     public override async ValueTask<int> ReadAsync(long pos, Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        if (pos > _inode.FileSize)
+        cancellationToken.ThrowIfCancellationRequested();
+        var total = 0;
+        foreach (var run in ReadRuns(pos, buffer.Length))
         {
-            return 0;
-        }
-
-        var blockSize = (int)_context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(buffer.Length, _inode.FileSize - pos);
-
-        var extents = _inode.Extents;
-
-        while (totalBytesRemaining > 0)
-        {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            var extent = FindExtent(extents, logicalBlock);
-            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
-            if (numRead > 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            var destination = buffer.Slice(total, run.Count);
+            if (run.Offset.HasValue)
             {
-                buffer.Span.Slice(totalRead, numRead).Clear();
+                _context.RawStream.Position = run.Offset.Value;
+                await _context.RawStream.ReadExactlyAsync(destination, cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                var physicalBlock = logicalBlock - extent.Value.FirstLogicalBlock + (long)extent.Value.FirstPhysicalBlock;
-                var toRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.NumBlocks - (logicalBlock - extent.Value.FirstLogicalBlock)) * blockSize - blockOffset);
-
-                if (toRead == 0)
-                {
-                    buffer.Span.Slice(totalRead, blockSize).Clear();
-                    numRead = blockSize;
-                }
-                else
-                {
-                    _context.RawStream.Position = physicalBlock * blockSize + blockOffset;
-                    await _context.RawStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
-                    numRead = toRead;
-                }
+                destination.Span.Clear();
             }
 
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
+            total += run.Count;
         }
 
-        return totalRead;
-    }
-
-    public override int Read(long pos, Span<byte> buffer)
-    {
-        if (pos > _inode.FileSize)
-        {
-            return 0;
-        }
-
-        var blockSize = (int)_context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(buffer.Length, _inode.FileSize - pos);
-
-        var extents = _inode.Extents;
-
-        while (totalBytesRemaining > 0)
-        {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            var extent = FindExtent(extents, logicalBlock);
-            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
-            if (numRead > 0)
-            {
-                buffer.Slice(totalRead, numRead).Clear();
-            }
-            else
-            {
-                var physicalBlock = logicalBlock - extent.Value.FirstLogicalBlock + (long)extent.Value.FirstPhysicalBlock;
-                var toRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.NumBlocks - (logicalBlock - extent.Value.FirstLogicalBlock)) * blockSize - blockOffset);
-
-                if (toRead == 0)
-                {
-                    buffer.Slice(totalRead, blockSize).Clear();
-                    numRead = blockSize;
-                }
-                else
-                {
-                    _context.RawStream.Position = physicalBlock * blockSize + blockOffset;
-                    numRead = _context.RawStream.Read(buffer.Slice(totalRead, toRead));
-                }
-            }
-
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
-        }
-
-        return totalRead;
+        return total;
     }
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
@@ -382,66 +264,6 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         return StreamExtent.Intersect(
             SingleValueEnumerable.Get(new Streams.StreamExtent(0, Capacity)),
             new Streams.StreamExtent(start, count));
-    }
-
-    private Extent? FindExtent(ExtentBlock node, uint logicalBlock)
-    {
-        if (node.Index != null)
-        {
-            // Each validated descent consumes one level. Keep only the current lookup's path
-            // so that a second lookup can legitimately visit the same blocks.
-            Span<long> path = stackalloc long[ExtentBlock.MaxDepth];
-            var visited = 0;
-            while (node.Index != null)
-            {
-                var selected = 0;
-                while (selected + 1 < node.Index.Length && node.Index[selected + 1].FirstLogicalBlock <= logicalBlock)
-                {
-                    selected++;
-                }
-
-                var index = node.Index[selected];
-                path[visited++] = index.LeafPhysicalBlock;
-                node = LoadExtentBlock(index, node.Header.Depth - 1, path[..visited]);
-            }
-        }
-
-        if (node.Extents != null)
-        {
-            Extent? entry = null;
-
-            if (node.Extents.Length == 0)
-            {
-                return null;
-            }
-
-            if (node.Extents[0].FirstLogicalBlock >= logicalBlock)
-            {
-                return node.Extents[0];
-            }
-
-            for (var i = 0; i < node.Extents.Length; ++i)
-            {
-                if (node.Extents[i].FirstLogicalBlock > logicalBlock)
-                {
-                    entry = node.Extents[i - 1];
-                    break;
-                }
-            }
-
-            entry ??= node.Extents[node.Extents.Length - 1];
-
-            // The search can select the predecessor of a hole. Once an unwritten
-            // allocation ends, neither the gap nor the next block belongs to it.
-            if (entry.Value.IsUnwritten && logicalBlock - entry.Value.FirstLogicalBlock >= entry.Value.NumBlocks)
-            {
-                return null;
-            }
-
-            return entry;
-        }
-
-        return null;
     }
 
     private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry, int expectedDepth, ReadOnlySpan<long> path)

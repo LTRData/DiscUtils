@@ -125,8 +125,155 @@ public class ExtentTreeTest
         Assert.Equal(1, fs.PathToClusters("tree").First().Count);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task ByteRunsRespectHolesAndPartialFinalExtent(int depth)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        for (var level = 0; level < depth; level++)
+        {
+            var node = level == 0 ? Root : (Child + level - 1) * Block;
+            Write32(image, node + 12, 1);
+        }
+
+        Header(image, leaf, 0, 3, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 12, 1, Data);
+        Leaf(image, leaf + 24, 4, 29);
+        Leaf(image, leaf + 36, 5, 24);
+        Write32(image, Inode + 4, (5 * Block) + 3);
+        image.AsSpan(Data * Block, Block).Fill(0x31);
+        image.AsSpan(29 * Block, Block).Fill(0x72);
+        image.AsSpan(24 * Block, Block).Fill(0x93);
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, Block - 1, 2, [0, 0x31]);
+        await CheckReads(fs, 2 * Block, 1, [0]);
+        await CheckReads(fs, (2 * Block) + 7, 3, [0, 0, 0]);
+        await CheckReads(fs, (4 * Block) - 1, 2, [0, 0x72]);
+        await CheckReads(fs, (5 * Block) - 1, 6, [0x72, 0x93, 0x93, 0x93]);
+        var expected = new byte[(2 * Block) + 2];
+        expected[0] = 0x31;
+        expected[expected.Length - 1] = 0x72;
+        await CheckReads(fs, (2 * Block) - 1, expected.Length, expected);
+        var ranges = fs.PathToExtents("tree").ToArray();
+        Assert.Equal(new long[] { Data * Block, 29 * Block, 24 * Block }, ranges.Select(r => r.Start));
+        Assert.Equal(new long[] { Block, Block, 3 }, ranges.Select(r => r.Length));
+        Assert.Equal(original, image);
+    }
+
+    [Fact]
+    public async Task ByteRunsBoundGapAcrossSiblingLeaves()
+    {
+        var image = Tree(1);
+        Header(image, Root, 1, 2, 4);
+        Index(image, Root + 24, 3, Child + 1);
+        Header(image, (Child + 1) * Block, 0, 1, Capacity);
+        Leaf(image, ((Child + 1) * Block) + 12, 3, 29);
+        Write32(image, Inode + 4, (4 * Block) + 5);
+        image[29 * Block] = 0x88;
+        image[(30 * Block) - 1] = 0x99;
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, (3 * Block) - 1, 2, [0, 0x88]);
+        await CheckReads(fs, (4 * Block) - 1, 9, [0x99, 0, 0, 0, 0, 0]);
+        await CheckReads(fs, (4 * Block) + 4, 2, [0]);
+        await CheckReads(fs, (4 * Block) + 5, 1, []);
+        await CheckReads(fs, long.MaxValue, 2, []);
+        await CheckReads(fs, Block, 0, []);
+        Assert.Equal(new long[] { Data * Block, 29 * Block }, fs.PathToExtents("tree").Select(r => r.Start));
+    }
+
+    [Fact]
+    public async Task ByteRunsClearOnlyTheRequestedSlice()
+    {
+        var image = Tree(0);
+        Write32(image, Inode + 4, 2 * Block);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = Enumerable.Repeat((byte)0xCC, Block + 2).ToArray();
+        file.Position = Block;
+        Assert.Equal(1, file.Read(bytes, 1, 1));
+        Assert.Equal(Block + 1, file.Position);
+        var expected = Enumerable.Repeat((byte)0xCC, bytes.Length).ToArray();
+        expected[1] = 0;
+        Assert.Equal(expected, bytes);
+
+        file.Position = -1;
+        Assert.Throws<ArgumentOutOfRangeException>(() => file.Read(bytes, 1, 1));
+#if NETCOREAPP
+        Assert.Throws<ArgumentOutOfRangeException>(() => file.Read(bytes.AsSpan(1, 1)));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => file.ReadAsync(bytes.AsMemory(1, 1)).AsTask());
+#endif
+        Assert.Equal(-1, file.Position);
+        Assert.Equal(expected, bytes);
+        file.Position = 0;
+        Assert.Equal(1, await file.ReadAsync(bytes, 1, 1));
+        Assert.Equal(0x31, bytes[1]);
+    }
+
+    [Fact]
+    public async Task ByteRunsRejectOutOfBoundsMappingBeforeReading()
+    {
+        var image = Tree(1);
+        Write32(image, (Child * Block) + 20, Blocks);
+        await RejectTraversal(image);
+    }
+
+#if NETCOREAPP
+    [Fact]
+    public void WideByteRunsCompleteInAChild() => ChildProcessRunner.RunScenario(Group, "wide");
+
+    private static async Task<string> CheckWideByteRuns()
+    {
+        // A maximum initialized extent occupies 2 GiB at 64 KiB per block.
+        // Place it after a 4 GiB hole without allocating either interval in memory.
+        const int size = 65536;
+        const int blocks = 65536;
+        const long start = 1L << 32;
+        const long length = 1L << 31;
+        var image = Tree(0);
+        Write32(image, Block + 4, blocks);
+        Write32(image, Block + 20, 0);
+        Write32(image, Block + 24, 6);
+        Write32(image, Block + 28, 6);
+        Write32(image, Block + 32, blocks);
+        Write32(image, Block + 36, blocks);
+        Write32(image, Table + 256 + 4, size);
+        Write16(image, (DirectoryBlock * Block) + 16, size - 12);
+        Write32(image, Inode + 4, length);
+        Write32(image, Inode + 108, 1);
+        Write32(image, Root + 12, start / size);
+        Write16(image, Root + 16, 0x8000);
+        using var raw = new DiscUtils.Streams.SparseMemoryStream();
+        raw.SetLength((long)blocks * size);
+        raw.Position = Block;
+        raw.Write(image, Block, Block);
+        raw.Position = size;
+        raw.Write(image, 2 * Block, 32);
+        raw.Position = 5 * size;
+        raw.Write(image, Table, 4 * Block);
+        raw.Position = DirectoryBlock * size;
+        raw.Write(image, DirectoryBlock * Block, Block);
+        raw.Position = Data * size;
+        raw.WriteByte(0x42);
+        raw.Position = (Data * size) + length - 1;
+        raw.WriteByte(0x76);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, start - 1, 2, [0, 0x42]);
+        await CheckReads(fs, start + length - 1, 2, [0x76]);
+        var range = Assert.Single(fs.PathToExtents("tree"));
+        Assert.Equal(Data * size, range.Start);
+        Assert.Equal(length, range.Length);
+        return "complete";
+    }
+#endif
+
     /// <summary>Each overload gets an independent nonzero buffer. Check both guard bytes and the unread tail at EOF.</summary>
-    private static async Task CheckReads(ExtFileSystem fs, int position, int count, byte[] expected)
+    private static async Task CheckReads(ExtFileSystem fs, long position, int count, byte[] expected)
     {
         using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
         var actual = new byte[count + 2];
@@ -502,6 +649,7 @@ public class ExtentTreeTest
 
     internal static IsolatedScenarioGroup Group { get; } = new(GroupName, typeof(ExtFileSystem).Assembly,
     [
+        new("wide", "complete", CheckWideByteRuns, true),
         new("embedded", "complete", () => CheckEmbeddedAllocation(false), true),
         new("count", "complete", () => CheckEmbeddedAllocation(true), true),
         new("fragmented", "complete", CheckFragmentedAllocation, true),
