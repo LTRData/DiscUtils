@@ -162,6 +162,30 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
     }
 
+    /// <summary>Logical reads see zeroes for unwritten allocations. Bound the clear by
+    /// the request (already clipped to EOF) and the next possible data boundary.</summary>
+    private static int ZeroBytes(Extent? extent, uint logicalBlock, int blockOffset, int blockSize, int remaining)
+    {
+        if (!extent.HasValue)
+        {
+            return Math.Min(remaining, blockSize - blockOffset);
+        }
+
+        var run = extent.Value;
+        long blocks = (long)run.FirstLogicalBlock - logicalBlock;
+        if (blocks <= 0)
+        {
+            if (!run.IsUnwritten)
+            {
+                return 0;
+            }
+
+            blocks += run.NumBlocks;
+        }
+
+        return (int)Math.Min(remaining, blocks * blockSize - blockOffset);
+    }
+
     public override int Read(long pos, byte[] buffer, int offset, int count)
     {
         if (pos > _inode.FileSize)
@@ -180,23 +204,10 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             var logicalBlock = (uint)((pos + totalRead) / blockSize);
             var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            int numRead;
-
             var extent = FindExtent(extents, logicalBlock);
-
-            if (extent == null)
+            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
+            if (numRead > 0)
             {
-                numRead = Math.Min(totalBytesRemaining, blockSize - blockOffset);
-
-                Array.Clear(buffer, offset + totalRead, numRead);
-            }
-            else if (extent.Value.FirstLogicalBlock > logicalBlock)
-            {
-                numRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.FirstLogicalBlock - logicalBlock) * blockSize - blockOffset);
-
                 Array.Clear(buffer, offset + totalRead, numRead);
             }
             else
@@ -244,22 +255,10 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             var logicalBlock = (uint)((pos + totalRead) / blockSize);
             var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            int numRead;
-
             var extent = FindExtent(extents, logicalBlock);
-
-            if (extent == null)
+            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
+            if (numRead > 0)
             {
-                numRead = Math.Min(totalBytesRemaining, blockSize - blockOffset);
-
-                buffer.Span.Slice(totalRead, numRead).Clear();
-            }
-            else if (extent.Value.FirstLogicalBlock > logicalBlock)
-            {
-                numRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.FirstLogicalBlock - logicalBlock) * blockSize - blockOffset);
                 buffer.Span.Slice(totalRead, numRead).Clear();
             }
             else
@@ -308,23 +307,10 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             var logicalBlock = (uint)((pos + totalRead) / blockSize);
             var blockOffset = (int)(pos + totalRead - logicalBlock * blockSize);
-            int numRead;
-
             var extent = FindExtent(extents, logicalBlock);
-
-            if (extent == null)
+            var numRead = ZeroBytes(extent, logicalBlock, blockOffset, blockSize, totalBytesRemaining);
+            if (numRead > 0)
             {
-                numRead = Math.Min(totalBytesRemaining, blockSize - blockOffset);
-
-                buffer.Slice(totalRead, numRead).Clear();
-            }
-            else if (extent.Value.FirstLogicalBlock > logicalBlock)
-            {
-                numRead =
-                    (int)
-                    Math.Min(totalBytesRemaining,
-                        (extent.Value.FirstLogicalBlock - logicalBlock) * blockSize - blockOffset);
-
                 buffer.Slice(totalRead, numRead).Clear();
             }
             else
@@ -420,6 +406,13 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             }
 
             entry ??= node.Extents[node.Extents.Length - 1];
+
+            // The search can select the predecessor of a hole. Once an unwritten
+            // allocation ends, neither the gap nor the next block belongs to it.
+            if (entry.Value.IsUnwritten && logicalBlock - entry.Value.FirstLogicalBlock >= entry.Value.NumBlocks)
+            {
+                return null;
+            }
 
             return entry;
         }

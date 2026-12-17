@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
@@ -30,7 +31,13 @@ internal struct Extent : IByteArraySerializable
     public uint FirstLogicalBlock;
     public ushort FirstPhysicalBlockHi;
     public uint FirstPhysicalBlockLow;
-    public ushort NumBlocks;
+    // ext4 reserves 0x8000 itself for the longest initialized extent.
+    private const ushort MaxInitializedLength = 0x8000;
+    private ushort _encodedLength;
+
+    public bool IsUnwritten => _encodedLength > MaxInitializedLength;
+
+    public int NumBlocks => IsUnwritten ? _encodedLength - MaxInitializedLength : _encodedLength;
 
     public ulong FirstPhysicalBlock => FirstPhysicalBlockLow | ((ulong)FirstPhysicalBlockHi << 32);
 
@@ -39,7 +46,12 @@ internal struct Extent : IByteArraySerializable
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
         FirstLogicalBlock = EndianUtilities.ToUInt32LittleEndian(buffer);
-        NumBlocks = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
+        _encodedLength = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
+        if (_encodedLength == 0)
+        {
+            throw new IOException("Invalid zero-length extent");
+        }
+
         FirstPhysicalBlockHi = EndianUtilities.ToUInt16LittleEndian(buffer[6..]);
         FirstPhysicalBlockLow = EndianUtilities.ToUInt32LittleEndian(buffer[8..]);
         return 12;

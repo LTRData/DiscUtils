@@ -23,6 +23,141 @@ public class ExtentTreeTest
     private const int Root = Inode + 40;
     private const int Capacity = (Block - 12) / 12;
 
+    [Fact]
+    public async Task ZeroLengthIsInvalidInBothRootAndExternalLeaf()
+    {
+        var root = Tree(0);
+        Write16(root, Root + 16, 0);
+        RejectRoot(root);
+
+        var external = Tree(1);
+        Write16(external, Child * Block + 16, 0);
+        await RejectTraversal(external);
+    }
+
+    [Theory]
+    [InlineData(1, 1, false)]
+    [InlineData(0x7fff, 32767, false)]
+    [InlineData(0x8000, 32768, false)]
+    [InlineData(0x8001, 1, true)]
+    [InlineData(0xffff, 32767, true)]
+    public async Task LengthEncodingControlsDataAndPhysicalRange(int encoded, int blocks, bool unwritten)
+    {
+        // Sparse backing keeps the maximum-length control small. The five groups share
+        // a contiguous data area with their inode tables placed after the test range.
+        var image = Tree(0);
+        const int groups = 5;
+        const int totalBlocks = groups * 8192 + 1;
+        Write32(image, Block, groups * 16);
+        Write32(image, Block + 4, totalBlocks);
+        for (var group = 1; group < groups; group++)
+        {
+            Write32(image, 2 * Block + group * 32 + 8, 33000 + group * 4);
+        }
+
+        var length = blocks * Block;
+        Write32(image, Inode + 4, length);
+        Write16(image, Root + 16, encoded);
+        using var raw = new DiscUtils.Streams.SparseMemoryStream();
+        raw.SetLength(totalBlocks * Block);
+        raw.Write(image, 0, image.Length);
+        raw.Position = Data * Block + length - 1;
+        raw.WriteByte(0x78);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 0, 2, unwritten ? [0, 0] : [0x31, 0x32]);
+        await CheckReads(fs, length - 1, 3, unwritten ? [0] : [0x78]);
+        var range = fs.PathToClusters("tree").First();
+        Assert.Equal(Data, range.Offset);
+        Assert.Equal(blocks, range.Count);
+        var extent = Assert.Single(fs.PathToExtents("tree"));
+        Assert.Equal(Data * Block, extent.Start);
+        Assert.Equal(length, extent.Length);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task UnwrittenRunBetweenInitializedExtentsRemainsAllocated(int depth)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        Header(image, leaf, 0, 3, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 24, 1, 28);
+        Write16(image, leaf + 28, 0x8002);
+        Leaf(image, leaf + 36, 3, 24);
+        Write32(image, Inode + 4, 3 * Block + 3);
+        image[(Data + 1) * Block - 1] = 0xAB;
+        image.AsSpan(28 * Block, 2 * Block).Fill(0xCD);
+        image.AsSpan(24 * Block, 3).Fill(0xEF);
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, Block - 1, 3, [0xAB, 0, 0]);
+        await CheckReads(fs, Block + 5, 1, [0]);
+        await CheckReads(fs, 2 * Block - 1, 2, [0, 0]);
+        await CheckReads(fs, 3 * Block - 2, 4, [0, 0, 0xEF, 0xEF]);
+        var expected = new byte[2 * Block + 4];
+        expected[0] = 0xAB;
+        expected.AsSpan(expected.Length - 3).Fill(0xEF);
+        await CheckReads(fs, Block - 1, expected.Length + 2, expected);
+        var physical = fs.PathToExtents("tree").ToArray();
+        Assert.Equal(new long[] { Data * Block, 28 * Block, 24 * Block }, physical.Select(e => e.Start));
+        Assert.Equal(new long[] { Block, 2 * Block, 3 }, physical.Select(e => e.Length));
+        // Stop at the known prefix. The next MoveNext is the separate P0b.3 regression.
+        var ranges = fs.PathToClusters("tree").Take(3).ToArray();
+        Assert.Equal(new long[] { Data, 28, 24 }, ranges.Select(r => r.Offset));
+        Assert.Equal(new long[] { 1, 2, 1 }, ranges.Select(r => r.Count));
+        Assert.Equal(original, image);
+    }
+
+    [Fact]
+    public async Task UnwrittenRunDoesNotExtendIntoTrailingHole()
+    {
+        var image = Tree(0);
+        Write16(image, Root + 16, 0x8001);
+        Write32(image, Inode + 4, 3 * Block);
+        image.AsSpan(Data * Block, 2 * Block).Fill(0xCD);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, Block - 1, 3, [0, 0, 0]);
+        await CheckReads(fs, 3 * Block - 1, 1, [0]);
+        Assert.Equal(Block, Assert.Single(fs.PathToExtents("tree")).Length);
+        Assert.Equal(1, fs.PathToClusters("tree").First().Count);
+    }
+
+    /// <summary>Each overload gets an independent nonzero buffer. Check both guard bytes and the unread tail at EOF.</summary>
+    private static async Task CheckReads(ExtFileSystem fs, int position, int count, byte[] expected)
+    {
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var actual = new byte[count + 2];
+        var guarded = Enumerable.Repeat((byte)0xCC, actual.Length).ToArray();
+        expected.CopyTo(guarded, 1);
+
+        void Reset()
+        {
+            actual.AsSpan().Fill(0xCC);
+            file.Position = position;
+        }
+
+        void Verify(int read)
+        {
+            Assert.Equal(expected.Length, read);
+            Assert.Equal(position + read, file.Position);
+            Assert.Equal(guarded, actual);
+        }
+
+        Reset();
+        Verify(file.Read(actual, 1, count));
+        Reset();
+        Verify(await file.ReadAsync(actual, 1, count));
+#if NETCOREAPP
+        Reset();
+        Verify(file.Read(actual.AsSpan(1, count)));
+        Reset();
+        Verify(await file.ReadAsync(actual.AsMemory(1, count)));
+#endif
+    }
+
     [Theory]
     [InlineData(128)]
     [InlineData(256)]
