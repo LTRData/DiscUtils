@@ -106,30 +106,32 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     {
         if (sb.LogBlockSize > 6 || sb.TotalBlocks <= sb.FirstDataBlock ||
             sb.TotalBlocks > (ulong)(length / sb.BlockSize) || sb.BlocksPerGroup == 0 ||
+            sb.InodeSize < 128 || sb.InodeSize > sb.BlockSize || !MathUtilities.IsPowerOfTwo(sb.InodeSize) ||
             sb.InodesPerGroup == 0 || sb.InodesPerGroup > sb.BlockSize * 8 ||
-            sb.InodeSize < 128 || sb.InodeSize > sb.BlockSize || !MathUtilities.IsPowerOfTwo(sb.InodeSize))
+            sb.InodesPerGroup % 8 != 0 || sb.InodesPerGroup % (sb.BlockSize / sb.InodeSize) != 0 ||
+            sb.ReservedGDTBlocks > sb.BlockSize / 4)
         {
             throw new IOException("Invalid ext block or inode geometry");
         }
 
-        if (sb.Has64Bit && (sb.DescriptorSize < 64 || sb.DescriptorSize > sb.BlockSize ||
+        if (sb.Has64Bit && (sb.DescriptorSize < 64 || sb.DescriptorSize > 1024 ||
             !MathUtilities.IsPowerOfTwo(sb.DescriptorSize)))
         {
             throw new IOException("Invalid ext group descriptor size");
         }
 
-        if (sb.HasBigAlloc)
+        // Both log fields are relative to 1 KiB. Bound them before deriving the cluster ratio.
+        if (sb.LogClusterSize < sb.LogBlockSize || sb.LogClusterSize > 20 ||
+            (!sb.HasBigAlloc && sb.LogClusterSize != sb.LogBlockSize) ||
+            sb.ClustersPerGroup > sb.BlockSize * 8 || sb.ClustersPerGroup % 8 != 0 ||
+            sb.ClustersPerGroup * sb.BlocksPerCluster != sb.BlocksPerGroup)
         {
-            if (sb.LogClusterSize < sb.LogBlockSize || sb.LogClusterSize > 20 ||
-                sb.ClustersPerGroup > sb.BlockSize * 8 ||
-                sb.ClustersPerGroup * sb.BlocksPerCluster != sb.BlocksPerGroup)
-            {
-                throw new IOException("Invalid ext allocation cluster geometry");
-            }
+            throw new IOException("Invalid ext allocation cluster geometry");
         }
-        else if (sb.BlocksPerGroup > sb.BlockSize * 8)
+
+        if (sb.FirstDataBlock == 0 && sb.BlockSize == 1024 && sb.BlocksPerCluster == 1)
         {
-            throw new IOException("Invalid ext blocks per group");
+            throw new IOException("Invalid ext first data block");
         }
     }
 

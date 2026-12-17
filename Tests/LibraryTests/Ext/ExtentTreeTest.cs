@@ -236,6 +236,8 @@ public class ExtentTreeTest
         const long start = 1L << 32;
         const long length = 1L << 31;
         var image = Tree(0);
+        Write32(image, Block, size / 256);
+        Write32(image, Block + 40, size / 256);
         Write32(image, Block + 4, blocks);
         Write32(image, Block + 20, 0);
         Write32(image, Block + 24, 6);

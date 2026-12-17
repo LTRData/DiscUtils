@@ -172,6 +172,156 @@ public class SpaceAccountingTests
     }
 
     [Theory]
+    [InlineData(0, 0, 2, 8192, 8192)] // INV-LAYOUT-004
+    [InlineData(0, 0, 0, 8192, 8191)]
+    [InlineData(0, 0, 0, 8190, 8190)]
+    [InlineData(0, 0, 32, 8192, 8192)]
+    [InlineData(0, 0, 0, 8193, 8193)]
+    [InlineData(0x200, 2, 1, 128, 128)]
+    [InlineData(0x200, 2, 4, 128, 31)]
+    [InlineData(0x200, 2, 4, 128, 0)]
+    [InlineData(0x200, 0, 1, 16386, 8193)]
+    [InlineData(0x200, 0, 20, 8388608, 4104)] // Product wraps to 8388608 in 32 bits
+    [InlineData(0x200, 0, 21, 16777216, 8)]
+    [InlineData(0x200, 0, 64, 8192, 8192)]
+    public void RejectsInvalidClusterGeometry(int features, int blockLog, int clusterLog, int blocks, int clusters)
+    {
+        var header = Header(blockLog, 64, blocks, 32);
+        Write32(header, 28, clusterLog);
+        Write32(header, 36, clusters);
+        Write32(header, 100, features);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 5);
+        using var image = CreateImage(header, descriptors, 1024 << blockLog, 64);
+        Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Equal(2048, image.Position);
+    }
+
+    [Theory]
+    [InlineData(2, 2, 128)] // One block per cluster
+    [InlineData(0, 4, 8192)] // First data block zero, descriptor table in block two
+    [InlineData(0, 20, 8)] // 1 GiB clusters
+    public void AcceptsBigAllocRatios(int blockLog, int clusterLog, int clusters)
+    {
+        var blocks = clusters << (clusterLog - blockLog);
+        var header = Header(blockLog, blocks, blocks, 32);
+        Write32(header, 20, 0);
+        Write32(header, 28, clusterLog);
+        Write32(header, 36, clusters);
+        Write32(header, 100, 0x200);
+        var descriptors = new byte[32];
+        Write32(descriptors, 0, 3);
+        Write32(descriptors, 4, 4);
+        Write32(descriptors, 8, 5);
+        Write16(descriptors, 12, 1);
+        using var image = CreateImage(header, descriptors, 1024 << blockLog, blocks);
+        using var fs = new ExtFileSystem(image);
+        Assert.Equal(1024L << clusterLog, fs.AvailableSpace);
+    }
+
+    [Theory]
+    [InlineData(32)]
+    [InlineData(96)]
+    [InlineData(2048)]
+    public void Bounds64BitDescriptorSize(int size)
+    {
+        var header = Header(2, 64, 128, 32);
+        Write32(header, 96, 0x80);
+        Write16(header, 254, size);
+        var descriptors = new byte[1024];
+        Write32(descriptors, 8, 5);
+        using var image = CreateImage(header, descriptors, 4096, 64);
+        Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Equal(2048, image.Position);
+
+        Write16(header, 254, 1024);
+        image.Position = 1024;
+        image.Write(header, 0, header.Length);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(59 * 4096, reopened.Size);
+    }
+
+    [Theory]
+    [InlineData(15)]
+    [InlineData(7)]
+    [InlineData(8193)]
+    public void BoundsInodesPerGroup(int inodes)
+    {
+        var header = Header(0, 2048, 8192, inodes);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 5);
+        using var image = CreateImage(header, descriptors, 1024, 2048);
+        Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Equal(2048, image.Position);
+    }
+
+    [Fact]
+    public void ReservedDescriptorsMustFitOneBlockOfPointers()
+    {
+        var header = Header(0, 1024, 8192, 16);
+        Write16(header, 206, 257);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 262);
+        using var image = CreateImage(header, descriptors, 1024, 1024);
+        Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Equal(2048, image.Position);
+
+        Write16(header, 206, 256);
+        image.Position = 1024;
+        image.Write(header, 0, header.Length);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(761 * 1024, reopened.Size);
+    }
+
+    [Fact]
+    public void ChecksInodeTableInLastGroupBeforeReadingRoot()
+    {
+        var header = Header(0, 129, 64, 16);
+        var descriptors = new byte[64];
+        Write32(descriptors, 8, 5);
+        Write32(descriptors, 32 + 8, 128); // Second table needs two blocks
+        using var image = CreateImage(header, descriptors, 1024, 130);
+        Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Equal(3072, image.Position);
+
+        Write32(descriptors, 32 + 8, 127);
+        image.Position = 2048;
+        image.Write(descriptors, 0, descriptors.Length);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(116 * 1024, reopened.Size);
+    }
+
+    [Fact]
+    public void TablesMustFitInsideDeclaredBlocksEvenWithTrailingStorage()
+    {
+        var header = Header(0, 2, 8192, 16);
+        var descriptors = new byte[32];
+        Write32(descriptors, 8, 63);
+        using var image = CreateImage(header, descriptors, 1024, 65);
+        var error = Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Contains("descriptor table", error.Message);
+        Assert.Equal(2048, image.Position);
+
+        Write32(header, 4, 64);
+        image.Position = 1024;
+        image.Write(header, 0, header.Length);
+        error = Assert.Throws<IOException>(() => new ExtFileSystem(image));
+        Assert.Contains("block group 0", error.Message);
+
+        Write32(descriptors, 8, 62);
+        image.Position = 2048;
+        image.Write(descriptors, 0, descriptors.Length);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(57 * 1024, reopened.Size);
+    }
+
+    [Theory]
+    [InlineData(0, 15)] // Mismatched total inode count
+    [InlineData(20, 0)] // 1 KiB blocks without clustering
+    [InlineData(20, 64)] // No data blocks
+    [InlineData(88, 64)]
+    [InlineData(88, 192)]
+    [InlineData(88, 2048)]
     [InlineData(4, 65)] // Beyond the source length
     [InlineData(24, 32)] // Invalid block size shift
     [InlineData(32, 0)] // Zero blocks per group

@@ -190,14 +190,15 @@ public class DirectoryRecordTest
     {
         var image = new byte[16 * size];
         var log = size == Block ? 0 : 6;
-        Write32(image, Block, 16);
+        var inodes = Math.Max(16, size / 128);
+        Write32(image, Block, inodes);
         Write32(image, Block + 4, 16);
         Write32(image, Block + 20, size == Block ? 1 : 0);
         Write32(image, Block + 24, log);
         Write32(image, Block + 28, log);
         Write32(image, Block + 32, 8192);
         Write32(image, Block + 36, 8192);
-        Write32(image, Block + 40, 16);
+        Write32(image, Block + 40, inodes);
         Write16(image, Block + 56, 0xef53);
         Write32(image, Block + 76, 1);
         Write16(image, Block + 88, 128);
