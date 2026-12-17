@@ -1,0 +1,226 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Linq;
+#if NETCOREAPP
+using System.Threading.Tasks;
+#endif
+using DiscUtils.Ext;
+#if NETCOREAPP
+using LibraryTests.Helpers;
+#endif
+
+namespace LibraryTests.Ext;
+
+/// <summary>Exercise block-local directory parsing through the public filesystem.</summary>
+public class DirectoryRecordTest
+{
+    private const int Block = 1024;
+    private const int Root = (4 * Block) + 128;
+    private const int Data = 7 * Block;
+
+    [Fact]
+    public void Full64KiBIndexBlockAdvancesToNextBlock() => CheckIndexBlock(0xffff);
+
+    private static void CheckIndexBlock(int encoded)
+    {
+        const int size = 65536;
+        var image = Image(size);
+        var root = (4 * size) + 128;
+        Write32(image, root + 4, 2 * size);
+        Write32(image, root + 44, 8);
+        Array.Copy(image, 7 * size, image, 8 * size, size);
+        Array.Clear(image, 7 * size, size);
+        Write16(image, (7 * size) + 4, encoded);
+        CheckListing(image);
+    }
+
+    [Fact]
+    public void MinimumEntryAndUnusedSpaceBeforeChecksumTail()
+    {
+        var image = Image(Block);
+        Write16(image, Data + 16, Block - 24);
+        Write16(image, Data + Block - 8, 12);
+        image[Data + Block - 5] = 0xde;
+        CheckListing(image);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1020)]
+    [InlineData(1028)]
+    [InlineData(65535)]
+    public void InvalidLiveRecordLength(int length)
+    {
+        var image = Image(Block);
+        Write16(image, Data + 4, length);
+        Reject(image);
+    }
+
+    [Theory]
+    [InlineData(0, 17)] // beyond s_inodes_count
+    [InlineData(6, 0)]
+    [InlineData(6, 5)] // crosses into the next header
+    public void InvalidLiveEntry(int offset, int value)
+    {
+        var image = Image(Block);
+        image[Data + offset] = (byte)value;
+        Reject(image);
+    }
+
+    [Fact]
+    public void ClearedFileTypeFlagAllowsRetainedAndZeroTypeBytes()
+    {
+        var image = Image(Block);
+        Write32(image, Block + 96, 0);
+        CheckListing(image);
+        image[Data + 7] = 0;
+        CheckListing(image);
+    }
+
+    [Fact]
+    public void FailedChildListingLeavesSiblingAccessible()
+    {
+        var image = Image(Block);
+        Write16(image, Data + 16, Block - 12);
+        Write32(image, Data + 12, 12);
+        image[Data + 18] = 3;
+        image[Data + 19] = 2;
+        "bad"u8.CopyTo(image.AsSpan(Data + 20));
+        var child = Root + (10 * 128);
+        Write16(image, child, 0x41ed);
+        Write32(image, child + 4, Block);
+        Write32(image, child + 40, 8);
+        Array.Copy(image, Data, image, Data + Block, Block);
+        Write16(image, Data + Block + 16, Block);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+        Assert.True(fs.FileExists("file"));
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+    }
+
+    [Fact]
+    public void PartialFinalBlockCannotUsePooledBytes()
+    {
+        var image = Image(Block);
+        Write32(image, Root + 4, Block - 1);
+        Reject(image);
+    }
+
+#if NETCOREAPP
+    internal const string GroupName = "ext-directory";
+
+    internal static IsolatedScenarioGroup Group { get; } = new(GroupName, typeof(ExtFileSystem).Assembly,
+    [
+        new("unwritten", "rejected", () => RejectZeroBlock(true), true),
+        new("hole", "rejected", () => RejectZeroBlock(false), true),
+        new("legacy", "listed", CheckLegacyBlock, true),
+        new("short", "rejected", RejectShortRecords, true)
+    ]);
+
+    [Theory]
+    [InlineData("unwritten")]
+    [InlineData("hole")]
+    [InlineData("legacy")]
+    [InlineData("short")]
+    public void ZeroLengthsTerminateInAChild(string scenario) => ChildProcessRunner.RunScenario(Group, scenario);
+
+    private static Task<string> RejectZeroBlock(bool unwritten)
+    {
+        var image = Image(Block);
+        Write32(image, Root + 40, 0);
+        if (unwritten)
+        {
+            Write32(image, Root + 32, 0x80000);
+            Write16(image, Root + 40, 0xf30a);
+            Write16(image, Root + 42, 1);
+            Write16(image, Root + 44, 4);
+            Write16(image, Root + 56, 0x8001);
+            Write32(image, Root + 60, 7);
+        }
+
+        Reject(image);
+        return Task.FromResult("rejected");
+    }
+
+    private static Task<string> CheckLegacyBlock()
+    {
+        CheckIndexBlock(0);
+        return Task.FromResult("listed");
+    }
+
+    private static Task<string> RejectShortRecords()
+    {
+        foreach (var length in new[] { 8, 14 })
+        {
+            var small = Image(Block);
+            Write16(small, Data + 4, length);
+            Reject(small);
+        }
+
+        var image = Image(65536);
+        Write16(image, (7 * 65536) + 16, 0);
+        Reject(image);
+        return Task.FromResult("rejected");
+    }
+#endif
+
+    private static void Reject(byte[] image)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+            Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+        }
+    }
+
+    private static void CheckListing(byte[] image)
+    {
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.EndsWith("file", Assert.Single(fs.GetFileSystemEntries("")));
+        Assert.True(fs.FileExists("file"));
+    }
+
+    // One group, inode table at block four and root directory at block seven.
+    private static byte[] Image(int size)
+    {
+        var image = new byte[16 * size];
+        var log = size == Block ? 0 : 6;
+        Write32(image, Block, 16);
+        Write32(image, Block + 4, 16);
+        Write32(image, Block + 20, size == Block ? 1 : 0);
+        Write32(image, Block + 24, log);
+        Write32(image, Block + 28, log);
+        Write32(image, Block + 32, 8192);
+        Write32(image, Block + 36, 8192);
+        Write32(image, Block + 40, 16);
+        Write16(image, Block + 56, 0xef53);
+        Write32(image, Block + 76, 1);
+        Write16(image, Block + 88, 128);
+        Write32(image, Block + 96, 0x42);
+        Write32(image, Math.Max(2048, size) + 8, 4);
+        var root = (4 * size) + 128;
+        Write16(image, root, 0x41ed);
+        Write32(image, root + 4, size);
+        Write32(image, root + 40, 7);
+        Write16(image, (4 * size) + (10 * 128), 0x81a4);
+        var entry = 7 * size;
+        Write32(image, entry, 11);
+        Write16(image, entry + 4, 12);
+        image[entry + 6] = 4;
+        image[entry + 7] = 1;
+        "file"u8.CopyTo(image.AsSpan(entry + 8));
+        Write16(image, entry + 16, size - 12);
+        return image;
+    }
+
+    private static void Write16(byte[] image, int offset, int value)
+        => BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(offset), (ushort)value);
+
+    private static void Write32(byte[] image, int offset, int value)
+        => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), (uint)value);
+}

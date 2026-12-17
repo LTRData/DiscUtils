@@ -23,6 +23,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.IO;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Vfs;
@@ -34,54 +35,50 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     public Directory(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode) { }
 
-    FastDictionary<DirEntry> dirEntries;
+    private FastDictionary<DirEntry> dirEntries;
 
-    public IReadOnlyDictionary<string, DirEntry> AllEntries
+    public IReadOnlyDictionary<string, DirEntry> AllEntries => dirEntries ??= ReadEntries();
+
+    private FastDictionary<DirEntry> ReadEntries()
     {
-        get
+        var entries = new FastDictionary<DirEntry>(StringComparer.Ordinal, static entry => entry.FileName);
+        var content = FileContent;
+        var blockSize = (int)Context.SuperBlock.BlockSize;
+        if (blockSize is < 1024 or > 65536 || Inode.FileSize < 0 || (Inode.FileSize % blockSize) != 0)
         {
-            if (dirEntries == null)
+            throw new IOException("Invalid ext directory block or file size");
+        }
+
+        var blockData = ArrayPool<byte>.Shared.Rent(blockSize);
+        try
+        {
+            for (var pos = 0L; pos < Inode.FileSize; pos += blockSize)
             {
-                dirEntries = new(StringComparer.Ordinal, static entry => entry.FileName);
-
-                var content = FileContent;
-                var blockSize = Context.SuperBlock.BlockSize;
-
-                var blockData = ArrayPool<byte>.Shared.Rent((int)blockSize);
-                try
+                content.ReadExactly(pos, blockData, 0, blockSize);
+                var remaining = blockData.AsSpan(0, blockSize);
+                while (!remaining.IsEmpty)
                 {
-                    uint relBlock = 0;
-
-                    long pos = 0;
-                    while (pos < Inode.FileSize)
+                    var record = new DirectoryRecord(Context.Options.FileNameEncoding);
+                    var length = record.ReadFrom(remaining);
+                    if (record.Inode > Context.SuperBlock.InodesCount)
                     {
-                        content.ReadMaximum(blockSize * (long)relBlock, blockData, 0, (int)blockSize);
-
-                        var blockPos = 0;
-                        while (blockPos < blockSize)
-                        {
-                            var r = new DirectoryRecord(Context.Options.FileNameEncoding);
-                            var numRead = r.ReadFrom(blockData.AsSpan(blockPos, (int)(blockSize - blockPos)));
-
-                            if (r.Inode != 0 && r.Name != "." && r.Name != "..")
-                            {
-                                dirEntries.Add(new DirEntry(r));
-                            }
-
-                            blockPos += numRead;
-                        }
-
-                        ++relBlock;
-                        pos += blockSize;
+                        throw new IOException("Directory entry references an invalid inode");
                     }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(blockData);
+
+                    if (record.Inode != 0 && record.Name is not "." and not "..")
+                    {
+                        entries.Add(new DirEntry(record));
+                    }
+
+                    remaining = remaining[length..];
                 }
             }
 
-            return dirEntries;
+            return entries;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(blockData);
         }
     }
 

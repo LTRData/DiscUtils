@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.IO;
 using System.Text;
 using DiscUtils.CoreCompat;
 using DiscUtils.Streams;
@@ -49,17 +50,43 @@ internal struct DirectoryRecord : IByteArraySerializable
         _nameEncoding = nameEncoding;
     }
 
-    public int Size => MathUtilities.RoundUp(8 + Name.Length, 4);
+    public int Size { get; private set; }
 
+    // The caller supplies exactly the remainder of one directory block.
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
-        Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
-        var recordLen = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
-        int nameLen = buffer[6];
-        FileType = buffer[7];
-        Name = _nameEncoding.GetString(buffer.Slice(8, nameLen)).SanitizeFileName();
+        if (buffer.Length < 12)
+        {
+            throw new IOException("Incomplete ext directory record");
+        }
 
-        return recordLen;
+        Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
+        Size = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
+        // A 64 KiB record cannot be represented literally in rec_len.
+        if (buffer.Length == 65536 && Size is 0 or ushort.MaxValue)
+        {
+            Size = 65536;
+        }
+
+        var nameLen = buffer[6];
+        if (Size < 12 || (Size % 4) != 0 || Size > buffer.Length || nameLen > Size - 8)
+        {
+            throw new IOException("Invalid ext directory record length");
+        }
+
+        // Converted filesystems can retain type bytes after FILETYPE is cleared.
+        FileType = buffer[7];
+        if (Inode != 0)
+        {
+            if (nameLen == 0)
+            {
+                throw new IOException("Invalid ext directory entry name");
+            }
+
+            Name = _nameEncoding.GetString(buffer.Slice(8, nameLen)).SanitizeFileName();
+        }
+
+        return Size;
     }
 
     void IByteArraySerializable.WriteTo(Span<byte> buffer)
