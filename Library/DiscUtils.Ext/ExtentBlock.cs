@@ -28,40 +28,97 @@ namespace DiscUtils.Ext;
 
 internal struct ExtentBlock : IByteArraySerializable
 {
+    // ext4 allows at most five index levels above a leaf, including the inode root.
+    internal const int MaxDepth = 5;
+    private const int HeaderSize = 12;
+    private const int EntrySize = 12;
+
     public Extent[] Extents;
     public ExtentHeader Header;
     public ExtentIndex[] Index;
 
-    public int Size => 12 + Header.MaxEntries * 12;
+    public int Size => HeaderSize + Header.MaxEntries * EntrySize;
 
-    public int ReadFrom(ReadOnlySpan<byte> buffer)
+    public int ReadFrom(ReadOnlySpan<byte> buffer) => ReadFrom(buffer, null, null);
+
+    /// <summary>Validate the header against the actual node span before allocating either entry array.
+    /// A child must descend exactly one level and start at its parent's index key.</summary>
+    internal int ReadFrom(ReadOnlySpan<byte> buffer, int? expectedDepth, uint? expectedFirstBlock)
     {
+        if (buffer.Length < HeaderSize)
+        {
+            throw new IOException("Truncated extent header");
+        }
+
         Header = EndianUtilities.ToStruct<ExtentHeader>(buffer);
         if (Header.Magic != ExtentHeader.HeaderMagic)
         {
-            throw new IOException("Invalid extent header reading inode");
+            throw new IOException("Invalid extent header magic");
         }
 
-        if (Header.Depth == 0)
+        if (Header.Depth > MaxDepth || (expectedDepth.HasValue && Header.Depth != expectedDepth.Value))
         {
-            Index = null;
-            Extents = new Extent[Header.Entries];
-            for (var i = 0; i < Extents.Length; ++i)
-            {
-                Extents[i] = EndianUtilities.ToStruct<Extent>(buffer[(12 + i * 12)..]);
-            }
-        }
-        else
-        {
-            Extents = null;
-            Index = new ExtentIndex[Header.Entries];
-            for (var i = 0; i < Index.Length; ++i)
-            {
-                Index[i] = EndianUtilities.ToStruct<ExtentIndex>(buffer[(12 + i * 12)..]);
-            }
+            throw new IOException("Invalid extent tree depth");
         }
 
-        return 12 + Header.MaxEntries * 12;
+        var capacity = (buffer.Length - HeaderSize) / EntrySize;
+        if (Header.MaxEntries == 0 || Header.MaxEntries > capacity || Header.Entries > Header.MaxEntries ||
+            (Header.Depth != 0 && Header.Entries == 0))
+        {
+            throw new IOException("Invalid extent node capacity or entry count");
+        }
+
+        Extents = Header.Depth == 0 ? new Extent[Header.Entries] : null;
+        Index = Header.Depth == 0 ? null : new ExtentIndex[Header.Entries];
+        uint previous = 0;
+        for (var i = 0; i < Header.Entries; i++)
+        {
+            var entry = buffer.Slice(HeaderSize + i * EntrySize, EntrySize);
+            uint firstBlock;
+            if (Header.Depth == 0)
+            {
+                Extents[i] = EndianUtilities.ToStruct<Extent>(entry);
+                firstBlock = Extents[i].FirstLogicalBlock;
+            }
+            else
+            {
+                Index[i] = EndianUtilities.ToStruct<ExtentIndex>(entry);
+                firstBlock = Index[i].FirstLogicalBlock;
+            }
+
+            if (i == 0 ? expectedFirstBlock.HasValue && firstBlock != expectedFirstBlock.Value : firstBlock <= previous)
+            {
+                throw new IOException("Invalid extent logical block order");
+            }
+
+            previous = firstBlock;
+        }
+
+        return Size;
+    }
+
+    /// <summary>Check all child pointers in a loaded node before following any of them.
+    /// The mounted filesystem may occupy only a prefix of the backing stream.</summary>
+    internal readonly void ValidateIndexes(SuperBlock superBlock, ReadOnlySpan<long> ancestors)
+    {
+        if (Index == null)
+        {
+            return;
+        }
+
+        foreach (var entry in Index)
+        {
+            var block = entry.LeafPhysicalBlock;
+            if (block <= superBlock.FirstDataBlock || (ulong)block >= superBlock.TotalBlocks)
+            {
+                throw new IOException("Extent index points outside the filesystem data blocks");
+            }
+
+            if (ancestors.IndexOf(block) >= 0)
+            {
+                throw new IOException("Cyclic extent index");
+            }
+        }
     }
 
     void IByteArraySerializable.WriteTo(Span<byte> buffer)

@@ -378,33 +378,22 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     {
         if (node.Index != null)
         {
-            ExtentIndex? idxEntry = null;
-
-            if (node.Index.Length == 0)
+            // Each validated descent consumes one level. Keep only the current lookup's path
+            // so that a second lookup can legitimately visit the same blocks.
+            Span<long> path = stackalloc long[ExtentBlock.MaxDepth];
+            var visited = 0;
+            while (node.Index != null)
             {
-                return null;
-            }
-
-            if (node.Index[0].FirstLogicalBlock >= logicalBlock)
-            {
-                idxEntry = node.Index[0];
-            }
-            else
-            {
-                for (var i = 0; i < node.Index.Length; ++i)
+                var selected = 0;
+                while (selected + 1 < node.Index.Length && node.Index[selected + 1].FirstLogicalBlock <= logicalBlock)
                 {
-                    if (node.Index[i].FirstLogicalBlock > logicalBlock)
-                    {
-                        idxEntry = node.Index[i - 1];
-                        break;
-                    }
+                    selected++;
                 }
+
+                var index = node.Index[selected];
+                path[visited++] = index.LeafPhysicalBlock;
+                node = LoadExtentBlock(index, node.Header.Depth - 1, path[..visited]);
             }
-
-            idxEntry ??= node.Index[node.Index.Length - 1];
-
-            var subBlock = LoadExtentBlock(idxEntry.Value);
-            return FindExtent(subBlock, logicalBlock);
         }
 
         if (node.Extents != null)
@@ -438,11 +427,12 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         return null;
     }
 
-    private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry)
+    private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry, int expectedDepth, ReadOnlySpan<long> path)
     {
         var blockSize = _context.SuperBlock.BlockSize;
 
-        _context.RawStream.Position = idxEntry.LeafPhysicalBlock * blockSize;
+        // ValidateIndexes bounded the 48-bit address by TotalBlocks, which fits the mounted stream.
+        _context.RawStream.Position = checked(idxEntry.LeafPhysicalBlock * blockSize);
 
         byte[] allocated = null;
 
@@ -454,7 +444,9 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             _context.RawStream.ReadExactly(buffer);
 
-            var subBlock = EndianUtilities.ToStruct<ExtentBlock>(buffer);
+            var subBlock = new ExtentBlock();
+            subBlock.ReadFrom(buffer, expectedDepth, idxEntry.FirstLogicalBlock);
+            subBlock.ValidateIndexes(_context.SuperBlock, path);
 
             return subBlock;
         }

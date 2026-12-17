@@ -345,7 +345,9 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         Context.RawStream.ReadExactly(inodeData);
 
-        return EndianUtilities.ToStruct<Inode>(inodeData);
+        var inode = EndianUtilities.ToStruct<Inode>(inodeData);
+        inode.Extents.ValidateIndexes(superBlock, ReadOnlySpan<long>.Empty);
+        return inode;
     }
 
     public long ClusterToOffset(long cluster) => cluster * ClusterSize;

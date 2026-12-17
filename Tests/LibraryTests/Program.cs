@@ -130,6 +130,7 @@ public static class Program
     private static IsolatedScenarioGroup? FindGroup(string name) => name switch
     {
         ChildProcessRunnerScenarios.GroupName => ChildProcessRunnerScenarios.Group,
+        Ext.ExtentTreeTest.GroupName => Ext.ExtentTreeTest.Group,
         SizedDeflateStreamScenarios.GroupName => SizedDeflateStreamScenarios.Group,
         FatEncodingInitializationScenarios.GroupName => FatEncodingInitializationScenarios.Group,
         _ => null,

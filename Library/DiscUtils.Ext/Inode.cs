@@ -82,7 +82,8 @@ internal struct Inode : IByteArraySerializable
         }
         else if ((Flags & InodeFlags.ExtentsUsed) != 0)
         {
-            Extents = EndianUtilities.ToStruct<ExtentBlock>(buffer[40..]);
+            // i_block ends at i_generation, even in a large inode.
+            Extents = EndianUtilities.ToStruct<ExtentBlock>(buffer.Slice(40, 60));
         }
         else
         {
