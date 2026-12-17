@@ -132,6 +132,7 @@ public static class Program
         ChildProcessRunnerScenarios.GroupName => ChildProcessRunnerScenarios.Group,
         Ext.DirectoryRecordTest.GroupName => Ext.DirectoryRecordTest.Group,
         Ext.ExtentTreeTest.GroupName => Ext.ExtentTreeTest.Group,
+        Ext.IndirectFileReadTest.GroupName => Ext.IndirectFileReadTest.Group,
         SizedDeflateStreamScenarios.GroupName => SizedDeflateStreamScenarios.Group,
         FatEncodingInitializationScenarios.GroupName => FatEncodingInitializationScenarios.Group,
         _ => null,

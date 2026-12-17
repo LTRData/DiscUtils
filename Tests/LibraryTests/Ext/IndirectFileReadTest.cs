@@ -1,8 +1,15 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Linq;
+#if NETCOREAPP
+using System.Threading;
+#endif
 using System.Threading.Tasks;
 using DiscUtils.Ext;
+#if NETCOREAPP
+using LibraryTests.Helpers;
+#endif
 
 namespace LibraryTests.Ext;
 
@@ -11,16 +18,312 @@ public class IndirectFileReadTest
     [Fact]
     public async Task ReadAsyncFollowsLastIndirectEntryAtImageEnd()
     {
+        const int blockSize = Block;
+        const int dataBlock = 8;
+        const int lastIndirectFileBlock = FirstDouble - 1;
+        const int dataOffset = 19;
+        const string fileName = "tail";
+        byte[] expected = [0xCA, 0xFE, 0x12, 0x34, 0x56];
+        var image = CreateImage();
+        expected.CopyTo(image, (dataBlock * blockSize) + dataOffset);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var extent = Assert.Single(fs.PathToExtents(fileName));
+        Assert.Equal(dataBlock * blockSize, extent.Start);
+        Assert.Equal(blockSize, extent.Length);
+
+        using var file = fs.OpenFile(fileName, FileMode.Open, FileAccess.Read);
+        var position = lastIndirectFileBlock * blockSize + dataOffset;
+        var actual = new byte[expected.Length];
+
+        file.Position = position;
+        Assert.Equal(actual.Length, file.Read(actual, 0, actual.Length));
+        Assert.Equal(expected, actual);
+
+        Array.Clear(actual, 0, actual.Length);
+        file.Position = position;
+        Assert.Equal(actual.Length, await file.ReadAsync(actual, 0, actual.Length));
+        Assert.Equal(expected, actual);
+        Assert.Equal(position + actual.Length, file.Position);
+        Assert.Equal(dataBlock * blockSize + dataOffset + actual.Length, raw.Position);
+    }
+
+    private const int Block = 1024;
+    private const int FileInode = (5 * Block) + (10 * 128);
+    private const int FirstDouble = 12 + (Block / sizeof(uint));
+    private const int Data = 8 * Block;
+    private const int Inner = 9 * Block;
+    private const int Outer = 10 * Block;
+    private const int Blocks = 11;
+
+    // The backing stream has one extra block to distinguish volume bounds from EOF.
+    private static byte[] MappedImage(int logical)
+    {
+        var image = CreateImage();
+        Array.Resize(ref image, (Blocks + 1) * Block);
+        Array.Clear(image, Inner, Block);
+        Put(image, Block + 4, Blocks);
+        Put(image, FileInode + 4, (logical * Block) + 3);
+        Put(image, FileInode + 88, 0);
+        if (logical == 0)
+        {
+            Put(image, FileInode + 40, 8);
+        }
+        else
+        {
+            Put(image, Inner, 8);
+            if (logical == 12)
+            {
+                Put(image, FileInode + 88, 9);
+            }
+            else
+            {
+                Put(image, FileInode + 92, 10);
+                Put(image, Outer, 9);
+            }
+        }
+
+        "abc"u8.CopyTo(image.AsSpan(Data));
+        return image;
+    }
+
+    private static void Put(byte[] image, int offset, int value)
+        => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), checked((uint)value));
+
+    [Theory]
+    [InlineData(0, FileInode + 40, 1)]
+    [InlineData(0, FileInode + 40, Blocks)]
+    [InlineData(12, FileInode + 88, Blocks)]
+    [InlineData(12, Inner, Blocks)]
+    [InlineData(FirstDouble, FileInode + 92, Blocks)]
+    [InlineData(FirstDouble, Outer, Blocks)]
+    [InlineData(FirstDouble, Inner, Blocks)]
+    public async Task RejectsInvalidPointerBeforeIo(int logical, int field, int pointer)
+    {
+        var image = MappedImage(logical);
+        Put(image, field, pointer);
+        var original = (byte[])image.Clone();
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+            var bytes = new byte[] { 0xCC };
+            file.Position = logical * Block;
+            Assert.Throws<IOException>(() => file.Read(bytes, 0, 1));
+#if NETCOREAPP
+            Assert.Throws<IOException>(() => file.Read(bytes.AsSpan()));
+            await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
+#else
+            await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1));
+#endif
+            Assert.Equal(logical * Block, file.Position);
+            Assert.Equal(0xCC, bytes[0]);
+            Assert.Throws<IOException>(() => fs.PathToExtents("tail").ToArray());
+            Assert.Throws<IOException>(() => fs.PathToClusters("tail").ToArray());
+            Assert.True(fs.FileExists("tail"));
+        }
+
+        Assert.Equal(original, image);
+    }
+
+    [Theory]
+    [InlineData(0, FileInode + 40)]
+    [InlineData(12, FileInode + 88)]
+    [InlineData(12, Inner)]
+    [InlineData(FirstDouble, FileInode + 92)]
+    [InlineData(FirstDouble, Outer)]
+    [InlineData(FirstDouble, Inner)]
+    public async Task ZeroPointerLeavesAHole(int logical, int field)
+    {
+        var image = MappedImage(logical);
+        Put(image, field, 0);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 1, 2, 3, 4, 5 };
+        file.Position = logical * Block;
+        Assert.Equal(3, file.Read(bytes, 1, 4));
+        Assert.Equal(new byte[] { 1, 0, 0, 0, 5 }, bytes);
+        file.Position = logical * Block;
+        bytes[1] = 2;
+        Assert.Equal(3, await file.ReadAsync(bytes, 1, 4));
+        Assert.Equal(new byte[] { 1, 0, 0, 0, 5 }, bytes);
+        Assert.Empty(fs.PathToClusters("tail"));
+        Assert.Empty(fs.PathToExtents("tail"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12)]
+    [InlineData(FirstDouble)]
+    public async Task ShortPhysicalReadsCompleteTheRequestedSlice(int logical)
+    {
+        using var raw = new LimitedImage(MappedImage(logical));
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        var position = logical * Block;
+        var expected = new byte[] { 0xCC, 97, 98, 99, 0xCC };
+        var bytes = new byte[5];
+        raw.Maximum = 1;
+        bytes.AsSpan().Fill(0xCC);
+        file.Position = position;
+        Assert.Equal(3, file.Read(bytes, 1, 4));
+        Assert.Equal(expected, bytes);
+#if NETCOREAPP
+        bytes.AsSpan().Fill(0xCC);
+        file.Position = position;
+        Assert.Equal(3, file.Read(bytes.AsSpan(1, 4)));
+        Assert.Equal(expected, bytes);
+        bytes.AsSpan().Fill(0xCC);
+        file.Position = position;
+        Assert.Equal(3, await file.ReadAsync(bytes.AsMemory(1, 4)));
+        Assert.Equal(expected, bytes);
+        Assert.True(raw.AsyncReads >= (logical == FirstDouble ? 11 : logical == 12 ? 7 : 3));
+#endif
+        bytes.AsSpan().Fill(0xCC);
+        file.Position = position;
+        Assert.Equal(3, await file.ReadAsync(bytes, 1, 4));
+        Assert.Equal(expected, bytes);
+        Assert.Equal(file.Length, file.Position);
+        Assert.Equal(0, file.Read(bytes, 0, 1));
+        var range = Assert.Single(fs.PathToExtents("tail"));
+        Assert.Equal(Data, range.Start);
+        Assert.Equal(3, range.Length);
+        Assert.Equal(8, Assert.Single(fs.PathToClusters("tail")).Offset);
+        Assert.Equal(1, fs.GetAllocatedClustersCount("tail"));
+    }
+
+    private sealed class LimitedImage(byte[] image) : MemoryStream(image, writable: false)
+    {
+        public int Maximum { get; set; } = int.MaxValue;
+        public long StopAt { get; set; } = long.MaxValue;
+
+        // Fail only the targeted block so the outer pointer can still reach a truncated inner block.
+        private int Limit(int count)
+            => Position / Block == StopAt / Block
+                ? (int)Math.Min(Math.Min(count, Maximum), Math.Max(0, StopAt - Position))
+                : Math.Min(count, Maximum);
+
+        public override int Read(byte[] buffer, int offset, int count) => base.Read(buffer, offset, Limit(count));
+
+#if NETCOREAPP
+        public int AsyncReads { get; private set; }
+        public CancellationTokenSource? CancelOnRead { get; set; }
+
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Limit(buffer.Length)]);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            AsyncReads++;
+            CancelOnRead?.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            return new(Read(buffer.Span));
+        }
+#endif
+    }
+
+#if NETCOREAPP
+    [Theory]
+    [InlineData(Outer + 2)]
+    [InlineData(Inner + 2)]
+    public async Task TruncatedPointerIsNotAHole(int stop)
+    {
+        using var raw = new LimitedImage(MappedImage(FirstDouble));
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        file.Position = FirstDouble * Block;
+        var bytes = new byte[] { 0xCC };
+        raw.StopAt = stop;
+        Assert.Throws<EndOfStreamException>(() => file.Read(bytes, 0, 1));
+        await Assert.ThrowsAsync<EndOfStreamException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
+        Assert.Equal(0xCC, bytes[0]);
+        Assert.Equal(FirstDouble * Block, file.Position);
+        raw.StopAt = long.MaxValue;
+        Assert.Equal(97, file.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(FirstDouble)]
+    public async Task CancellationPreservesPositionAndAllowsRetry(int logical)
+    {
+        using var raw = new LimitedImage(MappedImage(logical));
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        using var source = new CancellationTokenSource();
+        raw.CancelOnRead = source;
+        file.Position = logical * Block;
+        var bytes = new byte[] { 0xCC };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => file.ReadAsync(bytes.AsMemory(), source.Token).AsTask());
+        Assert.Equal(logical * Block, file.Position);
+        Assert.Equal(0xCC, bytes[0]);
+        raw.CancelOnRead = null;
+        Assert.Equal(1, await file.ReadAsync(bytes.AsMemory()));
+        Assert.Equal(97, bytes[0]);
+    }
+
+    internal const string GroupName = "ext-physical";
+
+    internal static IsolatedScenarioGroup Group { get; } = new(GroupName, typeof(ExtFileSystem).Assembly,
+    [
+        new("journal", "rejected", CheckJournal, true),
+        new("truncated", "rejected", CheckTruncation, true)
+    ]);
+
+    [Theory]
+    [InlineData("journal")]
+    [InlineData("truncated")]
+    public void RequiredReadsTerminateInAChild(string scenario) => ChildProcessRunner.RunScenario(Group, scenario);
+
+    private static Task<string> CheckJournal()
+    {
+        var image = MappedImage(0);
+        const int journal = (5 * Block) + (7 * 128);
+        Put(image, Block + 92, 4);
+        Put(image, Block + 224, 8);
+        Put(image, journal, 0x81A4);
+        Put(image, journal + 4, Block);
+        Put(image, journal + 40, Blocks + 1);
+        using var raw = new MemoryStream(image, writable: false);
+        Assert.Throws<IOException>(() => new ExtFileSystem(raw));
+        Assert.True(raw.CanRead);
+        Put(image, journal + 40, 10);
+        BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(Outer), 0xC03B3998);
+        BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(Outer + 4), 4);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tail"));
+        return Task.FromResult("rejected");
+    }
+
+    private static async Task<string> CheckTruncation()
+    {
+        using var raw = new LimitedImage(MappedImage(0));
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        raw.StopAt = Data + 1;
+        var bytes = new byte[] { 1, 2, 3, 4, 5 };
+        Assert.Throws<EndOfStreamException>(() => file.Read(bytes, 1, 3));
+        Assert.Throws<EndOfStreamException>(() => file.Read(bytes.AsSpan(1, 3)));
+        await Assert.ThrowsAsync<EndOfStreamException>(() => file.ReadAsync(bytes.AsMemory(1, 3)).AsTask());
+        Assert.Equal(0, file.Position);
+        Assert.Equal(new byte[] { 1, 97, 3, 4, 5 }, bytes);
+        raw.StopAt = long.MaxValue;
+        Assert.Equal(3, await file.ReadAsync(bytes.AsMemory(1, 3)));
+        Assert.Equal(new byte[] { 1, 97, 98, 99, 5 }, bytes);
+        return "rejected";
+    }
+#endif
+
+    private static byte[] CreateImage()
+    {
         const int blockSize = 1024;
         const int rootBlock = 7;
         const int dataBlock = 8;
         const int indirectBlock = 9;
-        const int lastIndirectFileBlock = 12 + blockSize / sizeof(uint) - 1;
+        const int lastIndirectFileBlock = FirstDouble - 1;
         const int fileSize = (lastIndirectFileBlock + 1) * blockSize;
-        const int dataOffset = 19;
         const int inodeSize = 128;
-        const string fileName = "tail";
-        byte[] expected = [0xCA, 0xFE, 0x12, 0x34, 0x56];
 
         // Minimal dynamic-revision Ext image with one group, one sparse file and a legacy block map.
         var image = new byte[(indirectBlock + 1) * blockSize];
@@ -69,29 +372,9 @@ public class IndirectFileReadTest
         WriteDirectoryEntry(rootEntry + 12, 2, 12, 2, ".."u8);
         WriteDirectoryEntry(rootEntry + 24, fileInodeNumber, blockSize - 24, 1, "tail"u8);
 
-        expected.CopyTo(image, dataBlock * blockSize + dataOffset);
         Write32(image.Length - sizeof(uint), dataBlock);
 
-        using var raw = new MemoryStream(image, writable: false);
-        using var fs = new ExtFileSystem(raw);
-        var extent = Assert.Single(fs.PathToExtents(fileName));
-        Assert.Equal(dataBlock * blockSize, extent.Start);
-        Assert.Equal(blockSize, extent.Length);
-
-        using var file = fs.OpenFile(fileName, FileMode.Open, FileAccess.Read);
-        var position = lastIndirectFileBlock * blockSize + dataOffset;
-        var actual = new byte[expected.Length];
-
-        file.Position = position;
-        Assert.Equal(actual.Length, file.Read(actual, 0, actual.Length));
-        Assert.Equal(expected, actual);
-
-        Array.Clear(actual, 0, actual.Length);
-        file.Position = position;
-        Assert.Equal(actual.Length, await file.ReadAsync(actual, 0, actual.Length));
-        Assert.Equal(expected, actual);
-        Assert.Equal(position + actual.Length, file.Position);
-        Assert.Equal(dataBlock * blockSize + dataOffset + actual.Length, raw.Position);
+        return image;
 
         void WriteDirectoryEntry(int offset, uint inode, ushort length, byte type, ReadOnlySpan<byte> name)
         {
