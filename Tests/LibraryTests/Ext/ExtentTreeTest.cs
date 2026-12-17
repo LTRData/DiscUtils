@@ -103,7 +103,7 @@ public class ExtentTreeTest
         var physical = fs.PathToExtents("tree").ToArray();
         Assert.Equal(new long[] { Data * Block, 28 * Block, 24 * Block }, physical.Select(e => e.Start));
         Assert.Equal(new long[] { Block, 2 * Block, 3 }, physical.Select(e => e.Length));
-        // Stop at the known prefix. The next MoveNext is the separate P0b.3 regression.
+        // Full iteration is isolated in the allocation scenarios below.
         var ranges = fs.PathToClusters("tree").Take(3).ToArray();
         Assert.Equal(new long[] { Data, 28, 24 }, ranges.Select(r => r.Offset));
         Assert.Equal(new long[] { 1, 2, 1 }, ranges.Select(r => r.Count));
@@ -302,7 +302,6 @@ public class ExtentTreeTest
         var extent = Assert.Single(fs.PathToExtents("tree"));
         Assert.Equal(Data * Block, extent.Start);
         Assert.Equal(Block, extent.Length);
-        // Only the first range exercises lookup. Iterator completion is a separate defect.
         var range = fs.PathToClusters("tree").First();
         Assert.Equal(Data, range.Offset);
         Assert.Equal(1, range.Count);
@@ -330,11 +329,183 @@ public class ExtentTreeTest
         Assert.Equal(Data + 1, fs.PathToClusters("tree").Skip(1).First().Offset);
     }
 
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 1)]
+    [InlineData(Block, 1)]
+    [InlineData(Block + 1, 2)]
+    public void AllocationClipsPreallocationAtFileSize(int size, int expected)
+    {
+        var image = Tree(0);
+        Write32(image, Inode + 4, size);
+        Write16(image, Root + 16, 0x8003);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (expected == 0)
+        {
+            Assert.Empty(fs.PathToClusters("tree"));
+        }
+        else
+        {
+            var first = fs.PathToClusters("tree").First();
+            Assert.Equal(Data, first.Offset);
+            Assert.Equal(expected, first.Count);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 1)]
+    [InlineData(Blocks - 1, 2)]
+    [InlineData(Blocks, 1)]
+    public void AllocationRejectsInvalidPhysicalRunBeforeClipping(int physical, int length)
+    {
+        var image = Tree(0);
+        Write32(image, Root + 20, physical);
+        Write16(image, Root + 16, length);
+        RejectAllocation(image);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void AllocationRejectsOverlapAcrossLeafOrIndexKeys(int depth)
+    {
+        var image = Tree(depth);
+        Header(image, Root, depth, 2, 4);
+        Write16(image, (depth == 0 ? Root : Child * Block) + 16, 2);
+        if (depth == 0)
+        {
+            Leaf(image, Root + 24, 1, Data + 2);
+        }
+        else
+        {
+            Index(image, Root + 24, 1, Child + 1);
+            Header(image, (Child + 1) * Block, 0, 1, Capacity);
+            Leaf(image, (Child + 1) * Block + 12, 1, Data + 2);
+        }
+
+        RejectAllocation(image);
+    }
+
+    private static void RejectAllocation(byte[] image)
+    {
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.PathToClusters("tree").First());
+        Assert.Throws<IOException>(() => fs.PathToClusters("tree").First());
+        Assert.Equal(new byte[] { 0x55 }, fs.ReadAllBytes("ok"));
+    }
+
 #if NETCOREAPP
+    [Theory]
+    [InlineData("embedded")]
+    [InlineData("count")]
+    [InlineData("fragmented")]
+    [InlineData("sparse")]
+    public void AllocationCompletesInAChild(string scenario) => ChildProcessRunner.RunScenario(Group, scenario);
+
+    private static Task<string> CheckEmbeddedAllocation(bool countFirst)
+    {
+        var path = Path.Combine("bar", "blah.txt");
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var raw = Helpers.Helpers.LoadTestDataFileFromGZipFile("Ext", "data.ext4.dat.gz");
+            using var fs = new ExtFileSystem(raw);
+            Assert.Equal(12, fs.GetFileLength(path));
+            Assert.Equal(Block, fs.ClusterSize);
+            if (countFirst)
+            {
+                Assert.Equal(1, fs.GetAllocatedClustersCount(path));
+            }
+
+            // debugfs reports inode 16 and logical block zero at physical block 38.
+            using var ranges = fs.PathToClusters(path).GetEnumerator();
+            Assert.True(ranges.MoveNext());
+            Assert.Equal(38, ranges.Current.Offset);
+            Assert.Equal(1, ranges.Current.Count);
+            Assert.False(ranges.MoveNext());
+            Assert.Equal(1, fs.GetAllocatedClustersCount(path));
+            Assert.Equal(38, Assert.Single(fs.PathToClusters(path)).Offset);
+            var extent = Assert.Single(fs.PathToExtents(path));
+            Assert.Equal(38912, extent.Start);
+            Assert.Equal(12, extent.Length);
+        }
+
+        return Task.FromResult("complete");
+    }
+
+    private static Task<string> CheckFragmentedAllocation()
+    {
+        var image = Tree(2);
+        Write32(image, Inode + 4, (9 * Block) + 1);
+        Write32(image, Root + 12, 2);
+        Header(image, Child * Block, 1, 2, Capacity);
+        Index(image, (Child * Block) + 12, 2, Child + 1);
+        Index(image, (Child * Block) + 24, 7, Child + 2);
+        var first = (Child + 1) * Block;
+        Header(image, first, 0, 2, Capacity);
+        Leaf(image, first + 12, 2, Data);
+        Leaf(image, first + 24, 4, 29);
+        Write16(image, first + 28, 0x8002);
+        var second = (Child + 2) * Block;
+        Header(image, second, 0, 2, Capacity);
+        Leaf(image, second + 12, 7, Data + 1);
+        Leaf(image, second + 24, 10, Blocks - 1);
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var ranges = fs.PathToClusters("tree").ToArray();
+        Assert.Equal(new long[] { Data, 29, Data + 1 }, ranges.Select(r => r.Offset));
+        Assert.Equal(new long[] { 1, 2, 1 }, ranges.Select(r => r.Count));
+        Assert.Equal(4, fs.GetAllocatedClustersCount("tree"));
+        Assert.Equal(original, image);
+        return Task.FromResult("complete");
+    }
+
+    private static Task<string> CheckSparseAllocation()
+    {
+        const long size = (long)uint.MaxValue * Block;
+        var image = Tree(0);
+        Write32(image, Inode + 4, size & uint.MaxValue);
+        Write32(image, Inode + 108, size >> 32);
+        Header(image, Root, 0, 0, 4);
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            Assert.Empty(fs.PathToClusters("tree"));
+            Assert.Equal(0, fs.GetAllocatedClustersCount("tree"));
+        }
+
+        Header(image, Root, 0, 1, 4);
+        Write32(image, Root + 12, uint.MaxValue - 1);
+        Write32(image, Root + 20, Blocks - 1);
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            Assert.Equal(Blocks - 1, Assert.Single(fs.PathToClusters("tree")).Offset);
+            Assert.Equal(1, fs.GetAllocatedClustersCount("tree"));
+        }
+
+        Write16(image, Root + 16, 2);
+        Write32(image, Root + 20, Data);
+        RejectAllocation(image);
+        Write16(image, Root + 16, 1);
+        Write32(image, Inode + 4, (size + 1) & uint.MaxValue);
+        RejectAllocation(image);
+        Write32(image, Inode + 108, uint.MaxValue);
+        RejectAllocation(image);
+        return Task.FromResult("complete");
+    }
+
     internal const string GroupName = "ext-extent-tree";
 
     internal static IsolatedScenarioGroup Group { get; } = new(GroupName, typeof(ExtFileSystem).Assembly,
     [
+        new("embedded", "complete", () => CheckEmbeddedAllocation(false), true),
+        new("count", "complete", () => CheckEmbeddedAllocation(true), true),
+        new("fragmented", "complete", CheckFragmentedAllocation, true),
+        new("sparse", "complete", CheckSparseAllocation, true),
         new("self", "rejected", () => RejectCycle(2), true),
         new("ancestor", "rejected", () => RejectCycle(3), true)
     ]);

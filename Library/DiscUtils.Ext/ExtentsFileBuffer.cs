@@ -23,6 +23,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
@@ -51,59 +52,82 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        if (_inode.FileSize == 0)
+        var blockSize = _context.SuperBlock.BlockSize;
+        if (_inode.FileSize < 0 || blockSize == 0 || _inode.FileSize > (long)uint.MaxValue * blockSize)
+        {
+            throw new IOException("Invalid extent file size");
+        }
+
+        // DiscUtils reports filesystem blocks even on bigalloc volumes. Count the
+        // partial final block, but exclude preallocation wholly beyond EOF.
+        var blocks = MathUtilities.Ceil(_inode.FileSize, blockSize);
+        if (blocks == 0)
         {
             yield break;
         }
 
-        var blockSize = (int)_context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBlocksRemaining = _inode.FileSize;
-
-        var extents = _inode.Extents;
-
-        while (totalBlocksRemaining > 0)
+        var root = _inode.Extents;
+        var path = new long[root.Header.Depth];
+        foreach (var extent in EnumerateExtents(root, blocks, uint.MaxValue, path, 0))
         {
-            var logicalBlock = (uint)totalRead;
+            var count = Math.Min(blocks - extent.FirstLogicalBlock, extent.NumBlocks);
+            yield return new((long)extent.FirstPhysicalBlock, count);
+        }
+    }
 
-            int numRead;
-
-            var extent = FindExtent(extents, logicalBlock);
-
-            if (extent == null)
+    // Visit each mapped run once in logical order. The next index key bounds the
+    // entire preceding subtree, including a final run that starts before EOF.
+    private IEnumerable<Extent> EnumerateExtents(ExtentBlock node, long blocks, uint limit, long[] path, int depth)
+    {
+        if (node.Index != null)
+        {
+            for (var i = 0; i < node.Index.Length; i++)
             {
-                numRead = 1;
-            }
-            else if (extent.Value.FirstLogicalBlock > logicalBlock)
-            {
-                numRead =
-                    (int)
-                    Math.Min(totalBlocksRemaining,
-                        extent.Value.FirstLogicalBlock - logicalBlock);
-            }
-            else
-            {
-                var physicalBlock = logicalBlock - extent.Value.FirstLogicalBlock + (long)extent.Value.FirstPhysicalBlock;
-                var toRead =
-                    (int)
-                    Math.Min(totalBlocksRemaining,
-                        extent.Value.NumBlocks - (logicalBlock - extent.Value.FirstLogicalBlock));
-
-                if (toRead == 0)
+                var index = node.Index[i];
+                if (index.FirstLogicalBlock >= limit)
                 {
-                    numRead = blockSize;
-                }
-                else
-                {
-                    yield return new(physicalBlock, toRead);
+                    throw new IOException("Extent index exceeds its parent range");
                 }
 
-                numRead = toRead;
+                if (index.FirstLogicalBlock >= blocks)
+                {
+                    yield break;
+                }
+
+                var end = i + 1 < node.Index.Length ? Math.Min(limit, node.Index[i + 1].FirstLogicalBlock) : limit;
+                path[depth] = index.LeafPhysicalBlock;
+                var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
+                foreach (var extent in EnumerateExtents(child, blocks, end, path, depth + 1))
+                {
+                    yield return extent;
+                }
             }
 
-            totalBlocksRemaining -= numRead;
-            totalRead += numRead;
+            yield break;
+        }
+
+        if (depth != 0 && node.Extents.Length == 0)
+        {
+            throw new IOException("Empty indexed extent leaf");
+        }
+
+        for (var i = 0; i < node.Extents.Length; i++)
+        {
+            var extent = node.Extents[i];
+            if (extent.FirstLogicalBlock >= blocks)
+            {
+                yield break;
+            }
+
+            var end = i + 1 < node.Extents.Length ? Math.Min(limit, node.Extents[i + 1].FirstLogicalBlock) : limit;
+            if ((long)extent.FirstLogicalBlock + extent.NumBlocks > end ||
+                extent.FirstPhysicalBlock <= _context.SuperBlock.FirstDataBlock ||
+                extent.FirstPhysicalBlock + (ulong)extent.NumBlocks > _context.SuperBlock.TotalBlocks)
+            {
+                throw new IOException("Invalid allocation extent range");
+            }
+
+            yield return extent;
         }
     }
 
