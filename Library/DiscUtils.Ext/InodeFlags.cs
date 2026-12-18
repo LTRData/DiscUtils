@@ -51,5 +51,6 @@ internal enum InodeFlags : uint
     HugeFile = 0x00040000,
     ExtentsUsed = 0x00080000,
     Migrating = 0x00100000,
+    EaInode = 0x00200000,
     InlineData = 0x10000000
 }

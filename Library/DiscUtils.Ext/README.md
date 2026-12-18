@@ -28,6 +28,8 @@ Includes Unix metadata and file-to-cluster/extent mapping. This is a reader, not
 
 Opening an image now checks all 32 bits of the ext incompatible feature mask. Earlier versions could open images with unsupported high bits, including `ENCRYPT` and `CASEFOLD`, and return unreliable filenames or file contents. Detection still identifies these images as ext. Opening them throws `IOException` before directory traversal, even if individual files are unencrypted. Unknown compatible and read-only-compatible bits alone do not prevent read-only access.
 
+The UTC time getters now decode signed seconds, epoch bits and fractions, truncating nanoseconds to 100-nanosecond ticks. If a malformed fraction exceeds 999,999,999 nanoseconds, its whole second carries into the timestamp. `GetCreationTimeUtc` returns the recorded birth time, including a stored Unix epoch. When an inode has no birth-time field, the getter retains the historical fallback to the last inode change time (ctime). The public API cannot distinguish this fallback from a recorded birth time.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:

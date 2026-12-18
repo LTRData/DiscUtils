@@ -48,21 +48,21 @@ internal class File : IVfsFile
 
     public DateTime LastAccessTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.AccessTime).UtcDateTime;
+        get => Inode.AccessTimeUtc;
 
         set => throw new NotImplementedException();
     }
 
     public DateTime LastWriteTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.ModificationTime).UtcDateTime;
+        get => Inode.ModificationTimeUtc;
 
         set => throw new NotImplementedException();
     }
 
     public DateTime CreationTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.CreationTime).UtcDateTime;
+        get => Inode.BirthTimeUtc ?? Inode.ChangeTimeUtc;
 
         set => throw new NotImplementedException();
     }

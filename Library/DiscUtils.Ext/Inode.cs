@@ -28,8 +28,9 @@ namespace DiscUtils.Ext;
 
 internal struct Inode
 {
-    public uint AccessTime;
-    public uint CreationTime;
+    public DateTime AccessTimeUtc;
+    public DateTime ChangeTimeUtc;
+    public DateTime? BirthTimeUtc;
     public uint DeletionTime;
     public uint DirAcl;
     public uint[] DirectBlocks;
@@ -48,7 +49,7 @@ internal struct Inode
     public uint IndirectBlock;
     public ushort LinksCount;
     public ushort Mode;
-    public uint ModificationTime;
+    public DateTime ModificationTimeUtc;
     public uint TripleIndirectBlock;
     public ushort UserIdHigh;
     public ushort UserIdLow;
@@ -57,16 +58,38 @@ internal struct Inode
 
     public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
     {
+        const int legacySize = 128;
+        if (buffer.Length < legacySize || buffer.Length == legacySize + 1)
+        {
+            throw new IOException("Truncated ext inode");
+        }
+
+        var extraSize = buffer.Length == legacySize ? 0 : EndianUtilities.ToUInt16LittleEndian(buffer[legacySize..]);
+        if (extraSize > buffer.Length - legacySize || (extraSize % 4) != 0)
+        {
+            throw new IOException("Invalid ext inode extra size");
+        }
+
+        Flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
+        if ((Flags & InodeFlags.EaInode) != 0)
+        {
+            // EA value inodes repurpose the three legacy timestamps for attribute metadata.
+            throw new IOException("Unexpected ext attribute value inode");
+        }
+
+        // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
+        var fields = buffer[..(legacySize + extraSize)];
+        AccessTimeUtc = ReadTime(fields, 8, 140);
+        ChangeTimeUtc = ReadTime(fields, 12, 132);
+        ModificationTimeUtc = ReadTime(fields, 16, 136);
+        BirthTimeUtc = fields.Length >= 148 ? ReadTime(fields, 144, 148) : null;
+
         Mode = EndianUtilities.ToUInt16LittleEndian(buffer);
         UserIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[2..]);
         FileSize = EndianUtilities.ToUInt32LittleEndian(buffer[4..]);
-        AccessTime = EndianUtilities.ToUInt32LittleEndian(buffer[8..]);
-        CreationTime = EndianUtilities.ToUInt32LittleEndian(buffer[12..]);
-        ModificationTime = EndianUtilities.ToUInt32LittleEndian(buffer[16..]);
         DeletionTime = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
         GroupIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[24..]);
         LinksCount = EndianUtilities.ToUInt16LittleEndian(buffer[26..]);
-        Flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
 
         FastSymlink = null;
         Extents = default;
@@ -114,6 +137,17 @@ internal struct Inode
         FragmentSize = buffer[117];
         UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
         GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
+    }
+
+    private static DateTime ReadTime(ReadOnlySpan<byte> fields, int secondsOffset, int extraOffset)
+    {
+        var extra = fields.Length >= extraOffset + 4 ? EndianUtilities.ToUInt32LittleEndian(fields[extraOffset..]) : 0U;
+        var nanoseconds = extra >> 2;
+
+        // The low word is signed. Epoch bits add whole 2^32-second periods.
+        var seconds = EndianUtilities.ToInt32LittleEndian(fields[secondsOffset..]) + ((long)(extra & 3) << 32);
+        // AddTicks also carries a noncanonical fraction of a second or more without losing the inode.
+        return DateTimeOffset.FromUnixTimeSeconds(seconds).AddTicks(nanoseconds / 100).UtcDateTime;
     }
 
     private readonly bool IsFastSymlink(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
