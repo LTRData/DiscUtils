@@ -24,6 +24,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 using DiscUtils.Vfs;
@@ -304,6 +305,208 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     {
         var file = GetFile(path);
         return file.EnumerateAllocationClusters();
+    }
+
+    /// <inheritdoc/>
+    protected override DirEntry GetDirectoryEntry(string path) => Lookup(path, true).TargetEntry;
+
+    /// <inheritdoc/>
+    protected override (DirEntry TargetEntry, string TargetPath) ResolveSymlink(DirEntry entry, string path)
+        => Lookup(path, false);
+
+    // Keep the link budget across every component, including links inside another target.
+    // Ordinary lookup retains a dangling final link for the VFS metadata APIs. Explicit
+    // resolution instead needs a target and its path relative to the filesystem root.
+    private (DirEntry TargetEntry, string TargetPath) Lookup(string path, bool retainDanglingLink)
+    {
+        var pending = new Stack<string>();
+        var parents = new Stack<DirEntry>();
+        var ancestors = new HashSet<uint> { RootDirectory.InodeNumber };
+        var linksLeft = 40; // Linux MAXSYMLINKS per lookup
+        DirEntry dangling = null;
+        PushComponents(path);
+
+        while (pending.Count != 0)
+        {
+            var name = pending.Pop();
+            if (name == ".")
+            {
+                continue;
+            }
+
+            if (name == "..")
+            {
+                if (parents.Count != 0)
+                {
+                    ancestors.Remove(parents.Pop().Record.Inode);
+                }
+
+                continue;
+            }
+
+            var directory = parents.Count == 0 ? RootDirectory : OpenDirectory(parents.Peek());
+            var entry = directory.GetEntryByName(name);
+            if (entry == null)
+            {
+                return (dangling, path);
+            }
+
+            if (entry.IsSymlink)
+            {
+                if (linksLeft-- == 0)
+                {
+                    throw new IOException("Too many ext symbolic links");
+                }
+
+                if (retainDanglingLink && pending.Count == 0)
+                {
+                    dangling ??= entry;
+                }
+
+                if (GetFile(entry) is not Symlink link || link.FileLength <= 0 ||
+                    link.FileLength > Context.SuperBlock.BlockSize)
+                {
+                    throw new IOException("Invalid ext symbolic link");
+                }
+
+                var target = link.TargetPath;
+                if (target.Length == 0)
+                {
+                    return (dangling, path);
+                }
+
+                if (target[0] is '/' or '\\')
+                {
+                    parents.Clear();
+                    ancestors.Clear();
+                    ancestors.Add(RootDirectory.InodeNumber);
+                }
+
+                PushComponents(target);
+                continue;
+            }
+
+            if (!entry.IsDirectory)
+            {
+                if (pending.Count != 0)
+                {
+                    throw new IOException($"{name} is a file, not a directory");
+                }
+
+                parents.Push(entry);
+                break;
+            }
+
+            EnterDirectory(ancestors, entry.Record.Inode);
+            parents.Push(entry);
+        }
+
+        if (parents.Count != 0)
+        {
+            var resolved = retainDanglingLink
+                ? path
+                : string.Join(Utilities.DirectorySeparatorString, parents.Reverse().Select(static item => item.FileName));
+            return (parents.Peek(), resolved);
+        }
+
+        return (new DirEntry(new DirectoryRecord
+        {
+            Inode = RootDirectory.InodeNumber,
+            FileType = DirectoryRecord.FileTypeDirectory,
+            Name = Utilities.DirectorySeparatorString
+        }), Utilities.DirectorySeparatorString);
+
+        void PushComponents(string value)
+        {
+            var parts = value.Split(Utilities.PathSeparators, StringSplitOptions.RemoveEmptyEntries);
+            for (var i = parts.Length - 1; i >= 0; i--)
+            {
+                pending.Push(parts[i]);
+            }
+        }
+    }
+
+    private Directory OpenDirectory(DirEntry entry)
+        => GetFile(entry) as Directory ?? throw new IOException("Invalid ext directory reference");
+
+    private static void EnterDirectory(HashSet<uint> ancestors, uint inode)
+    {
+        if (!ancestors.Add(inode))
+        {
+            throw new IOException($"Ext directory cycle at inode {inode}");
+        }
+    }
+
+    /// <inheritdoc/>
+    public override IEnumerable<string> GetDirectories(string path, string searchPattern, SearchOption searchOption)
+        => searchOption == SearchOption.AllDirectories
+            ? SearchTree(path, searchPattern, true, false)
+            : base.GetDirectories(path, searchPattern, searchOption);
+
+    /// <inheritdoc/>
+    public override IEnumerable<string> GetFiles(string path, string searchPattern, SearchOption searchOption)
+        => searchOption == SearchOption.AllDirectories
+            ? SearchTree(path, searchPattern, false, true)
+            : base.GetFiles(path, searchPattern, searchOption);
+
+    /// <inheritdoc/>
+    public override IEnumerable<string> GetFileSystemEntries(string path, string searchPattern, SearchOption searchOption)
+        => searchOption == SearchOption.AllDirectories
+            ? SearchTree(path, searchPattern, true, true)
+            : base.GetFileSystemEntries(path, searchPattern, searchOption);
+
+    // Search follows links, so even a valid link to a parent can close a traversal cycle.
+    // Remove each inode on ascent to allow sibling aliases to the same subtree.
+    private IEnumerable<string> SearchTree(string path, string pattern, bool directories, bool files)
+    {
+        var filter = Utilities.ConvertWildcardsToRegEx(pattern, !IsCaseSensitive);
+        var ancestors = new HashSet<uint>();
+        var stack = new Stack<(uint Inode, string Path, IEnumerator<DirEntry> Entries)>();
+        try
+        {
+            Push(GetDirectory(path), IsRoot(path) ? Utilities.DirectorySeparatorString : path);
+            while (stack.Count != 0)
+            {
+                var current = stack.Peek();
+                if (!current.Entries.MoveNext())
+                {
+                    ancestors.Remove(current.Inode);
+                    stack.Pop().Entries.Dispose();
+                    continue;
+                }
+
+                var child = current.Entries.Current;
+                var fullPath = Utilities.CombinePaths(current.Path, FormatFileName(child.FileName));
+                var entry = child.IsSymlink ? ResolveSymlink(child, fullPath).TargetEntry : child;
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                if ((entry.IsDirectory ? directories : files) && (filter == null || filter(child.SearchName)))
+                {
+                    yield return fullPath;
+                }
+
+                if (entry.IsDirectory)
+                {
+                    Push(OpenDirectory(entry), fullPath);
+                }
+            }
+        }
+        finally
+        {
+            while (stack.Count != 0)
+            {
+                stack.Pop().Entries.Dispose();
+            }
+        }
+
+        void Push(Directory directory, string prefix)
+        {
+            EnterDirectory(ancestors, directory.InodeNumber);
+            stack.Push((directory.InodeNumber, prefix, directory.AllEntries.Values.GetEnumerator()));
+        }
     }
 
     protected override File ConvertDirEntryToFile(DirEntry dirEntry)

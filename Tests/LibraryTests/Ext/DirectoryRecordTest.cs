@@ -166,11 +166,152 @@ public class DirectoryRecordTest
         Reject(image);
     }
 
+    [Theory]
+    [InlineData(13, "X")] // Renamed dot
+    [InlineData(12, "X.")] // Renamed dot-dot
+    [InlineData(2, "back")] // Non-immediate ancestor
+    public void DirectoryCyclesAreVisibleButCannotBeEntered(int inode, string name)
+    {
+        var image = TreeImage();
+        Entry(image, 9 * Block, inode, 2, name);
+        var path = "one/sub/" + name;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            Assert.EndsWith(name, Assert.Single(fs.GetFileSystemEntries("one/sub")));
+            Assert.Single(fs.GetDirectories("one/sub", name));
+            Assert.Single(fs.GetDirectories("one/sub", "*"));
+            Assert.Throws<IOException>(() => fs.GetUnixFileInfo(path));
+            Assert.Throws<IOException>(() => fs.GetFileSystemEntries(path).ToArray());
+            Assert.True(fs.FileExists("file"));
+            Assert.Throws<IOException>(() => fs.GetDirectoryInfo(path).GetFiles().ToArray());
+        }
+    }
+
+    [Fact]
+    public void RecursiveSearchRevisitsSiblingAliasesAndHardLinks()
+    {
+        var image = TreeImage();
+        Entry(image, Data + 12, 12, 2, "one", 12);
+        Entry(image, Data + 24, 12, 2, "two");
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var paths = fs.GetFiles("", "fi*", SearchOption.AllDirectories).Select(p => p.Replace('\\', '/')).ToArray();
+        Assert.Equal(new[] { "/file", "/one/sub/file", "/two/sub/file" }, paths);
+        Assert.Equal(4, fs.GetDirectories("", "*", SearchOption.AllDirectories).Count());
+        Assert.Equal(7, fs.GetFileSystemEntries("", "*", SearchOption.AllDirectories).Count());
+        Assert.Equal(3, fs.Root.GetFiles("file", SearchOption.AllDirectories).Count());
+    }
+
+    [Fact]
+    public void LinkBudgetSpansComponentsAndResetsBetweenLookups()
+    {
+        var image = TreeImage();
+        Entry(image, 8 * Block, 14, 7, "up");
+        Link(image, 14, "..");
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var path = string.Concat(Enumerable.Repeat("one/up/", 40));
+        Assert.True(fs.FileExists(path + "file"));
+        Assert.Throws<IOException>(() => fs.FileExists(path + "one/up/file"));
+        Assert.True(fs.FileExists("one/up/file"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(Block + 1)]
+    public void InvalidLinkSizeCannotExposeStoredTarget(int size)
+    {
+        var image = Image(Block);
+        Entry(image, Data + 12, 14, 7, "link");
+        Link(image, 14, "file");
+        Write32(image, Root + (12 * 128) + 4, size);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("link"));
+        Assert.Throws<IOException>(() => fs.GetFiles("", "link").ToArray());
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Fact]
+    public void OrdinaryDirectoriesDoNotConsumeTheLinkBudget()
+    {
+        const int depth = 64;
+        const int firstData = 16;
+        var image = Image(Block);
+        Array.Resize(ref image, (firstData + depth + 1) * Block);
+        Write32(image, Block, 80);
+        Write32(image, Block + 4, image.Length / Block);
+        Write32(image, Block + 40, 80);
+        for (var level = 0; level <= depth; level++)
+        {
+            var inode = Root + (level * 128);
+            Write16(image, inode, 0x41ed);
+            Write32(image, inode + 4, Block);
+            Write32(image, inode + 40, firstData + level);
+            var offset = (firstData + level) * Block;
+            if (level == depth)
+            {
+                Entry(image, offset, 80, 1, "end");
+                Write16(image, Root + (78 * 128), 0x81a4);
+            }
+            else
+            {
+                Entry(image, offset, level + 3, 2, "sub");
+            }
+        }
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var path = string.Concat(Enumerable.Repeat("/sub", depth)) + "/end";
+        Assert.True(fs.FileExists(path));
+        Assert.Equal(path, Assert.Single(fs.GetFiles("", "end", SearchOption.AllDirectories)).Replace('\\', '/'));
+    }
+
+    private static byte[] TreeImage()
+    {
+        var image = Image(Block);
+        Entry(image, Data + 12, 12, 2, "one");
+        Entry(image, 8 * Block, 13, 2, "sub");
+        Entry(image, 9 * Block, 11, 1, "file");
+        for (var i = 0; i < 2; i++)
+        {
+            var inode = Root + ((10 + i) * 128);
+            Write16(image, inode, 0x41ed);
+            Write32(image, inode + 4, Block);
+            Write32(image, inode + 40, 8 + i);
+        }
+
+        return image;
+    }
+
+    private static void Entry(byte[] image, int offset, int inode, byte type, string name, int length = 0)
+    {
+        Write32(image, offset, inode);
+        Write16(image, offset + 4, length == 0 ? Block - (offset % Block) : length);
+        image[offset + 6] = (byte)name.Length;
+        image[offset + 7] = type;
+        System.Text.Encoding.ASCII.GetBytes(name, 0, name.Length, image, offset + 8);
+    }
+
+    private static void Link(byte[] image, int number, string target)
+    {
+        var inode = Root + ((number - 2) * 128);
+        Write16(image, inode, 0xa1ff);
+        Write32(image, inode + 4, target.Length);
+        System.Text.Encoding.ASCII.GetBytes(target, 0, target.Length, image, inode + 40);
+    }
+
 #if NETCOREAPP
     internal const string GroupName = "ext-directory";
 
     internal static IsolatedScenarioGroup Group { get; } = new(GroupName, typeof(ExtFileSystem).Assembly,
     [
+        new("ancestor", "rejected", () => RejectCycle("ancestor"), true),
+        new("parent-link", "rejected", () => RejectCycle("parent-link"), true),
+        new("mutual", "rejected", () => RejectCycle("mutual"), true),
+        new("self", "rejected", () => RejectCycle("self"), true),
         new("unwritten", "rejected", () => RejectZeroBlock(true), true),
         new("hole", "rejected", () => RejectZeroBlock(false), true),
         new("legacy", "listed", CheckLegacyBlock, true),
@@ -183,6 +324,55 @@ public class DirectoryRecordTest
     [InlineData("legacy")]
     [InlineData("short")]
     public void ZeroLengthsTerminateInAChild(string scenario) => ChildProcessRunner.RunScenario(Group, scenario);
+
+    [Theory]
+    [InlineData("ancestor")]
+    [InlineData("parent-link")]
+    [InlineData("mutual")]
+    [InlineData("self")]
+    public void CyclesTerminateInAChild(string scenario) => ChildProcessRunner.RunScenario(Group, scenario);
+
+    private static Task<string> RejectCycle(string scenario)
+    {
+        var image = TreeImage();
+        if (scenario == "ancestor")
+        {
+            Entry(image, 9 * Block, 12, 2, "loop");
+        }
+        else
+        {
+            Entry(image, 9 * Block, 14, 7, "loop");
+            if (scenario == "mutual")
+            {
+                Entry(image, 9 * Block, 14, 7, "loop", 12);
+                Entry(image, (9 * Block) + 12, 15, 7, "next");
+                Link(image, 14, "next");
+                Link(image, 15, "/one/sub/loop");
+            }
+            else
+            {
+                Link(image, 14, scenario == "self" ? "loop" : "..");
+            }
+        }
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (scenario == "parent-link")
+        {
+            Assert.True(fs.DirectoryExists("one/sub/loop"));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.DirectoryExists("one/sub/loop"));
+        }
+
+        Assert.Throws<IOException>(() => fs.GetDirectories("", "*", SearchOption.AllDirectories).ToArray());
+        Assert.Throws<IOException>(() => fs.GetFiles("", "missing", SearchOption.AllDirectories).ToArray());
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("", "*", SearchOption.AllDirectories).ToArray());
+        Assert.Throws<IOException>(() => fs.Root.GetFiles("*", SearchOption.AllDirectories).ToArray());
+        Assert.True(fs.FileExists("file"));
+        return Task.FromResult("rejected");
+    }
 
     private static Task<string> RejectZeroBlock(bool unwritten)
     {
