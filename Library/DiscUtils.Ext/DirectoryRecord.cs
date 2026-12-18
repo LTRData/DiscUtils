@@ -30,17 +30,7 @@ namespace DiscUtils.Ext;
 
 internal struct DirectoryRecord : IByteArraySerializable
 {
-    public const byte FileTypeUnknown = 0;
-    public const byte FileTypeRegularFile = 1;
-    public const byte FileTypeDirectory = 2;
-    public const byte FileTypeCharacterDevice = 3;
-    public const byte FileTypeBlockDevice = 4;
-    public const byte FileTypeFifo = 5;
-    public const byte FileTypeSocket = 6;
-    public const byte FileTypeSymlink = 7;
-
     private readonly Encoding _nameEncoding;
-    public byte FileType;
 
     public uint Inode;
     public string Name;
@@ -68,14 +58,14 @@ internal struct DirectoryRecord : IByteArraySerializable
             Size = 65536;
         }
 
+        // Names are limited to 255 bytes. Converted volumes can retain a type
+        // in byte 7 even after FILETYPE is cleared. Never use it to classify entries.
         var nameLen = buffer[6];
         if (Size < 12 || (Size % 4) != 0 || Size > buffer.Length || nameLen > Size - 8)
         {
             throw new IOException("Invalid ext directory record length");
         }
 
-        // Converted filesystems can retain type bytes after FILETYPE is cleared.
-        FileType = buffer[7];
         if (Inode != 0)
         {
             if (nameLen == 0)

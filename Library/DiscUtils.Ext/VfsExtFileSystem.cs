@@ -76,6 +76,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         Context = new Context
         {
             RawStream = stream,
+            ReadInodeType = ReadInodeType,
             SuperBlock = superblock,
             Options = (ExtFileSystemOptions)Options
         };
@@ -268,7 +269,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         var file = GetFile(path);
         var inode = file.Inode;
 
-        var fileType = (UnixFileType)((inode.Mode >> 12) & 0xff);
+        var fileType = inode.FileType;
 
         uint deviceId = 0;
         if (fileType is UnixFileType.Character or UnixFileType.Block)
@@ -406,9 +407,8 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return (new DirEntry(new DirectoryRecord
         {
             Inode = RootDirectory.InodeNumber,
-            FileType = DirectoryRecord.FileTypeDirectory,
             Name = Utilities.DirectorySeparatorString
-        }), Utilities.DirectorySeparatorString);
+        }, static _ => UnixFileType.Directory), Utilities.DirectorySeparatorString);
 
         void PushComponents(string value)
         {
@@ -506,12 +506,12 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     protected override File ConvertDirEntryToFile(DirEntry dirEntry)
     {
         var inode = GetInode(dirEntry.Record.Inode);
-        if (dirEntry.Record.FileType == DirectoryRecord.FileTypeDirectory)
+        if (inode.FileType == UnixFileType.Directory)
         {
             return new Directory(Context, dirEntry.Record.Inode, inode);
         }
 
-        if (dirEntry.Record.FileType == DirectoryRecord.FileTypeSymlink)
+        if (inode.FileType == UnixFileType.Link)
         {
             return new Symlink(Context, dirEntry.Record.Inode, inode);
         }
@@ -519,7 +519,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return new File(Context, dirEntry.Record.Inode, inode);
     }
 
-    private Inode GetInode(uint inodeNum)
+    private long GetInodeOffset(uint inodeNum)
     {
         var superBlock = Context.SuperBlock;
         if (inodeNum == 0 || inodeNum > superBlock.InodesCount)
@@ -537,9 +537,23 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         var block = groupOffset / inodesPerBlock;
         var blockOffset = groupOffset - block * inodesPerBlock;
 
-        Context.RawStream.Position = (inodeBlockGroup.InodeTableBlock + block) * (long)superBlock.BlockSize +
-                                     blockOffset * superBlock.InodeSize;
+        return ((inodeBlockGroup.InodeTableBlock + block) * (long)superBlock.BlockSize) +
+               (blockOffset * superBlock.InodeSize);
+    }
 
+    // Listing needs only i_mode. Do not parse unrelated extent trees or cache whole inodes.
+    private UnixFileType ReadInodeType(uint inodeNum)
+    {
+        Span<byte> mode = stackalloc byte[sizeof(ushort)];
+        Context.RawStream.Position = GetInodeOffset(inodeNum);
+        Context.RawStream.ReadExactly(mode);
+        return Inode.TypeFromMode(EndianUtilities.ToUInt16LittleEndian(mode));
+    }
+
+    private Inode GetInode(uint inodeNum)
+    {
+        var superBlock = Context.SuperBlock;
+        Context.RawStream.Position = GetInodeOffset(inodeNum);
         Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
 
         Context.RawStream.ReadExactly(inodeData);

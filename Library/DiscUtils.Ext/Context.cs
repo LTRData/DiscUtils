@@ -20,6 +20,7 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
+using System;
 using System.IO;
 using DiscUtils.Vfs;
 
@@ -27,6 +28,8 @@ namespace DiscUtils.Ext;
 
 internal class Context : VfsContext
 {
+    public Func<uint, UnixFileType> ReadInodeType { get; set; }
+
     public ExtFileSystemOptions Options { get; set; }
 
     public override Stream RawStream { get; set; }

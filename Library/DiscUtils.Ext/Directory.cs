@@ -69,7 +69,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     {
                         try
                         {
-                            entries.Add(new DirEntry(record));
+                            entries.Add(new DirEntry(record, Context.ReadInodeType));
                         }
                         catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
                         {

@@ -54,7 +54,9 @@ internal struct Inode
     public ushort UserIdHigh;
     public ushort UserIdLow;
 
-    public UnixFileType FileType => (UnixFileType)((Mode >> 12) & 0xff);
+    public UnixFileType FileType => TypeFromMode(Mode);
+
+    internal static UnixFileType TypeFromMode(ushort mode) => (UnixFileType)(mode >> 12);
 
     public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
     {

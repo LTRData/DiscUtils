@@ -189,6 +189,84 @@ public class DirectoryRecordTest
         }
     }
 
+    [Theory]
+    [InlineData(false, 0, 0, 0)]
+    [InlineData(false, 1, 2, 1)]
+    [InlineData(true, 0, 0, 0)]
+    [InlineData(true, 1, 2, 1)]
+    [InlineData(true, 7, 7, 2)]
+    [InlineData(true, 255, 255, 255)]
+    [InlineData(true, 2, 1, 7)]
+    public void InodeModeDeterminesEntryType(bool fileType, byte directory, byte file, byte link)
+    {
+        var image = TreeImage();
+        Write32(image, Block + 96, fileType ? 0x42 : 0x40);
+        Entry(image, Data + 12, 12, directory, "one", 12);
+        Entry(image, Data + 24, 14, link, "alias");
+        Entry(image, 8 * Block, 13, directory, "sub");
+        Entry(image, 9 * Block, 11, file, "file");
+        Link(image, 14, "one/sub");
+        var inode = Root + (9 * 128);
+        Write32(image, inode + 4, 1);
+        Write32(image, inode + 40, 10);
+        image[10 * Block] = 0x5a;
+        var original = (byte[])image.Clone();
+        foreach (var first in new[] { "one/sub/file", "file" })
+        {
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            using var stream = fs.OpenFile(first, FileMode.Open, FileAccess.Read);
+            Assert.Equal(0x5a, stream.ReadByte());
+            Assert.True(fs.DirectoryExists("one/sub"));
+            Assert.True(fs.DirectoryExists("alias"));
+            Assert.True(fs.FileExists("alias/file"));
+            Assert.False(fs.DirectoryExists("one/sub/file"));
+            Assert.Single(fs.GetDirectories("", "on*"));
+            Assert.Single(fs.GetFiles("one/sub", "fi*"));
+            Assert.Equal(3, fs.Root.GetDirectories("*", SearchOption.AllDirectories).Count());
+            Assert.Equal(3, fs.Root.GetFiles("fi*", SearchOption.AllDirectories).Count());
+            using var nested = fs.GetFileInfo("alias/file").OpenRead();
+            Assert.Equal(0x5a, nested.ReadByte());
+        }
+
+        Assert.Equal(original, image);
+    }
+
+    [Fact]
+    public void FailedModeReadLeavesSiblingUsableAndRetriesOnlyUntilSuccess()
+    {
+        var image = TreeImage();
+        image[Data + 19] = 0;
+        using var raw = new ModeReadImage(image);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("file"));
+        Assert.Equal(0, raw.Attempts);
+        Assert.Throws<IOException>(() => fs.DirectoryExists("one"));
+        Assert.True(fs.FileExists("file"));
+        Assert.True(fs.DirectoryExists("one"));
+        Assert.True(fs.DirectoryExists("one"));
+        Assert.Equal(2, raw.Attempts);
+    }
+
+    private sealed class ModeReadImage(byte[] image) : MemoryStream(image, writable: false)
+    {
+        public int Attempts { get; private set; }
+
+        public override long Position
+        {
+            get => base.Position;
+            set
+            {
+                if (value == Root + (10 * 128) && ++Attempts == 1)
+                {
+                    throw new IOException("Transient inode seek failure");
+                }
+
+                base.Position = value;
+            }
+        }
+    }
+
     [Fact]
     public void RecursiveSearchRevisitsSiblingAliasesAndHardLinks()
     {
