@@ -25,6 +25,8 @@ dotnet add package LTRData.DiscUtils.Ntfs
 
 Supports alternate data streams, security descriptors, reparse points, hard links and allocation metadata through NTFS-specific APIs. Formatting is available through NtfsFileSystem.Format. Support for these APIs does not imply support for every Windows NTFS feature.
 
+When creating entries without an explicit security descriptor, directories inherit container-inheritable ACEs and carry object-only ACEs as inherit-only for descendant files. Files receive effective object-inheritable ACEs. No-propagate entries stop at the immediate child. Creating an existing directory leaves its security descriptor unchanged.
+
 ### Files optimized by Data Deduplication
 
 | Operation on an existing optimized file | Default NTFS behavior |

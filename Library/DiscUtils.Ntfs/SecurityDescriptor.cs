@@ -138,18 +138,24 @@ internal sealed class SecurityDescriptor : IByteArraySerializable, IDiagnosticTr
             newAcl = new RawAcl(parentAcl.Revision, parentAcl.Count);
             foreach (var ace in parentAcl)
             {
-                if ((ace.AceFlags & inheritTest) != 0)
+                // [MS-DTYP] 2.5.3.4.4. A directory can carry an object-only ACE for files
+                // further down the tree even though the ACE does not apply to the directory.
+                var effective = (ace.AceFlags & inheritTest) != 0;
+                var propagate = isContainer && (ace.AceFlags & AceFlags.NoPropagateInherit) == 0
+                    && (ace.AceFlags & (AceFlags.ObjectInherit | AceFlags.ContainerInherit)) != 0;
+                if (effective || propagate)
                 {
                     var newAce = ace.Copy();
-
-                    var newFlags = ace.AceFlags;
-                    if ((newFlags & AceFlags.NoPropagateInherit) != 0)
+                    var newFlags = ace.AceFlags & ~AceFlags.InheritOnly;
+                    if (!propagate)
                     {
-                        newFlags &=
-                            ~(AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.NoPropagateInherit);
+                        newFlags &= ~AceFlags.InheritanceFlags;
+                    }
+                    else if (!effective)
+                    {
+                        newFlags |= AceFlags.InheritOnly;
                     }
 
-                    newFlags &= ~AceFlags.InheritOnly;
                     newFlags |= AceFlags.Inherited;
 
                     newAce.AceFlags = newFlags;
