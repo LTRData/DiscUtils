@@ -2025,21 +2025,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                         }
                     }
 
+                    var newSd = options.SecurityDescriptor
+                        ?? SecurityDescriptor.CalcNewObjectDescriptor(DoGetSecurity(focusDir), isContainer: true);
                     var childDir = Directory.CreateNew(_context, newDirAttrs);
                     try
                     {
                         childDirEntry = AddFileToDirectory(childDir, focusDir, pathElements[i], options);
-
-                        var parentSd = DoGetSecurity(focusDir);
-                        RawSecurityDescriptor newSd;
-                        if (options.SecurityDescriptor is not null)
-                        {
-                            newSd = options.SecurityDescriptor;
-                        }
-                        else
-                        {
-                            newSd = SecurityDescriptor.CalcNewObjectDescriptor(parentSd, false);
-                        }
 
                         DoSetSecurity(childDir, newSd);
                         childDirEntry.Value.UpdateFrom(childDir);
