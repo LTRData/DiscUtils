@@ -67,33 +67,47 @@ internal class FileBuffer : Buffer, IFileBuffer
         return (long)block * sb.BlockSize;
     }
 
-    private (uint Block, int? Outer, int? Inner) GetBlockPath(long logical)
+    private (uint Block, int? Top, int? Outer, int? Inner) GetBlockPath(long logical)
     {
         if (logical < _inode.DirectBlocks.Length)
         {
-            return (_inode.DirectBlocks[logical], null, null);
+            return (_inode.DirectBlocks[logical], null, null, null);
         }
 
         logical -= _inode.DirectBlocks.Length;
         var entries = _context.SuperBlock.BlockSize / sizeof(uint);
         if (logical < entries)
         {
-            return (_inode.IndirectBlock, null, (int)logical);
+            return (_inode.IndirectBlock, null, null, (int)logical);
         }
 
         logical -= entries;
         if (logical < (long)entries * entries)
         {
-            return (_inode.DoubleIndirectBlock, (int)(logical / entries), (int)(logical % entries));
+            return (_inode.DoubleIndirectBlock, null, (int)(logical / entries), (int)(logical % entries));
         }
 
-        throw new NotSupportedException("Triple indirection");
+        logical -= (long)entries * entries;
+        var branchSize = (long)entries * entries;
+        if (logical < branchSize * entries)
+        {
+            return (_inode.TripleIndirectBlock, (int)(logical / branchSize),
+                (int)((logical / entries) % entries), (int)(logical % entries));
+        }
+
+        throw new IOException("Ext logical block exceeds the legacy block map");
     }
 
     private long ResolveBlock(long logical)
     {
         var path = GetBlockPath(logical);
         var offset = BlockOffset(path.Block);
+        if (offset != 0 && path.Top.HasValue)
+        {
+            _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
+            offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
+        }
+
         if (offset != 0 && path.Outer.HasValue)
         {
             _context.RawStream.Position = offset + (path.Outer.Value * sizeof(uint));
@@ -113,6 +127,12 @@ internal class FileBuffer : Buffer, IFileBuffer
     {
         var path = GetBlockPath(logical);
         var offset = BlockOffset(path.Block);
+        if (offset != 0 && path.Top.HasValue)
+        {
+            _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
+            offset = BlockOffset(await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false));
+        }
+
         if (offset != 0 && path.Outer.HasValue)
         {
             _context.RawStream.Position = offset + (path.Outer.Value * sizeof(uint));
@@ -133,12 +153,71 @@ internal class FileBuffer : Buffer, IFileBuffer
         // i_blocks counts sectors including metadata. Only i_size bounds logical lookups.
         var blockSize = _context.SuperBlock.BlockSize;
         var blocks = MathUtilities.Ceil(CheckedLength(), blockSize);
-        for (var logical = 0L; logical < blocks; logical++)
+        var entries = blockSize / sizeof(uint);
+        var doubleSize = (long)entries * entries;
+        if (blocks > _inode.DirectBlocks.Length + entries + doubleSize + doubleSize * entries)
         {
-            var offset = ResolveBlock(logical);
-            if (offset != 0)
+            throw new IOException("Ext file size exceeds the legacy block map");
+        }
+
+        var logical = 0L;
+        foreach (var pointer in _inode.DirectBlocks)
+        {
+            if (logical >= blocks)
             {
-                yield return new(offset, Math.Min(blockSize, _inode.FileSize - (logical * blockSize)));
+                yield break;
+            }
+
+            foreach (var extent in EnumerateBranch(pointer, logical++, 0, 1, blocks))
+            {
+                yield return extent;
+            }
+        }
+
+        foreach (var extent in EnumerateBranch(_inode.IndirectBlock, logical, 1, entries, blocks))
+        {
+            yield return extent;
+        }
+
+        logical += entries;
+        foreach (var extent in EnumerateBranch(_inode.DoubleIndirectBlock, logical, 2, doubleSize, blocks))
+        {
+            yield return extent;
+        }
+
+        logical += doubleSize;
+        foreach (var extent in EnumerateBranch(_inode.TripleIndirectBlock, logical, 3, doubleSize * entries, blocks))
+        {
+            yield return extent;
+        }
+    }
+
+    // Depth is determined by the inode slot and decreases at each level.
+    // Missing pointers skip their entire logical subtree.
+    private IEnumerable<StreamExtent> EnumerateBranch(uint pointer, long logical, int depth, long capacity, long blocks)
+    {
+        if (pointer == 0 || logical >= blocks)
+        {
+            yield break;
+        }
+
+        var offset = BlockOffset(pointer);
+        var blockSize = _context.SuperBlock.BlockSize;
+        if (depth == 0)
+        {
+            yield return new(offset, Math.Min(blockSize, _inode.FileSize - logical * blockSize));
+            yield break;
+        }
+
+        var entries = blockSize / sizeof(uint);
+        var childCapacity = capacity / entries;
+        for (var index = 0; index < entries && logical < blocks; index++, logical += childCapacity)
+        {
+            _context.RawStream.Position = offset + index * sizeof(uint);
+            var child = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
+            foreach (var extent in EnumerateBranch(child, logical, depth - 1, childCapacity, blocks))
+            {
+                yield return extent;
             }
         }
     }

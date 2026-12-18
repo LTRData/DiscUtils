@@ -194,6 +194,129 @@ public class IndirectFileReadTest
         Assert.Equal(1, fs.GetAllocatedClustersCount("tail"));
     }
 
+    [Theory]
+    [InlineData(1024, 0, true)]
+    [InlineData(4096, 0, true)]
+    [InlineData(1024, 1, true)]
+    [InlineData(4096, 1, true)]
+    [InlineData(4096, 2, true)]
+    [InlineData(4096, 3, true)]
+    [InlineData(4096, 4, true)]
+    [InlineData(1024, 0, false)]
+    [InlineData(4096, 0, false)]
+    public async Task TripleIndirectDataAndHoles(int size, int missingDepth, bool laterBranch)
+    {
+        var image = CreateImage();
+        var expanded = new byte[16 * size];
+        Array.Copy(image, Block, expanded, Block, Block);
+        Array.Copy(image, 2 * Block, expanded, Math.Max(2048, size), Block);
+        Array.Copy(image, 5 * Block, expanded, 5 * size, 2 * Block);
+        Array.Copy(image, 7 * Block, expanded, 7 * size, Block);
+        Put(expanded, Block, size == Block ? 16 : 32);
+        Put(expanded, Block + 40, size == Block ? 16 : 32);
+        Put(expanded, Block + 4, 16);
+        Put(expanded, Block + 20, size == Block ? 1 : 0);
+        Put(expanded, Block + 24, size == Block ? 0 : 2);
+        Put(expanded, Block + 28, size == Block ? 0 : 2);
+        Put(expanded, 5 * size + 128 + 4, size);
+        BinaryPrimitives.WriteUInt16LittleEndian(expanded.AsSpan(7 * size + 28), (ushort)(size - 24));
+
+        var inode = 5 * size + 10 * 128;
+        var entries = size / 4;
+        var firstTriple = 12L + entries + (long)entries * entries;
+        var logical = laterBranch ? firstTriple + (long)entries * entries + entries + 1 : firstTriple;
+        var index = laterBranch ? 4 : 0;
+        var length = logical * size + 3;
+        BinaryPrimitives.WriteUInt32LittleEndian(expanded.AsSpan(inode + 4), unchecked((uint)length));
+        Put(expanded, inode + 108, (int)(length >> 32));
+        Put(expanded, inode + 88, 0);
+        Put(expanded, inode + 92, 0);
+        Put(expanded, inode + 96, missingDepth == 1 ? 0 : 11);
+        Put(expanded, 11 * size + index, missingDepth == 2 ? 0 : 10);
+        Put(expanded, 10 * size + index, missingDepth == 3 ? 0 : 9);
+        Put(expanded, 9 * size + index, missingDepth == 4 ? 0 : 8);
+        "abc"u8.CopyTo(expanded.AsSpan(8 * size));
+
+        if (!laterBranch)
+        {
+            Put(expanded, inode + 92, 12);
+            Put(expanded, 12 * size + size - 4, 13);
+            Put(expanded, 13 * size + size - 4, 14);
+            expanded[15 * size - 1] = 0x7f;
+        }
+
+        var original = (byte[])expanded.Clone();
+        using var raw = new LimitedImage(expanded);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        var expected = missingDepth == 0 ? new byte[] { 0, 97, 98, 99 } : new byte[4];
+        if (!laterBranch)
+        {
+            expected[0] = 0x7f;
+        }
+
+        var actual = new byte[4];
+        var position = logical * size - 1;
+        Assert.Equal(length, file.Length);
+        raw.Maximum = 1;
+        file.Position = position;
+        actual.AsSpan().Fill(0xcc);
+        Assert.Equal(4, file.Read(actual, 0, 4));
+        Assert.Equal(expected, actual);
+#if NETCOREAPP
+        if (missingDepth == 0)
+        {
+            using var source = new CancellationTokenSource();
+            file.Position = logical * size;
+            actual.AsSpan().Fill(0xcc);
+            raw.CancelOnRead = source;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => file.ReadAsync(actual.AsMemory(), source.Token).AsTask());
+            Assert.Equal(logical * size, file.Position);
+            Assert.Equal(0xcc, actual[0]);
+            raw.CancelOnRead = null;
+        }
+
+        file.Position = position;
+        actual.AsSpan().Fill(0xcc);
+        Assert.Equal(4, file.Read(actual.AsSpan()));
+        Assert.Equal(expected, actual);
+        file.Position = position;
+        actual.AsSpan().Fill(0xcc);
+        Assert.Equal(4, await file.ReadAsync(actual.AsMemory()));
+        Assert.Equal(expected, actual);
+#endif
+        file.Position = position;
+        actual.AsSpan().Fill(0xcc);
+        Assert.Equal(4, await file.ReadAsync(actual, 0, 4));
+        Assert.Equal(expected, actual);
+        Assert.Equal(length, file.Position);
+        Assert.Equal(0, file.Read(actual, 0, 4));
+        if (missingDepth == 0)
+        {
+            var extents = fs.PathToExtents("tail").ToArray();
+            Assert.Equal(laterBranch ? 1 : 2, extents.Length);
+            if (!laterBranch)
+            {
+                Assert.Equal(14 * size, extents[0].Start);
+                Assert.Equal(size, extents[0].Length);
+            }
+
+            var extent = extents[extents.Length - 1];
+            Assert.Equal(8 * size, extent.Start);
+            Assert.Equal(3, extent.Length);
+            Assert.Equal(laterBranch ? new long[] { 8 } : new long[] { 14, 8 },
+                fs.PathToClusters("tail").Select(range => range.Offset));
+            Assert.Equal(laterBranch ? 1 : 2, fs.GetAllocatedClustersCount("tail"));
+        }
+        else
+        {
+            Assert.Empty(fs.PathToExtents("tail"));
+            Assert.Empty(fs.PathToClusters("tail"));
+        }
+
+        Assert.Equal(original, expanded);
+    }
+
     private sealed class LimitedImage(byte[] image) : MemoryStream(image, writable: false)
     {
         public int Maximum { get; set; } = int.MaxValue;
