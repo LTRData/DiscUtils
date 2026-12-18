@@ -100,7 +100,7 @@ public class NtfsFileSystemTest
         var inheritedSd = ntfs.GetSecurity(@$"dir{Path.DirectorySeparatorChar}subdir");
 
         Assert.NotNull(inheritedSd);
-        Assert.Equal("O:BAG:BAD:(A;ID;GA;;;BA)", inheritedSd.GetSddlForm(AccessControlSections.All));
+        Assert.Equal("O:BAG:BAD:(A;ID;FA;;;BA)", inheritedSd.GetSddlForm(AccessControlSections.All));
 
         using (ntfs.OpenFile(@$"dir{Path.DirectorySeparatorChar}subdir{Path.DirectorySeparatorChar}file", FileMode.Create, FileAccess.ReadWrite))
         {

@@ -17,6 +17,7 @@ dotnet add package LTRData.DiscUtils.Ntfs
 | Read files and directories | Yes |
 | Create / format a filesystem | Yes |
 | Modify files and directories | Yes, with a writable backing stream |
+| Generic access rights on inherited ACEs | Maps generic read, write, execute and all access to file rights on effective ACEs. Inherit-only ACEs retain the generic mask. Explicit descriptors and creator SIDs are unchanged. |
 | NTFS `$LogFile` journal analysis and recovery | Yes, for supported records and safe recovery states |
 | WOF-compressed files (`compact /exe`: XPRESS 4K/8K/16K, LZX) | Read, decompressed transparently; WIM-backed (WIMBoot) files read as their stubs |
 | Files optimized by Windows Server Data Deduplication | Transparent read-only access to the unnamed stream through `LTRData.DiscUtils.DeduplicationRole`. Set `NtfsOptions.ReadDeduplicatedFiles` to `false` for raw stub access |
