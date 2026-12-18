@@ -50,5 +50,6 @@ internal enum InodeFlags : uint
     TopDir = 0x00020000,
     HugeFile = 0x00040000,
     ExtentsUsed = 0x00080000,
-    Migrating = 0x00100000
+    Migrating = 0x00100000,
+    InlineData = 0x10000000
 }

@@ -22,7 +22,9 @@
 
 using DiscUtils.Streams;
 using DiscUtils.Vfs;
+using System;
 using System.IO;
+using System.Text;
 
 namespace DiscUtils.Ext;
 
@@ -35,9 +37,26 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
     {
         get
         {
-            var content = FileContent;
-            var data = content.ReadExactly(0, (int)content.Capacity);
-            return EndianUtilities.BytesToZString(data, 0, data.Length).Replace('/', Path.DirectorySeparatorChar);
+            var data = Inode.FastSymlink ?? FileContent.ReadExactly(0, (int)FileLength);
+            if (Array.IndexOf(data, (byte)0) >= 0)
+            {
+                throw new IOException("Invalid null byte in ext symbolic link");
+            }
+
+            try
+            {
+                var target = Context.Options.FileNameEncoding.GetString(data);
+                if (target.Length == 0)
+                {
+                    throw new IOException("Empty ext symbolic link target");
+                }
+
+                return target.Replace('/', Path.DirectorySeparatorChar);
+            }
+            catch (DecoderFallbackException ex)
+            {
+                throw new IOException("Invalid ext symbolic link encoding", ex);
+            }
         }
     }
 }

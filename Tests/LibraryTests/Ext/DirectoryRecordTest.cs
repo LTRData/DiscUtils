@@ -269,6 +269,209 @@ public class DirectoryRecordTest
         Assert.Equal(path, Assert.Single(fs.GetFiles("", "end", SearchOption.AllDirectories)).Replace('\\', '/'));
     }
 
+    [Theory]
+    [InlineData(4, false, false)]
+    [InlineData(4, false, true)]
+    [InlineData(59, false, true)]
+    [InlineData(4, true, true)] // A short target may still be block-backed.
+    [InlineData(60, true, false)]
+    [InlineData(100, true, true)]
+    [InlineData(4095, true, true)]
+    public void LinkAllocationAndLengthAreIndependent(int length, bool externalData, bool externalAttributes)
+    {
+        var target = new string('/', length - 4) + "file";
+        var image = LinkImage(target, externalData, externalAttributes);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(11, fs.GetUnixFileInfo("link").Inode);
+        Assert.Single(fs.GetFiles("", "li*"));
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DanglingLinkDoesNotReadTargetBytesAsPointers(bool externalAttributes)
+    {
+        var image = LinkImage("target-007", false, externalAttributes);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.Throws<FileNotFoundException>(() => fs.GetUnixFileInfo("link"));
+            Assert.False(fs.FileExists("link"));
+            Assert.Equal(11, fs.GetUnixFileInfo("file").Inode);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 0, 8)]
+    [InlineData(0x8, 0x40000, 1)] // HUGE_FILE stores filesystem blocks.
+    [InlineData(0x200, 0, 32)] // BIGALLOC charges a full 16 KiB cluster.
+    [InlineData(0x208, 0x40000, 4)]
+    public void AttributeAllocationUsesOnDiskUnits(int features, int flags, int count)
+    {
+        var image = LinkImage("file", false, true);
+        Write32(image, Block + 100, features);
+        if ((features & 0x200) != 0)
+        {
+            Write32(image, Block + 28, 4);
+            Write32(image, Block + 36, 2048);
+        }
+
+        Write32(image, LinkInode + 28, count);
+        Write32(image, LinkInode + 32, flags);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(11, fs.GetUnixFileInfo("link").Inode);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinkUsesConfiguredNameEncoding(bool externalData)
+    {
+        var image = LinkImage("file", externalData, false);
+        "éle"u8.CopyTo(image.AsSpan(LinkDirectory + 8));
+        "éle"u8.CopyTo(image.AsSpan(externalData ? 8 * LinkBlock : LinkInode + 40));
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw, new DiscUtils.FileSystemParameters
+        {
+            FileNameEncoding = new System.Text.UTF8Encoding(false, true)
+        });
+        Assert.Equal(11, fs.GetUnixFileInfo("link").Inode);
+    }
+
+    [Fact]
+    public void StrictDecoderRejectsMalformedLink()
+    {
+        var image = LinkImage("file", false, false);
+        image[LinkInode + 40] = 0xff;
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw, new DiscUtils.FileSystemParameters
+        {
+            FileNameEncoding = new System.Text.UTF8Encoding(false, true)
+        });
+        Assert.Throws<IOException>(() => fs.FileExists("link"));
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FastLinkTakesPrecedenceOverExtentsFlag(bool externalAttributes)
+    {
+        var image = LinkImage("file", false, externalAttributes);
+        Write32(image, LinkInode + 32, 0x80000);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(11, fs.GetUnixFileInfo("link").Inode);
+    }
+
+    [Fact]
+    public void ExtentBackedLinkWithAttributesUsesTheDataExtent()
+    {
+        var image = LinkImage("file", true, true);
+        Write32(image, LinkInode + 32, 0x80000);
+        Write16(image, LinkInode + 40, 0xf30a);
+        Write16(image, LinkInode + 42, 1);
+        Write16(image, LinkInode + 44, 4);
+        Write16(image, LinkInode + 56, 1);
+        Write32(image, LinkInode + 60, 8);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(11, fs.GetUnixFileInfo("link").Inode);
+    }
+
+    [Theory]
+    [InlineData(4, 3)] // No terminator at the declared length
+    [InlineData(4, 5)] // Early terminator
+    [InlineData(4, 60)] // No room for a terminator
+    [InlineData(28, 0)] // Missing charge for the external attribute block
+    [InlineData(28, 7)] // Fewer sectors than the attribute cluster
+    [InlineData(32, 0x10000000)] // Unsupported inline data
+    [InlineData(104, 16)] // Attribute block past the volume
+    public void RejectsMalformedFastLink(int field, int value)
+    {
+        var image = LinkImage("file", false, field is 28 or 104);
+        Write32(image, LinkInode + field, value);
+        RejectLink(image);
+    }
+
+    [Fact]
+    public void HighAttributeAddressCannotAliasALowBlock()
+    {
+        var image = LinkImage("file", true, true);
+        Write32(image, Block + 96, 0xc2);
+        Write16(image, Block + 254, 64);
+        Write16(image, LinkInode + 118, 1);
+        RejectLink(image);
+    }
+
+    [Fact]
+    public void HighSectorCountCannotAliasZero()
+    {
+        var image = LinkImage("file", false, false);
+        Write32(image, Block + 100, 8);
+        Write16(image, LinkInode + 116, 1);
+        RejectLink(image);
+    }
+
+    [Fact]
+    public void OneByteTargetResolvesToRoot()
+    {
+        var image = LinkImage("/", false, true);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(2, fs.GetUnixFileInfo("link").Inode);
+    }
+
+    [Fact]
+    public void SlowLinkMustLeaveRoomForTerminator()
+    {
+        var image = LinkImage(new string('/', LinkBlock - 4) + "file", true, false);
+        RejectLink(image);
+    }
+
+    [Fact]
+    public void SlowLinkCannotResolveATruncatedPrefix()
+    {
+        var image = LinkImage("file", true, false);
+        Write32(image, LinkInode + 4, 5);
+        RejectLink(image);
+    }
+
+    private static void RejectLink(byte[] image)
+    {
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("link"));
+        Assert.True(fs.FileExists("file"));
+        Assert.Throws<IOException>(() => fs.FileExists("link"));
+    }
+
+    private const int LinkBlock = 4096;
+    private const int LinkDirectory = 7 * LinkBlock;
+    private const int LinkInode = (4 * LinkBlock) + (13 * 128);
+
+    // Inode 14 stores the target inline or in block 8. Block 12 accounts for external attributes.
+    private static byte[] LinkImage(string target, bool externalData, bool externalAttributes)
+    {
+        var image = Image(LinkBlock);
+        Entry(image, LinkDirectory + 12, 14, 7, "link", LinkBlock - 12);
+        Write16(image, LinkInode, 0xa1ff);
+        Write32(image, LinkInode + 4, target.Length);
+        Write32(image, LinkInode + 28, (externalData ? 8 : 0) + (externalAttributes ? 8 : 0));
+        Write32(image, LinkInode + 104, externalAttributes ? 12 : 0);
+        if (externalData)
+        {
+            Write32(image, LinkInode + 40, 8);
+        }
+
+        System.Text.Encoding.ASCII.GetBytes(target, 0, target.Length, image, externalData ? 8 * LinkBlock : LinkInode + 40);
+        return image;
+    }
+
     private static byte[] TreeImage()
     {
         var image = Image(Block);
@@ -437,7 +640,7 @@ public class DirectoryRecordTest
     private static byte[] Image(int size)
     {
         var image = new byte[16 * size];
-        var log = size == Block ? 0 : 6;
+        var log = size == Block ? 0 : size == LinkBlock ? 2 : 6;
         var inodes = Math.Max(16, size / 128);
         Write32(image, Block, inodes);
         Write32(image, Block + 4, 16);

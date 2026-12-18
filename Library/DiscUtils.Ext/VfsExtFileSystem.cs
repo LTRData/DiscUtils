@@ -363,18 +363,12 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                     dangling ??= entry;
                 }
 
-                if (GetFile(entry) is not Symlink link || link.FileLength <= 0 ||
-                    link.FileLength > Context.SuperBlock.BlockSize)
+                if (GetFile(entry) is not Symlink link || link.Inode.FileType != UnixFileType.Link)
                 {
                     throw new IOException("Invalid ext symbolic link");
                 }
 
                 var target = link.TargetPath;
-                if (target.Length == 0)
-                {
-                    return (dangling, path);
-                }
-
                 if (target[0] is '/' or '\\')
                 {
                     parents.Clear();
@@ -550,7 +544,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         Context.RawStream.ReadExactly(inodeData);
 
-        var inode = EndianUtilities.ToStruct<Inode>(inodeData);
+        var inode = new Inode(inodeData, superBlock);
         inode.Extents.ValidateIndexes(superBlock, ReadOnlySpan<long>.Empty);
         return inode;
     }

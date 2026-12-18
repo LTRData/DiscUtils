@@ -26,10 +26,9 @@ using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
 
-internal struct Inode : IByteArraySerializable
+internal struct Inode
 {
     public uint AccessTime;
-    public uint BlocksCount;
     public uint CreationTime;
     public uint DeletionTime;
     public uint DirAcl;
@@ -38,7 +37,6 @@ internal struct Inode : IByteArraySerializable
 
     public ExtentBlock Extents;
     public byte[] FastSymlink;
-    public uint FileAcl;
     public long FileSize;
     public uint FileVersion;
     public InodeFlags Flags;
@@ -57,9 +55,7 @@ internal struct Inode : IByteArraySerializable
 
     public UnixFileType FileType => (UnixFileType)((Mode >> 12) & 0xff);
 
-    public int Size => throw new NotImplementedException();
-
-    public int ReadFrom(ReadOnlySpan<byte> buffer)
+    public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
     {
         Mode = EndianUtilities.ToUInt16LittleEndian(buffer);
         UserIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[2..]);
@@ -70,15 +66,21 @@ internal struct Inode : IByteArraySerializable
         DeletionTime = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
         GroupIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[24..]);
         LinksCount = EndianUtilities.ToUInt16LittleEndian(buffer[26..]);
-        BlocksCount = EndianUtilities.ToUInt32LittleEndian(buffer[28..]);
         Flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
 
         FastSymlink = null;
         Extents = default;
         DirectBlocks = null;
-        if (FileType == UnixFileType.Link && BlocksCount == 0)
+        if (FileType == UnixFileType.Link && IsFastSymlink(buffer, superBlock))
         {
-            FastSymlink = buffer.Slice(40, 60).ToArray();
+            // Linux checks fast links before the extents flag. The target and its terminator
+            // must both fit in the 60-byte i_block field.
+            if (FileSize >= 60 || buffer[40 + (int)FileSize] != 0)
+            {
+                throw new IOException("Invalid ext fast symbolic link");
+            }
+
+            FastSymlink = buffer.Slice(40, (int)FileSize).ToArray();
         }
         else if ((Flags & InodeFlags.ExtentsUsed) != 0)
         {
@@ -99,7 +101,6 @@ internal struct Inode : IByteArraySerializable
         }
 
         FileVersion = EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
-        FileAcl = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
         DirAcl = EndianUtilities.ToUInt32LittleEndian(buffer[108..]);
         
         if (FileType == UnixFileType.Regular
@@ -113,13 +114,38 @@ internal struct Inode : IByteArraySerializable
         FragmentSize = buffer[117];
         UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
         GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
-
-        return 128;
     }
 
-    void IByteArraySerializable.WriteTo(Span<byte> buffer)
+    private readonly bool IsFastSymlink(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
     {
-        throw new NotImplementedException();
+        if (FileSize <= 0 || FileSize >= superBlock.BlockSize || (Flags & InodeFlags.InlineData) != 0)
+        {
+            throw new IOException("Invalid ext symbolic link");
+        }
+
+        long attributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
+        if (superBlock.Has64Bit)
+        {
+            attributeBlock |= (long)EndianUtilities.ToUInt16LittleEndian(buffer[118..]) << 32;
+        }
+
+        // An external attribute block charges one allocation cluster to i_blocks.
+        // Compare in the stored units to avoid overflowing a large block count.
+        var hugeFile = (superBlock.ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.HugeFile) != 0;
+        long blocks = EndianUtilities.ToUInt32LittleEndian(buffer[28..]);
+        if (hugeFile)
+        {
+            blocks |= (long)EndianUtilities.ToUInt16LittleEndian(buffer[116..]) << 32;
+        }
+
+        var unitsPerBlock = hugeFile && (Flags & InodeFlags.HugeFile) != 0 ? 1 : superBlock.BlockSize / 512;
+        var attributeUnits = attributeBlock == 0 ? 0 : superBlock.BlocksPerCluster * unitsPerBlock;
+        if ((ulong)attributeBlock >= superBlock.TotalBlocks || blocks < attributeUnits)
+        {
+            throw new IOException("Invalid ext symbolic link attribute allocation");
+        }
+
+        return blocks == attributeUnits;
     }
 
     public IBuffer GetContentBuffer(Context context)
