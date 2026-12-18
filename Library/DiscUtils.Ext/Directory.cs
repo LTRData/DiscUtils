@@ -67,7 +67,17 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
                     if (record.Inode != 0 && record.Name is not "." and not "..")
                     {
-                        entries.Add(new DirEntry(record));
+                        try
+                        {
+                            entries.Add(new DirEntry(record));
+                        }
+                        catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
+                        {
+                            var offset = pos + (blockSize - remaining.Length);
+                            throw new IOException(
+                                $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {offset} " +
+                                $"(inodes {previous.Record.Inode} and {record.Inode})", ex);
+                        }
                     }
 
                     remaining = remaining[length..];

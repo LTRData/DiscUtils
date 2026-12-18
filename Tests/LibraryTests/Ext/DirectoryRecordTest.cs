@@ -78,8 +78,10 @@ public class DirectoryRecordTest
         CheckListing(image);
     }
 
-    [Fact]
-    public void FailedChildListingLeavesSiblingAccessible()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedChildListingLeavesSiblingAccessible(bool duplicate)
     {
         var image = Image(Block);
         Write16(image, Data + 16, Block - 12);
@@ -92,12 +94,68 @@ public class DirectoryRecordTest
         Write32(image, child + 4, Block);
         Write32(image, child + 40, 8);
         Array.Copy(image, Data, image, Data + Block, Block);
-        Write16(image, Data + Block + 16, Block);
+        if (duplicate)
+        {
+            Array.Copy(image, Data, image, Data + Block + 12, 12);
+            Write16(image, Data + Block + 16, Block - 12);
+        }
+        else
+        {
+            Write16(image, Data + Block + 16, Block);
+        }
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            var first = Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+            Assert.True(fs.FileExists("file"));
+            var lookup = Assert.Throws<IOException>(() => fs.FileExists("bad/file"));
+            var retry = Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+            Assert.Equal(first.Message, lookup.Message);
+            Assert.Equal(first.Message, retry.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData(11)]
+    [InlineData(12)]
+    public void DuplicateInLaterBlockRejectsLookupAndListing(int inode)
+    {
+        var image = TwoBlocks();
+        Write32(image, Data + Block, inode);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
-        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+        var lookup = Assert.Throws<IOException>(() => fs.FileExists("file"));
+        Assert.Contains("Duplicate ext directory name 'file' in inode 2 at offset 1024", lookup.Message);
+        Assert.Contains($"inodes 11 and {inode}", lookup.Message);
+        var listing = Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+        Assert.Equal(lookup.Message, listing.Message);
+    }
+
+    [Fact]
+    public void DistinctNamesCanShareAnInodeAndUnusedNamesAreIgnored()
+    {
+        var image = TwoBlocks();
+        Write32(image, Data + Block, 0);
+        CheckListing(image);
+
+        Write32(image, Data + Block, 11);
+        "File"u8.CopyTo(image.AsSpan(Data + Block + 8));
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(2, fs.GetFileSystemEntries("").Count());
         Assert.True(fs.FileExists("file"));
-        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("bad").ToArray());
+        Assert.True(fs.FileExists("File"));
+    }
+
+    private static byte[] TwoBlocks()
+    {
+        var image = Image(Block);
+        Write32(image, Root + 4, 2 * Block);
+        Write32(image, Root + 44, 8);
+        Array.Copy(image, Data, image, Data + Block, Block);
+        return image;
     }
 
     [Fact]
