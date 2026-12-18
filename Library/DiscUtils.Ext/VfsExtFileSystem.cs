@@ -24,6 +24,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
@@ -45,10 +46,12 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         | IncompatibleFeatures.ChecksumSeed;
 
     private readonly List<BlockGroup> _blockGroups = [];
+    private readonly Encoding _volumeNameEncoding;
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new ExtFileSystemOptions(parameters))
     {
+        _volumeNameEncoding = parameters?.FileNameEncoding;
         stream.Position = 1024;
 
         Span<byte> superblockData = stackalloc byte[1024];
@@ -262,7 +265,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
     public override string FriendlyName => "EXT-family";
 
-    public override string VolumeLabel => Context.SuperBlock.VolumeName;
+    public override string VolumeLabel => Context.SuperBlock.GetVolumeName(_volumeNameEncoding);
 
     public UnixFileSystemInfo GetUnixFileInfo(string path)
     {

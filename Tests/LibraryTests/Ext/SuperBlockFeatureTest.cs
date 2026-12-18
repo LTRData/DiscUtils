@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
+using System.Text;
 
 namespace LibraryTests.Ext;
 
@@ -85,6 +86,79 @@ public class SuperBlockFeatureTest
         Assert.False(fs.CanWrite);
         Assert.Equal("hello world\n"u8.ToArray(), fs.ReadAllBytes(Path.Combine("bar", "blah.txt")));
         Assert.Equal(original, image);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("ordinary", "ordinary")]
+    [InlineData("1234567890ABCDEF", "1234567890ABCDEF")]
+    [InlineData("caf\u00c3\u00a9", "caf\u00e9")]
+    [InlineData("caf\u00e9", "caf\u00e9")]
+    [InlineData("caf\u00c3\u00a9\0\u00ff", "caf\u00e9")]
+    [InlineData("\0\u00ff", "")]
+    [InlineData("caf\u00c3\u00a9\u00ff", "caf\u00c3\u00a9\u00ff")]
+    [InlineData("12345678901234\u00c3\u00a9", "12345678901234\u00e9")]
+    [InlineData("123456789012345\u00c3", "123456789012345\u00c3")]
+    [InlineData("  label  ", "  label  ")]
+    [InlineData("\u00ef\u00bb\u00bfname", "\ufeffname")]
+    public void VolumeLabelUsesBoundedUtf8WithLatin1Fallback(string bytes, string expected)
+    {
+        var image = ImageWithLabel(bytes);
+        var original = (byte[])image.Clone();
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            Assert.Equal(expected, fs.VolumeLabel);
+            Assert.Equal("hello world\n"u8.ToArray(), fs.ReadAllBytes(Path.Combine("bar", "blah.txt")));
+            Assert.Equal(expected, fs.VolumeLabel);
+        }
+
+        using var reopened = new MemoryStream(image, writable: false);
+        using var detected = Detect(reopened).Open(reopened);
+        Assert.Equal(expected, detected.VolumeLabel);
+        Assert.Equal(original, image);
+    }
+
+    [Theory]
+    [InlineData(28591, "caf\u00c3\u00a9", "caf\u00c3\u00a9")]
+    [InlineData(65001, "caf\u00c3\u00a9", "caf\u00e9")]
+    [InlineData(65001, "caf\u00e9", "caf\ufffd")]
+    [InlineData(20127, "caf\u00e9", "caf?")]
+    public void ExplicitEncodingTakesPrecedence(int codePage, string bytes, string expected)
+    {
+        var image = ImageWithLabel(bytes);
+        var parameters = new FileSystemParameters { FileNameEncoding = Encoding.GetEncoding(codePage) };
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw, parameters))
+        {
+            Assert.Equal(expected, fs.VolumeLabel);
+        }
+
+        using var reopened = new MemoryStream(image, writable: false);
+        using var detected = Detect(reopened).Open(reopened, parameters);
+        Assert.Equal(expected, detected.VolumeLabel);
+    }
+
+    [Fact]
+    public void ExplicitStrictDecoderDoesNotPreventAccessToFiles()
+    {
+        var image = ImageWithLabel("caf\u00e9");
+        var parameters = new FileSystemParameters { FileNameEncoding = new UTF8Encoding(false, true) };
+        using var raw = new MemoryStream(image, writable: false);
+        using var detected = Detect(raw).Open(raw, parameters);
+        Assert.Throws<DecoderFallbackException>(() => detected.VolumeLabel);
+        Assert.Equal("hello world\n"u8.ToArray(), detected.ReadAllBytes(Path.Combine("bar", "blah.txt")));
+        Assert.Throws<DecoderFallbackException>(() => detected.VolumeLabel);
+    }
+
+    private static byte[] ImageWithLabel(string bytes)
+    {
+        var image = LoadImage();
+        var field = image.AsSpan(SuperBlock + 0x78, 16);
+        field.Clear();
+        Encoding.GetEncoding(28591).GetBytes(bytes).AsSpan().CopyTo(field);
+        image[SuperBlock + 0x88] = 0xa9;
+        return image;
     }
 
     private static DiscUtils.FileSystemInfo Detect(Stream stream)

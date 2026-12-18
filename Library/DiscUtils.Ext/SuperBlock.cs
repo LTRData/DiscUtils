@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.Text;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
@@ -98,7 +99,7 @@ internal class SuperBlock : IByteArraySerializable
     public uint RevisionLevel;
     public ushort State;
     public Guid UniqueId;
-    public string VolumeName;
+    private byte[] _volumeName = [];
     public ushort WantExtraInodeSize;
     public uint WriteTime;
 
@@ -145,6 +146,33 @@ internal class SuperBlock : IByteArraySerializable
         }
     }
 
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    // The label is a fixed-width byte string without an on-disk character-set identifier.
+    // Preserve the full field so an explicit encoding can override the default policy.
+    public string GetVolumeName(Encoding encoding)
+    {
+        var count = Array.IndexOf(_volumeName, (byte)0);
+        if (count < 0)
+        {
+            count = _volumeName.Length;
+        }
+
+        if (encoding != null)
+        {
+            return encoding.GetString(_volumeName, 0, count);
+        }
+
+        try
+        {
+            return StrictUtf8.GetString(_volumeName, 0, count);
+        }
+        catch (DecoderFallbackException)
+        {
+            return EncodingUtilities.GetLatin1Encoding().GetString(_volumeName, 0, count);
+        }
+    }
+
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
         Magic = EndianUtilities.ToUInt16LittleEndian(buffer[56..]);
@@ -186,7 +214,7 @@ internal class SuperBlock : IByteArraySerializable
         ReadOnlyCompatibleFeatures =
             (ReadOnlyCompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
         UniqueId = EndianUtilities.ToGuidLittleEndian(buffer[104..]);
-        VolumeName = EndianUtilities.BytesToZString(buffer.Slice(120, 16));
+        _volumeName = buffer.Slice(120, 16).ToArray();
         LastMountPoint = EndianUtilities.BytesToZString(buffer.Slice(136, 64));
         CompressionAlgorithmUsageBitmap = EndianUtilities.ToUInt32LittleEndian(buffer[200..]);
 

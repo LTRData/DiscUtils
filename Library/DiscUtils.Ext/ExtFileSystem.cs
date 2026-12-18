@@ -64,7 +64,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// Initializes a new instance of the ExtFileSystem class.
     /// </summary>
     /// <param name="stream">The stream containing the ext file system.</param>
-    /// <param name="parameters">The generic file system parameters (only file name encoding is honoured).</param>
+    /// <param name="parameters">Generic file system parameters. An explicit file name encoding also
+    /// determines how the volume label is decoded.</param>
     public ExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new VfsExtFileSystem(stream, parameters)) { }
 

@@ -30,6 +30,8 @@ Opening an image now checks all 32 bits of the ext incompatible feature mask. Ea
 
 The UTC time getters now decode signed seconds, epoch bits and fractions, truncating nanoseconds to 100-nanosecond ticks. If a malformed fraction exceeds 999,999,999 nanoseconds, its whole second carries into the timestamp. `GetCreationTimeUtc` returns the recorded birth time, including a stored Unix epoch. When an inode has no birth-time field, the getter retains the historical fallback to the last inode change time (ctime). The public API cannot distinguish this fallback from a recorded birth time.
 
+Volume labels are read from the 16-byte superblock field up to the first zero byte. By default, valid UTF-8 is decoded as UTF-8. If the bytes are invalid UTF-8, the entire label is decoded as Latin-1 to preserve its legacy byte values. An explicitly supplied `FileSystemParameters.FileNameEncoding` takes precedence for the label, including its decoder fallback behavior. The encoding is selected at open time. A strict decoder can throw when reading `VolumeLabel`, while the filesystem can still be opened and its files accessed. The label field has no encoding identifier, so ambiguous byte sequences require an explicit encoding for their intended interpretation.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:
