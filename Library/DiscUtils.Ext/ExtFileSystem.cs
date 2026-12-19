@@ -101,6 +101,25 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     public long GetAllocatedClustersCount(string path)
         => GetRealFileSystem<VfsExtFileSystem>().GetAllocatedClustersCount(path);
 
+    /// <summary>
+    /// Queries allocation of a filesystem block using its verified allocation bitmap.
+    /// On bigalloc volumes all blocks in the same allocation unit share the result.
+    /// </summary>
+    /// <param name="block">Filesystem block number, in the same units as <see cref="ClusterSize"/>.</param>
+    /// <returns>True when the allocation unit is allocated or reserved for filesystem metadata.</returns>
+    /// <remarks>The result describes on-disk allocation state without journal replay or file ownership.</remarks>
+    /// <exception cref="System.ArgumentOutOfRangeException">The block is outside the filesystem.</exception>
+    /// <exception cref="IOException">The bitmap or its requested metadata allocation is invalid.</exception>
+    public bool IsBlockAllocated(long block) => GetRealFileSystem<VfsExtFileSystem>().IsBlockAllocated(block);
+
+    /// <summary>Queries the verified allocation bitmap for a numeric inode.</summary>
+    /// <param name="inodeNumber">A one-based inode number, as returned by <see cref="GetUnixFileInfo"/>.</param>
+    /// <returns>True when the inode is marked allocated.</returns>
+    /// <remarks>The result describes allocation state independently of inode contents and directory links.</remarks>
+    /// <exception cref="System.ArgumentOutOfRangeException">The inode number is outside the filesystem.</exception>
+    /// <exception cref="IOException">The bitmap or its requested reserved inode allocation is invalid.</exception>
+    public bool IsInodeAllocated(long inodeNumber) => GetRealFileSystem<VfsExtFileSystem>().IsInodeAllocated(inodeNumber);
+
     internal static bool Detect(Stream stream)
     {
         if (stream.Length < 2048)

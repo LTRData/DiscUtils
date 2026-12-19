@@ -578,6 +578,141 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return inode;
     }
 
+    internal bool IsBlockAllocated(long block)
+    {
+        if (block < 0 || block >= TotalClusters)
+        {
+            throw new ArgumentOutOfRangeException(nameof(block));
+        }
+
+        var sb = Context.SuperBlock;
+        if (block < sb.FirstDataBlock)
+        {
+            return true; // Reserved prefix before the first block group.
+        }
+
+        var relativeBlock = block - sb.FirstDataBlock;
+        var groupNumber = (int)(relativeBlock / sb.BlocksPerGroup);
+        var clusterIndex = (int)((relativeBlock % sb.BlocksPerGroup) / sb.BlocksPerCluster);
+        var allocated = ReadAllocationBit(groupNumber, clusterIndex, inodeBitmap: false);
+        if (allocated == true)
+        {
+            return true;
+        }
+
+        var clusterStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup +
+                           clusterIndex * sb.BlocksPerCluster;
+        var metadata = ContainsReservedMetadata(clusterStart, sb.BlocksPerCluster);
+        if (allocated == false && metadata)
+        {
+            throw new IOException($"Invalid ext block bitmap allocation for block {block}");
+        }
+
+        return metadata; // Uninitialized groups have only the known metadata reservations.
+    }
+
+    internal bool IsInodeAllocated(long inodeNumber)
+    {
+        var sb = Context.SuperBlock;
+        if (inodeNumber <= 0 || inodeNumber > sb.InodesCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(inodeNumber));
+        }
+
+        var index = inodeNumber - 1;
+        var groupNumber = (int)(index / sb.InodesPerGroup);
+        var allocated = ReadAllocationBit(groupNumber, (int)(index % sb.InodesPerGroup), inodeBitmap: true);
+        if (allocated != true && inodeNumber < sb.FirstInode)
+        {
+            throw new IOException($"Invalid ext inode bitmap allocation for reserved inode {inodeNumber}");
+        }
+
+        return allocated == true;
+    }
+
+    /// <summary>Reads and verifies the bitmap prefix describing a complete nominal group.
+    /// A null result denotes a trusted uninitialized bitmap, whose stored bytes are unused.</summary>
+    private bool? ReadAllocationBit(int groupNumber, int bit, bool inodeBitmap)
+    {
+        var sb = Context.SuperBlock;
+        var group = _blockGroups[groupNumber];
+        var block = inodeBitmap ? group.InodeBitmapBlock : group.BlockBitmapBlock;
+        var kind = inodeBitmap ? "inode" : "block";
+        if (block <= sb.FirstDataBlock || block >= TotalClusters ||
+            group.InodeBitmapBlock == group.BlockBitmapBlock ||
+            (block >= group.InodeTableBlock && block - group.InodeTableBlock < sb.InodeTableBlocks))
+        {
+            throw new IOException($"Invalid ext {kind} bitmap location in group {groupNumber}");
+        }
+
+        var uninitialized = inodeBitmap ? BlockGroupFlags.InodeUninitialized : BlockGroupFlags.BlockUninitialized;
+        if (sb.HasGroupDescriptorChecksum && (group.Flags & uninitialized) != 0)
+        {
+            if (groupNumber == 0)
+            {
+                throw new IOException($"Invalid ext uninitialized {kind} bitmap in group 0");
+            }
+
+            return null;
+        }
+
+        // Even the last, partial group uses the nominal number of bits for its checksum.
+        var bits = inodeBitmap ? sb.InodesPerGroup : sb.ClustersPerGroup;
+        var bitmap = new byte[bits / 8];
+        var stream = Context.RawStream;
+        stream.Position = block * sb.BlockSize;
+        stream.ReadExactly(bitmap, 0, bitmap.Length);
+        if (sb.HasMetadataChecksum)
+        {
+            var storedChecksum = inodeBitmap ? group.InodeBitmapChecksum : group.BlockBitmapChecksum;
+            var checksum = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, sb.ChecksumSeed, bitmap);
+            if (group.Size == BlockGroup.DescriptorSize)
+            {
+                checksum &= ushort.MaxValue;
+            }
+
+            if (checksum != storedChecksum)
+            {
+                throw new IOException($"Invalid ext {kind} bitmap checksum for group {groupNumber}");
+            }
+        }
+
+        return (bitmap[bit >> 3] & (1 << (bit & 7))) != 0;
+    }
+
+    /// <summary>Find metadata reservations overlapping one allocation unit, including flex-group
+    /// metadata owned by other groups and descriptor tables that cross group boundaries.</summary>
+    private bool ContainsReservedMetadata(long clusterStart, long clusterLength)
+    {
+        var sb = Context.SuperBlock;
+        var end = Math.Min(TotalClusters, clusterStart + clusterLength);
+        var descriptors = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
+        for (var i = 0; i < _blockGroups.Count; i++)
+        {
+            var group = _blockGroups[i];
+            if (sb.HasSuperblock(i))
+            {
+                // In the 1 KiB bigalloc layout the primary superblock is at block one,
+                // even though group zero begins at block zero.
+                var start = i == 0 ? 1024 / sb.BlockSize : sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
+                if (Overlaps(start, 1 + descriptors + sb.ReservedGDTBlocks))
+                {
+                    return true;
+                }
+            }
+
+            if (Overlaps(group.BlockBitmapBlock, 1) || Overlaps(group.InodeBitmapBlock, 1) ||
+                Overlaps(group.InodeTableBlock, sb.InodeTableBlocks))
+            {
+                return true;
+            }
+        }
+
+        return false;
+
+        bool Overlaps(long start, long length) => start >= 0 && start < end && start + length > clusterStart;
+    }
+
     public long ClusterToOffset(long cluster) => cluster * ClusterSize;
 
     public long OffsetToCluster(long offset) => offset / ClusterSize;

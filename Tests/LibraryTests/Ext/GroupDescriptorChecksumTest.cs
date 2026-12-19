@@ -184,6 +184,10 @@ public class GroupDescriptorChecksumTest
         BinaryPrimitives.WriteUInt16LittleEndian(descriptor[ChecksumOffset..], unchecked((ushort)checksum));
     }
 
+    /// <summary>Independently refresh a legacy group descriptor CRC after a test-only edit.</summary>
+    internal static void UpdateLegacyChecksum(Span<byte> descriptor, ReadOnlySpan<byte> uuid, uint group)
+        => BinaryPrimitives.WriteUInt16LittleEndian(descriptor[ChecksumOffset..], LegacyChecksum(uuid, group, descriptor));
+
     // Independent nibble-table implementation of the reflected CRC-16/IBM polynomial.
     private static ushort LegacyChecksum(ReadOnlySpan<byte> uuid, uint group, ReadOnlySpan<byte> descriptor)
     {

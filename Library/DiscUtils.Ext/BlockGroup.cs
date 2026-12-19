@@ -27,6 +27,13 @@ using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
 
+[Flags]
+internal enum BlockGroupFlags : ushort
+{
+    InodeUninitialized = 0x1,
+    BlockUninitialized = 0x2
+}
+
 internal class BlockGroup64 : BlockGroup
 {
     private int _descriptorSize;
@@ -51,6 +58,8 @@ internal class BlockGroup64 : BlockGroup
         FreeBlocksCount |= (uint)EndianUtilities.ToUInt16LittleEndian(buffer[0x2C..]) << 16;
         FreeInodesCountHigh = EndianUtilities.ToUInt16LittleEndian(buffer[0x2E..]);
         UsedDirsCountHigh = EndianUtilities.ToUInt16LittleEndian(buffer[0x30..]);
+        BlockBitmapChecksum |= (uint)EndianUtilities.ToUInt16LittleEndian(buffer[0x38..]) << 16;
+        InodeBitmapChecksum |= (uint)EndianUtilities.ToUInt16LittleEndian(buffer[0x3a..]) << 16;
 
         return _descriptorSize;
     }
@@ -66,14 +75,16 @@ internal class BlockGroup : IByteArraySerializable
     public long InodeBitmapBlock;
     public long InodeTableBlock;
     public ushort UsedDirsCount;
+    public BlockGroupFlags Flags;
+    public uint BlockBitmapChecksum;
+    public uint InodeBitmapChecksum;
 
     public virtual int Size => DescriptorSize;
 
     /// <summary>Validates an entire descriptor using its absolute group number before its metadata addresses are read.</summary>
     internal static void ValidateChecksum(SuperBlock superblock, int groupNumber, ReadOnlySpan<byte> descriptor)
     {
-        if (!superblock.HasMetadataChecksum &&
-            (superblock.ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.GdtChecksum) == 0)
+        if (!superblock.HasGroupDescriptorChecksum)
         {
             return;
         }
@@ -122,6 +133,9 @@ internal class BlockGroup : IByteArraySerializable
         FreeBlocksCount = EndianUtilities.ToUInt16LittleEndian(buffer[12..]);
         FreeInodesCount = EndianUtilities.ToUInt16LittleEndian(buffer[14..]);
         UsedDirsCount = EndianUtilities.ToUInt16LittleEndian(buffer[16..]);
+        Flags = (BlockGroupFlags)EndianUtilities.ToUInt16LittleEndian(buffer[0x12..]);
+        BlockBitmapChecksum = EndianUtilities.ToUInt16LittleEndian(buffer[0x18..]);
+        InodeBitmapChecksum = EndianUtilities.ToUInt16LittleEndian(buffer[0x1a..]);
 
         return DescriptorSize;
     }
