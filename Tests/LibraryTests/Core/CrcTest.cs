@@ -10,6 +10,20 @@ public class CrcTest
     private static readonly byte[] Check = Encoding.ASCII.GetBytes("123456789");
 
     [Theory]
+    [InlineData(0, 0xbb3d)]
+    [InlineData(0xffff, 0x4b37)]
+    public void Crc16RawKnownAnswersAndIncrementalState(int initial, int expected)
+    {
+        Assert.Equal((ushort)initial, Crc16LittleEndian.ComputeRaw((ushort)initial, ReadOnlySpan<byte>.Empty));
+        Assert.Equal((ushort)expected, Crc16LittleEndian.ComputeRaw((ushort)initial, Check));
+        for (var split = 0; split <= Check.Length; split++)
+        {
+            var intermediate = Crc16LittleEndian.ComputeRaw((ushort)initial, Check.AsSpan(0, split));
+            Assert.Equal((ushort)expected, Crc16LittleEndian.ComputeRaw(intermediate, Check.AsSpan(split)));
+        }
+    }
+
+    [Theory]
     [InlineData((int)Crc32Algorithm.Common, 0xCBF43926u)]
     [InlineData((int)Crc32Algorithm.Castagnoli, 0xE3069283u)]
     public void Crc32LittleEndianKnownAnswers(int id, uint expected)

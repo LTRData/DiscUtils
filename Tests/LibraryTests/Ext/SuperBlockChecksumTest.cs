@@ -60,8 +60,10 @@ public class SuperBlockChecksumTest
         BinaryPrimitives.WriteUInt32LittleEndian(header[0x60..], explicitSeed ? features | 0x2000u : features & ~0x2000u);
         BinaryPrimitives.WriteUInt32LittleEndian(header[0x270..], seed);
         UpdateChecksum(header);
-        AssertReadable(image);
         var expected = explicitSeed ? seed : ReferenceCrc32C(uint.MaxValue, header.Slice(0x68, 16));
+        // The embedded image has one 64-byte group descriptor in block two.
+        GroupDescriptorChecksumTest.UpdateMetadataChecksum(image.AsSpan(2048, 64), 0, expected);
+        AssertReadable(image);
         var type = typeof(ExtFileSystem).Assembly.GetType("DiscUtils.Ext.SuperBlock");
         Assert.NotNull(type);
         var parsed = Assert.IsAssignableFrom<IByteArraySerializable>(Activator.CreateInstance(type));

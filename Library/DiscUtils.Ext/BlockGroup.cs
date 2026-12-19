@@ -21,6 +21,8 @@
 //
 
 using System;
+using System.IO;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
@@ -66,6 +68,51 @@ internal class BlockGroup : IByteArraySerializable
     public ushort UsedDirsCount;
 
     public virtual int Size => DescriptorSize;
+
+    /// <summary>Validates an entire descriptor using its absolute group number before its metadata addresses are read.</summary>
+    internal static void ValidateChecksum(SuperBlock superblock, int groupNumber, ReadOnlySpan<byte> descriptor)
+    {
+        if (!superblock.HasMetadataChecksum &&
+            (superblock.ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.GdtChecksum) == 0)
+        {
+            return;
+        }
+
+        const int ChecksumOffset = 0x1e;
+        var prefix = descriptor[..ChecksumOffset];
+        var suffix = descriptor[(ChecksumOffset + sizeof(ushort))..];
+        var storedChecksum = EndianUtilities.ToUInt16LittleEndian(descriptor[ChecksumOffset..]);
+        Span<byte> group = stackalloc byte[sizeof(uint)];
+        EndianUtilities.WriteBytesLittleEndian((uint)groupNumber, group);
+
+        ushort expectedChecksum;
+        if (superblock.HasMetadataChecksum)
+        {
+            // metadata_csum takes precedence; the checksum field participates as two zero bytes.
+            Span<byte> zeroChecksum = stackalloc byte[sizeof(ushort)];
+            zeroChecksum.Clear();
+            var crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, superblock.ChecksumSeed, group);
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, prefix);
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, zeroChecksum);
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, suffix);
+            expectedChecksum = unchecked((ushort)crc);
+        }
+        else
+        {
+            // Legacy gdt_csum uses CRC-16 over the raw UUID and skips the checksum field.
+            Span<byte> uuid = stackalloc byte[16];
+            EndianUtilities.WriteBytesLittleEndian(superblock.UniqueId, uuid);
+            var crc = Crc16LittleEndian.ComputeRaw(ushort.MaxValue, uuid);
+            crc = Crc16LittleEndian.ComputeRaw(crc, group);
+            crc = Crc16LittleEndian.ComputeRaw(crc, prefix);
+            expectedChecksum = Crc16LittleEndian.ComputeRaw(crc, suffix);
+        }
+
+        if (storedChecksum != expectedChecksum)
+        {
+            throw new IOException($"Invalid ext group descriptor checksum for group {groupNumber}");
+        }
+    }
 
     public virtual int ReadFrom(ReadOnlySpan<byte> buffer)
     {

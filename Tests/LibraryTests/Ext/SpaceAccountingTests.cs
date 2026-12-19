@@ -361,8 +361,8 @@ public class SpaceAccountingTests
         Assert.Equal(0, reopened.UsedSpace);
     }
 
-    // Only the superblock, descriptors and zero-filled root inode are needed for space queries.
-    private static byte[] Header(int logBlockSize, long blocks, int blocksPerGroup, int inodesPerGroup)
+    /// <summary>Creates a minimal superblock for tests that only need space queries and a zero-filled root inode.</summary>
+    internal static byte[] Header(int logBlockSize, long blocks, int blocksPerGroup, int inodesPerGroup)
     {
         var header = new byte[1024];
         var first = logBlockSize == 0 ? 1 : 0;
@@ -382,7 +382,8 @@ public class SpaceAccountingTests
         return header;
     }
 
-    private static SparseMemoryStream CreateImage(byte[] header, byte[] descriptors, int blockSize, long blocks)
+    /// <summary>Places the primary superblock and contiguous descriptor table in a sparse test image.</summary>
+    internal static SparseMemoryStream CreateImage(byte[] header, byte[] descriptors, int blockSize, long blocks)
     {
         var image = new SparseMemoryStream(new SparseMemoryBuffer(65536), FileAccess.ReadWrite);
         image.SetLength(blocks * blockSize);

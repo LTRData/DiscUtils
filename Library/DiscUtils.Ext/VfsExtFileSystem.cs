@@ -167,8 +167,10 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                 stream.ReadExactly(buffer, 0, buffer.Length);
             }
 
+            var descriptor = buffer.AsSpan(offset, descriptorSize);
+            BlockGroup.ValidateChecksum(sb, i, descriptor);
             var group = sb.Has64Bit ? new BlockGroup64(descriptorSize) : new BlockGroup();
-            group.ReadFrom(buffer.AsSpan(offset, descriptorSize));
+            group.ReadFrom(descriptor);
             var groupStart = sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
             var groupBlocks = Math.Min(sb.BlocksPerGroup, TotalClusters - groupStart);
             var freeBlocks = group.FreeBlocksCount * blocksPerCluster;
