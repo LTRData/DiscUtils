@@ -158,24 +158,35 @@ public partial class SpacesExtentIndexTest
             var index = ExtentIndex.Build(list, 256ul << 20, 256ul << 20, 256ul << 20);
             index.TryFind(0, out _);
 
-#if NETCOREAPP
-            var before = GC.GetAllocatedBytesForCurrentThread();
-#endif
-            var found = 0;
+            var allocated = long.MaxValue;
 
-            for (var i = 0; i < 10_000; i++)
+            // While other tests cause garbage collections, the runtime's counter occasionally includes a few KB that this thread did not
+            // allocate. An allocation in the lookup itself shows in every round, so one round without any is enough.
+            for (var round = 0; round < 10 && allocated != 0; round++)
             {
-                if (index.TryFind((ulong)(i % count) * (256ul << 20), out var item) && item == count - 1 - (i % count))
+                var found = 0;
+#if NETCOREAPP
+                var before = GC.GetAllocatedBytesForCurrentThread();
+#endif
+
+                for (var i = 0; i < 10_000; i++)
                 {
-                    found++;
+                    if (index.TryFind((ulong)(i % count) * (256ul << 20), out var item) && item == count - 1 - (i % count))
+                    {
+                        found++;
+                    }
                 }
+
+#if NETCOREAPP
+                allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+#else
+                // .NET Framework has no per-thread allocation counter; the lookups are still checked there.
+                allocated = 0;
+#endif
+                Assert.Equal(10_000, found);
             }
 
-#if NETCOREAPP
-            // .NET Framework has no per-thread allocation counter; the lookups are still checked there.
-            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
-#endif
-            Assert.Equal(10_000, found);
+            Assert.Equal(0, allocated);
             Assert.Equal(count, index.SegmentCount);
         }
     }
