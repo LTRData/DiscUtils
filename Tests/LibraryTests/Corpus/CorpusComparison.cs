@@ -10,17 +10,39 @@ using Row = System.Collections.Generic.Dictionary<string, object?>;
 
 namespace LibraryTests.Corpus;
 
-/// <summary>Consume the parent-first reference walk one record at a time. Only a complete listing
-/// on both sides can establish absence. Never descend into an unexpected or unresolved subtree.</summary>
-internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture)
+/// <summary>Consume the parent-first reference walk with ambiguous paths identified in advance.
+/// Only a complete listing on both sides can establish absence. Never descend into an unexpected
+/// or unresolved subtree.</summary>
+internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture,
+    HashSet<string> ambiguousReferencePaths)
 {
     private const int MaxDepth = 64;
     private const int MaxEntries = 1_000_000;
     private readonly Dictionary<string, HashSet<string>> _listings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _directories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _ambiguousReaderPaths = new(StringComparer.Ordinal);
 
     private static object? Get(Row? row, string key) => row != null && row.TryGetValue(key, out var value) ? value : null;
+
+    // A later reference record can make an earlier path ambiguous, even after
+    // intervening descendants. Discover repeated paths before comparing any entries.
+    internal static HashSet<string> FindAmbiguousPaths(TextReader reader)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
+        while (reader.ReadLine() is { } line)
+        {
+            var entry = (Row)MiniJson.Parse(line)!;
+            var path = DatasetManifest.Str(entry, "path") ?? throw new InvalidDataException("Missing path");
+            if (!seen.Add(path))
+            {
+                ambiguous.Add(path);
+            }
+        }
+
+        return ambiguous;
+    }
 
     internal void Walk(TextReader reader, string? label, bool mounted)
     {
@@ -47,10 +69,23 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             report.Entries++;
             var errors = Get(entry, "errors") as Row;
             Account(entry, path, type, errors);
-            if (!_seen.Add(path))
+            var ambiguousReference = ambiguousReferencePaths.Contains(path);
+            if (!_seen.Add(path) && !ambiguousReference)
             {
-                report.Fail("duplicate-view", path, $"record {report.Entries}, object {Get(entry, "object")}");
-                continue;
+                throw new InvalidDataException($"Reference path changed during comparison: {path}");
+            }
+
+            if (ambiguousReference)
+            {
+                var rawName = DatasetManifest.Str(entry, "name_raw");
+                var detail = $"record {report.Entries}, object {Get(entry, "object")}";
+                if (rawName != null)
+                {
+                    detail += $", name_raw {rawName}";
+                }
+
+                report.Note("duplicate-view", path, detail);
+                report.Note("unobserved", path, "ambiguous reference path");
             }
 
             var parent = Parent(path);
@@ -63,6 +98,24 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             {
                 report.Blocked++;
                 report.Note("blocked", path, mounted ? parent : "mount");
+                continue;
+            }
+
+            var ambiguousReader = _ambiguousReaderPaths.Contains(path);
+            if (ambiguousReference || ambiguousReader)
+            {
+                if (ambiguousReader)
+                {
+                    report.Note("unobserved", path, "ambiguous reader path");
+                }
+
+                // Account for the listed spelling without assigning it to an
+                // object or asserting the multiplicity of a path.
+                if (path != "/")
+                {
+                    _listings[parent].Remove(path);
+                }
+
                 continue;
             }
 
@@ -221,6 +274,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             }
             else if (!names.Add(child))
             {
+                _ambiguousReaderPaths.Add(child);
                 report.Fail("duplicate-reader", child, "repeated listing");
             }
         }

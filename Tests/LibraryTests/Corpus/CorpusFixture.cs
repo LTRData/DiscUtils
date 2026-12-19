@@ -175,7 +175,8 @@ internal static class CorpusFixture
         try
         {
             using var reader = view();
-            var header = (Dictionary<string, object?>)MiniJson.Parse(reader.ReadLine() ?? throw new InvalidDataException("Empty view"))!;
+            var headerLine = reader.ReadLine() ?? throw new InvalidDataException("Empty view");
+            var header = (Dictionary<string, object?>)MiniJson.Parse(headerLine)!;
             var volume = (Dictionary<string, object?>)header["volume"]!;
             var state = DatasetManifest.Str(volume, "state");
             if (state != null && state != "refused")
@@ -184,6 +185,11 @@ internal static class CorpusFixture
             }
 
             report.Note("reference", "/", state ?? "listed");
+            // This pass reads only the reference and retains only repeated paths.
+            // Perform it before starting the reader-operation budget.
+            var ambiguousPaths = state == "refused"
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : CorpusComparison.FindAmbiguousPaths(reader);
             using var session = new CorpusSession(report, open);
             var mounted = session.Open(state == "refused");
             report.FinishEntry("/");
@@ -197,7 +203,13 @@ internal static class CorpusFixture
                 return;
             }
 
-            new CorpusComparison(report, session, extFixture).Walk(reader, DatasetManifest.Str(volume, "label"), mounted);
+            using var walk = view();
+            if (walk.ReadLine() != headerLine)
+            {
+                throw new InvalidDataException("Reference header changed during comparison");
+            }
+
+            new CorpusComparison(report, session, extFixture, ambiguousPaths).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
         }
         catch (Exception ex)
         {

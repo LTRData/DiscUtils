@@ -29,6 +29,7 @@ public class CorpusComparisonTests
             "" or "cycle" => new() { Inode = 2, FileType = UnixFileType.Directory },
             "broken" or "alias" or "alias2" => new() { Inode = 3, FileType = UnixFileType.Directory },
             "bad" => throw new IOException("lookup"),
+            "ambiguous" => throw new InvalidOperationException("ambiguous path lookup"),
             "link" => throw new InvalidOperationException("followed a link"),
             _ => new() { Inode = 4, FileType = UnixFileType.Regular }
         };
@@ -121,11 +122,81 @@ public class CorpusComparisonTests
             {"path":"/cycle","type":"dir"}
             {"path":"/aa","type":"file","object":27}
             {"path":"/aa","type":"file","object":27}
-            """, () => new(new Reader("alias", "alias2", "cycle", "aa", "aa")), 3);
-        Assert.Contains("duplicate-view\t/aa\trecord 6, object 27", rows);
+            """, () => new(new Reader("alias", "alias2", "cycle", "aa", "aa")), 2);
+        Assert.Contains("duplicate-view\t/aa\trecord 5, object 27\tobservation", rows);
+        Assert.Contains("duplicate-view\t/aa\trecord 6, object 27\tobservation", rows);
+        Assert.Contains("unobserved\t/aa\tambiguous reference path", rows);
+        Assert.DoesNotContain("verified\t/aa", rows);
         Assert.Contains("duplicate-reader\t/aa", rows);
         Assert.Contains("cycle\t/cycle", rows);
         Assert.Contains("readdir available=4 attempted=3 compared=3 matched=3", rows);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LateDuplicateReferenceDoesNotVerifyFirstPathOrDescendants(bool listed)
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/ambiguous","type":"dir","object":27}
+            {"path":"/ambiguous/child","type":"file","size":0}
+            {"path":"/other","type":"file","object":4,"size":0}
+            {"path":"/ambiguous","type":"file","object":28,"size":0}
+            """, () => new(listed ? new Reader("ambiguous", "other") : new Reader("other")), 0);
+        Assert.Contains("duplicate-view\t/ambiguous\trecord 2, object 27\tobservation", rows);
+        Assert.Contains("duplicate-view\t/ambiguous\trecord 5, object 28\tobservation", rows);
+        Assert.Contains("unobserved\t/ambiguous\tambiguous reference path", rows);
+        Assert.Contains("blocked\t/ambiguous/child\t/ambiguous", rows);
+        Assert.Contains("verified\t/other\tpresence,type,length", rows);
+        Assert.Contains("presence available=4 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("verified\t/ambiguous", rows);
+        Assert.DoesNotContain("missing\t/ambiguous", rows);
+        Assert.DoesNotContain("extra\t/ambiguous", rows);
+    }
+
+    [Fact]
+    public void RepeatedPathUnderFailedListingRemainsAmbiguousAndBlocked()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/broken","type":"dir"}
+            {"path":"/broken/aa","type":"file","object":27}
+            {"path":"/broken/aa","type":"file","object":27}
+            """, () => new(new Reader("broken")), 1);
+        Assert.Contains("error\t/broken\treaddir IOException: listing", rows);
+        Assert.Contains("duplicate-view\t/broken/aa\trecord 3, object 27\tobservation", rows);
+        Assert.Contains("duplicate-view\t/broken/aa\trecord 4, object 27\tobservation", rows);
+        Assert.Contains("blocked=2", rows);
+        Assert.Contains("presence available=3 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("verified\t/broken/aa", rows);
+    }
+
+    [Fact]
+    public void ReaderDuplicateWithUniqueReferenceFailsWithoutVerifyingArbitraryObject()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/ambiguous","type":"file","object":27,"size":0}
+            {"path":"/other","type":"file","object":4,"size":0}
+            """, () => new(new Reader("ambiguous", "other", "ambiguous")), 1);
+        Assert.Contains("duplicate-reader\t/ambiguous\trepeated listing\tfailure", rows);
+        Assert.Contains("unobserved\t/ambiguous\tambiguous reader path", rows);
+        Assert.Contains("verified\t/other\tpresence,type,length", rows);
+        Assert.DoesNotContain("verified\t/ambiguous", rows);
+        Assert.DoesNotContain("duplicate-view", rows);
+    }
+
+    [Fact]
+    public void DistinctPathsToSameObjectAreComparedIndependently()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/aa","type":"file","object":4,"size":0}
+            {"path":"/ab","type":"file","object":4,"size":0}
+            """, () => new(new Reader("aa", "ab")), 0);
+        Assert.Contains("verified\t/aa\tpresence,type,length", rows);
+        Assert.Contains("verified\t/ab\tpresence,type,length", rows);
+        Assert.Contains("presence available=2 attempted=2 compared=2 matched=2", rows);
+        Assert.DoesNotContain("duplicate-view", rows);
+        Assert.DoesNotContain("duplicate-reader", rows);
+        Assert.DoesNotContain("unobserved", rows);
     }
 
     [Fact]
