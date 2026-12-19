@@ -479,7 +479,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     {
         var filter = Utilities.ConvertWildcardsToRegEx(pattern, !IsCaseSensitive);
         var ancestors = new HashSet<uint>();
-        var stack = new Stack<(uint Inode, string Path, IEnumerator<DirEntry> Entries)>();
+        var stack = new Stack<(Directory Parent, string Path, IEnumerator<DirEntry> Entries)>();
         try
         {
             Push(GetDirectory(path), IsRoot(path) ? Utilities.DirectorySeparatorString : path);
@@ -488,7 +488,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                 var current = stack.Peek();
                 if (!current.Entries.MoveNext())
                 {
-                    ancestors.Remove(current.Inode);
+                    ancestors.Remove(current.Parent.InodeNumber);
                     stack.Pop().Entries.Dispose();
                     continue;
                 }
@@ -508,6 +508,8 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
                 if (entry.IsDirectory)
                 {
+                    // A listed name may be returned before descent requires pathname access.
+                    current.Parent.CheckLookup(child.FileName);
                     Push(OpenDirectory(entry), fullPath);
                 }
             }
@@ -523,7 +525,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         void Push(Directory directory, string prefix)
         {
             EnterDirectory(ancestors, directory.InodeNumber);
-            stack.Push((directory.InodeNumber, prefix, directory.AllEntries.Values.GetEnumerator()));
+            stack.Push((directory, prefix, directory.AllEntries.Values.GetEnumerator()));
         }
     }
 

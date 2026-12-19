@@ -248,6 +248,9 @@ public class ExtentTreeTest
             InodeChecksumTest.UpdateChecksum(image.AsSpan(table + ((int)number - 1) * 256, 256), number, metadataSeed);
         }
 
+        Write16(image, DirectoryBlock * blockSize + 16, blockSize - 24);
+        DirectoryChecksumTest.Protect(image.AsSpan(DirectoryBlock * blockSize, blockSize), metadataSeed, 2, 0);
+
         var identity = new byte[8];
         BinaryPrimitives.WriteUInt32LittleEndian(identity, 11);
         BinaryPrimitives.WriteUInt32LittleEndian(identity.AsSpan(4), 0x12345678);

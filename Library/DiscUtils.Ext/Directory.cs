@@ -35,13 +35,29 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     public Directory(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode) { }
 
-    private FastDictionary<DirEntry> dirEntries;
-
-    public IReadOnlyDictionary<string, DirEntry> AllEntries => dirEntries ??= ReadEntries();
-
-    private FastDictionary<DirEntry> ReadEntries()
+    private sealed class Listing
     {
-        var entries = new FastDictionary<DirEntry>(StringComparer.Ordinal, static entry => entry.FileName);
+        internal readonly FastDictionary<DirEntry> Entries = new(StringComparer.Ordinal, static entry => entry.FileName);
+        internal HashSet<string> BeforeBarrier;
+        internal long BarrierBlock;
+        internal long NextOffset;
+    }
+
+    private Listing listing;
+    private Listing verifiedPrefix;
+
+    private bool VerifyLeaves => Context.SuperBlock.HasMetadataChecksum
+        && (Inode.Flags & InodeFlags.IndexedDirectory) == 0;
+
+    public IReadOnlyDictionary<string, DirEntry> AllEntries => (listing ??= ReadEntries(null)).Entries;
+
+    private Listing ReadEntries(string lookup)
+    {
+        // Detach before extending. A failed read or partially decoded leaf must
+        // never become visible to a later lookup or complete enumeration.
+        var result = verifiedPrefix ?? new Listing();
+        verifiedPrefix = null;
+        var entries = result.Entries;
         var content = FileContent;
         var blockSize = (int)Context.SuperBlock.BlockSize;
         if (blockSize is < 1024 or > 65536 || Inode.FileSize < 0 || (Inode.FileSize % blockSize) != 0)
@@ -52,10 +68,35 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         var blockData = ArrayPool<byte>.Shared.Rent(blockSize);
         try
         {
-            for (var pos = 0L; pos < Inode.FileSize; pos += blockSize)
+            for (var pos = result.NextOffset; pos < Inode.FileSize; pos += blockSize)
             {
                 content.ReadExactly(pos, blockData, 0, blockSize);
                 var remaining = blockData.AsSpan(0, blockSize);
+                if (VerifyLeaves)
+                {
+                    var block = pos / blockSize;
+                    if (block != 0 && IsFormerNode(remaining))
+                    {
+                        if (result.BeforeBarrier == null)
+                        {
+                            result.BeforeBarrier = new HashSet<string>(entries.Keys, StringComparer.Ordinal);
+                            result.BarrierBlock = block;
+                        }
+
+                        if (lookup != null)
+                        {
+                            verifiedPrefix = result;
+                            throw BarrierError(block);
+                        }
+
+                        continue;
+                    }
+
+                    ValidateLeaf(remaining, block);
+                    remaining = remaining[..^12];
+                }
+
+                var recordOffset = pos;
                 while (!remaining.IsEmpty)
                 {
                     var record = new DirectoryRecord(Context.Options.FileNameEncoding);
@@ -73,18 +114,25 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                         }
                         catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
                         {
-                            var offset = pos + (blockSize - remaining.Length);
                             throw new IOException(
-                                $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {offset} " +
+                                $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {recordOffset} " +
                                 $"(inodes {previous.Record.Inode} and {record.Inode})", ex);
                         }
                     }
 
+                    recordOffset += length;
                     remaining = remaining[length..];
+                }
+
+                // Finish the matching leaf so a malformed suffix or duplicate cannot be hidden.
+                result.NextOffset = pos + blockSize;
+                if (lookup != null && entries.ContainsKey(lookup))
+                {
+                    return result;
                 }
             }
 
-            return entries;
+            return result;
         }
         finally
         {
@@ -92,15 +140,95 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         }
     }
 
+    private void ValidateLeaf(ReadOnlySpan<byte> data, long block)
+    {
+        var tail = data[^12..];
+        if (EndianUtilities.ToUInt32LittleEndian(tail) != 0
+            || EndianUtilities.ToUInt16LittleEndian(tail[4..]) != 12 || tail[6] != 0 || tail[7] != 0xde)
+        {
+            throw new IOException($"Invalid ext directory tail in inode {InodeNumber} at block {block}");
+        }
+
+        var checksum = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, Inode.ChecksumSeed, data[..^12]);
+        if (checksum != EndianUtilities.ToUInt32LittleEndian(tail[8..]))
+        {
+            throw new IOException($"Invalid ext directory checksum in inode {InodeNumber} at block {block}");
+        }
+    }
+
+    // Older writers can clear INDEX while leaving checksummed interior nodes in place.
+    // Recognize only an inert full-block record. Never follow its index pointers.
+    private bool IsFormerNode(ReadOnlySpan<byte> data)
+    {
+        if ((Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0
+            || EndianUtilities.ToUInt32LittleEndian(data) != 0
+            || DirectoryRecord.RecordLength(data) != data.Length
+            || EndianUtilities.ToUInt16LittleEndian(data[6..]) != 0)
+        {
+            return false;
+        }
+
+        var limit = EndianUtilities.ToUInt16LittleEndian(data[8..]);
+        var count = EndianUtilities.ToUInt16LittleEndian(data[10..]);
+        if (limit != (data.Length - 16) / 8 || count == 0 || count > limit
+            || EndianUtilities.ToUInt32LittleEndian(data[^8..]) != 0)
+        {
+            return false;
+        }
+
+        var checksum = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, Inode.ChecksumSeed, data[..(8 + count * 8)]);
+        Span<byte> tail = stackalloc byte[8];
+        tail.Clear();
+        return Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, checksum, tail)
+            == EndianUtilities.ToUInt32LittleEndian(data[^4..]);
+    }
+
+    private IOException BarrierError(long block)
+        => new($"Invalid ext directory lookup across former index node in inode {InodeNumber} at block {block}");
+
     public DirEntry Self => null;
 
     public DirEntry GetEntryByName(string name)
-        => AllEntries.TryGetValue(name, out var entry) ? entry : null;
+    {
+        CheckLookup(name);
+        if (listing != null || !VerifyLeaves)
+        {
+            return AllEntries.TryGetValue(name, out var entry) ? entry : null;
+        }
+
+        if (verifiedPrefix != null && verifiedPrefix.Entries.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        var result = ReadEntries(name);
+        if (result.NextOffset == Inode.FileSize)
+        {
+            listing = result;
+        }
+        else
+        {
+            verifiedPrefix = result;
+        }
+
+        return result.Entries.TryGetValue(name, out var match) ? match : null;
+    }
+
+    // Recursive searches already have the entry, but descent still requires a reachable name.
+    internal void CheckLookup(string name)
+    {
+        var known = listing ?? verifiedPrefix;
+        if (known?.BeforeBarrier != null && !known.BeforeBarrier.Contains(name))
+        {
+            throw BarrierError(known.BarrierBlock);
+        }
+    }
 
     public DirEntry CreateNewFile(string name)
     {
         // Clear cache
-        dirEntries = null;
+        listing = null;
+        verifiedPrefix = null;
 
         throw new NotImplementedException();
     }

@@ -70,6 +70,17 @@ public class SuperBlockChecksumTest
             if (BinaryPrimitives.ReadUInt16LittleEndian(inode) != 0)
             {
                 InodeChecksumTest.UpdateChecksum(inode, number, expected);
+                if ((BinaryPrimitives.ReadUInt16LittleEndian(inode) & 0xf000) == 0x4000)
+                {
+                    // Each directory in this embedded image has one contiguous extent.
+                    var start = (int)BinaryPrimitives.ReadUInt32LittleEndian(inode[60..]);
+                    var count = BinaryPrimitives.ReadUInt16LittleEndian(inode[56..]);
+                    var generation = BinaryPrimitives.ReadUInt32LittleEndian(inode[100..]);
+                    for (var i = 0; i < count; i++)
+                    {
+                        DirectoryChecksumTest.Protect(image.AsSpan((start + i) * 1024, 1024), expected, number, generation);
+                    }
+                }
             }
         }
 

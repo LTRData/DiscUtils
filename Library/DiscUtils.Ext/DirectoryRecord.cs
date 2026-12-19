@@ -51,12 +51,7 @@ internal struct DirectoryRecord : IByteArraySerializable
         }
 
         Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
-        Size = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
-        // A 64 KiB record cannot be represented literally in rec_len.
-        if (buffer.Length == 65536 && Size is 0 or ushort.MaxValue)
-        {
-            Size = 65536;
-        }
+        Size = RecordLength(buffer);
 
         // Names are limited to 255 bytes. Converted volumes can retain a type
         // in byte 7 even after FILETYPE is cleared. Never use it to classify entries.
@@ -77,6 +72,13 @@ internal struct DirectoryRecord : IByteArraySerializable
         }
 
         return Size;
+    }
+
+    // A full 64 KiB record has two encodings in the 16-bit rec_len field.
+    internal static int RecordLength(ReadOnlySpan<byte> buffer)
+    {
+        var length = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
+        return buffer.Length == 65536 && length is 0 or ushort.MaxValue ? 65536 : length;
     }
 
     void IByteArraySerializable.WriteTo(Span<byte> buffer)

@@ -195,7 +195,12 @@ public class InodeChecksumTest
         var directory = image.AsSpan(24 * Block, Block);
         WriteEntry(directory, FileNumber, 12, "file"u8);
         WriteEntry(directory[12..], FileNumber, 16, "alias"u8);
-        WriteEntry(directory[28..], OtherNumber, Block - 28, "other"u8);
+        WriteEntry(directory[28..], OtherNumber, (ushort)(Block - 28 - (metadataChecksum ? 12 : 0)), "other"u8);
+        if (metadataChecksum)
+        {
+            DirectoryChecksumTest.Protect(directory, effectiveSeed, 2, 0x12340002);
+        }
+
         image[25 * Block] = 0x11;
         image[26 * Block] = 0x22;
         return image;
