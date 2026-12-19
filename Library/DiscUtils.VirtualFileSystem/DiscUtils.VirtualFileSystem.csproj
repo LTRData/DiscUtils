@@ -2,9 +2,9 @@
   
 
   <PropertyGroup>
-    <Description>Composable .NET virtual filesystem trees, TAR and ZIP filesystem readers, and a TAR image builder through DiscUtils abstractions.</Description>
+    <Description>Composable .NET virtual filesystem trees, TAR, ZIP and CAB filesystem readers, and a TAR image builder through DiscUtils abstractions.</Description>
     <Authors>Olof Lagerkvist</Authors>
-    <PackageTags>DiscUtils;Filesystem;VirtualFileSystem;VFS;Streams;TAR;ZIP</PackageTags>
+    <PackageTags>DiscUtils;Filesystem;VirtualFileSystem;VFS;Streams;TAR;ZIP;CAB</PackageTags>
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <PackageReference Update="Microsoft.SourceLink.GitHub" Version="1.0.0" />
+	<PackageReference Include="LTRData.Cabinet" Version="1.1.1" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework.StartsWith(`net4`))' And '$(TargetFramework.CompareTo(`net46`))' &gt;= 0">
