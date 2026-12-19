@@ -224,7 +224,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             }
 
             // Flex groups can place several groups' metadata in one allocation cluster.
-            var metadata = MetadataExtents(descriptorBlocks).OrderBy(static extent => extent.Start);
+            var metadata = MetadataExtents(descriptorBlocks, forSpaceAccounting: true).OrderBy(static extent => extent.Start);
             var clusters = StreamExtent.BlockCount(StreamExtent.Union(metadata), blocksPerCluster);
             return (clusters + MathUtilities.Ceil(journalBlocks, blocksPerCluster)) * blocksPerCluster;
         }
@@ -242,25 +242,44 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return overhead;
     }
 
-    private IEnumerable<StreamExtent> MetadataExtents(long descriptorBlocks)
+    /// <summary>
+    /// Enumerates group metadata ranges in filesystem blocks. The bigalloc space-accounting
+    /// fallback uses group-relative overhead and excludes reserved descriptor table blocks.
+    /// Allocation queries use the actual metadata reservations, including reserved descriptors.
+    /// </summary>
+    private IEnumerable<StreamExtent> MetadataExtents(long descriptorBlocks, bool forSpaceAccounting,
+        int excludedBitmapGroup = -1)
     {
         var sb = Context.SuperBlock;
         for (var i = 0; i < _blockGroups.Count; i++)
         {
             var group = _blockGroups[i];
-            if (group.BlockBitmapBlock < 0 || group.BlockBitmapBlock >= TotalClusters ||
-                group.InodeBitmapBlock < 0 || group.InodeBitmapBlock >= TotalClusters)
+            if (forSpaceAccounting
+                && (group.BlockBitmapBlock < 0 || group.BlockBitmapBlock >= TotalClusters
+                    || group.InodeBitmapBlock < 0 || group.InodeBitmapBlock >= TotalClusters))
             {
                 throw new IOException($"Invalid ext bitmap location in group {i}");
             }
 
             if (sb.HasSuperblock(i))
             {
-                yield return new StreamExtent(sb.FirstDataBlock + (long)i * sb.BlocksPerGroup, 1 + descriptorBlocks);
+                // The physical primary superblock is at byte 1024, even when a 1 KiB
+                // bigalloc group's accounting range starts at block zero.
+                var start = !forSpaceAccounting && i == 0
+                    ? 1024 / sb.BlockSize
+                    : sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
+                var length = 1 + descriptorBlocks + (forSpaceAccounting ? 0 : sb.ReservedGDTBlocks);
+                yield return new StreamExtent(start, length);
             }
 
-            yield return new StreamExtent(group.BlockBitmapBlock, 1);
-            yield return new StreamExtent(group.InodeBitmapBlock, 1);
+            // The caller checks the two bitmap addresses in the queried group against
+            // each other. Its inode table and descriptor ranges still participate.
+            if (i != excludedBitmapGroup)
+            {
+                yield return new StreamExtent(group.BlockBitmapBlock, 1);
+                yield return new StreamExtent(group.InodeBitmapBlock, 1);
+            }
+
             yield return new StreamExtent(group.InodeTableBlock, sb.InodeTableBlocks);
         }
     }
@@ -600,8 +619,8 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             return true;
         }
 
-        var clusterStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup +
-                           clusterIndex * sb.BlocksPerCluster;
+        var clusterStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup
+                           + clusterIndex * sb.BlocksPerCluster;
         var metadata = ContainsReservedMetadata(clusterStart, sb.BlocksPerCluster);
         if (allocated == false && metadata)
         {
@@ -630,17 +649,24 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return allocated == true;
     }
 
-    /// <summary>Reads and verifies the bitmap prefix describing a complete nominal group.
-    /// A null result denotes a trusted uninitialized bitmap, whose stored bytes are unused.</summary>
+    /// <summary>
+    /// Reads the bitmap prefix describing a complete nominal group and checks its checksum when enabled.
+    /// A null result denotes a trusted uninitialized bitmap, whose stored bytes are unused.
+    /// </summary>
     private bool? ReadAllocationBit(int groupNumber, int bit, bool inodeBitmap)
     {
         var sb = Context.SuperBlock;
         var group = _blockGroups[groupNumber];
         var block = inodeBitmap ? group.InodeBitmapBlock : group.BlockBitmapBlock;
         var kind = inodeBitmap ? "inode" : "block";
-        if (block <= sb.FirstDataBlock || block >= TotalClusters ||
-            group.InodeBitmapBlock == group.BlockBitmapBlock ||
-            (block >= group.InodeTableBlock && block - group.InodeTableBlock < sb.InodeTableBlocks))
+        var flex = (sb.IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0;
+        var groupStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup;
+        // A bitmap occupies one physical block. Distinct metadata blocks may share
+        // a bigalloc cluster, and flex_bg may place them outside their owning group.
+        if (block <= sb.FirstDataBlock || block >= TotalClusters
+            || (!flex && (block < groupStart || block >= groupStart + sb.BlocksPerGroup))
+            || group.InodeBitmapBlock == group.BlockBitmapBlock
+            || ContainsReservedMetadata(block, 1, excludedBitmapGroup: groupNumber))
         {
             throw new IOException($"Invalid ext {kind} bitmap location in group {groupNumber}");
         }
@@ -680,37 +706,24 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return (bitmap[bit >> 3] & (1 << (bit & 7))) != 0;
     }
 
-    /// <summary>Find metadata reservations overlapping one allocation unit, including flex-group
-    /// metadata owned by other groups and descriptor tables that cross group boundaries.</summary>
-    private bool ContainsReservedMetadata(long clusterStart, long clusterLength)
+    /// <summary>
+    /// Finds metadata reservations overlapping a physical block range, including flex-group
+    /// metadata owned by other groups and descriptor tables that cross group boundaries.
+    /// </summary>
+    private bool ContainsReservedMetadata(long start, long length, int excludedBitmapGroup = -1)
     {
         var sb = Context.SuperBlock;
-        var end = Math.Min(TotalClusters, clusterStart + clusterLength);
-        var descriptors = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
-        for (var i = 0; i < _blockGroups.Count; i++)
+        var end = Math.Min(TotalClusters, start + length);
+        var descriptorBlocks = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
+        foreach (var extent in MetadataExtents(descriptorBlocks, forSpaceAccounting: false, excludedBitmapGroup))
         {
-            var group = _blockGroups[i];
-            if (sb.HasSuperblock(i))
-            {
-                // In the 1 KiB bigalloc layout the primary superblock is at block one,
-                // even though group zero begins at block zero.
-                var start = i == 0 ? 1024 / sb.BlockSize : sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
-                if (Overlaps(start, 1 + descriptors + sb.ReservedGDTBlocks))
-                {
-                    return true;
-                }
-            }
-
-            if (Overlaps(group.BlockBitmapBlock, 1) || Overlaps(group.InodeBitmapBlock, 1) ||
-                Overlaps(group.InodeTableBlock, sb.InodeTableBlocks))
+            if (extent.Start >= 0 && extent.Start < end && extent.Start + extent.Length > start)
             {
                 return true;
             }
         }
 
         return false;
-
-        bool Overlaps(long start, long length) => start >= 0 && start < end && start + length > clusterStart;
     }
 
     public long ClusterToOffset(long cluster) => cluster * ClusterSize;

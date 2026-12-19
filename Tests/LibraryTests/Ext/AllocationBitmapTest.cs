@@ -167,13 +167,18 @@ public class AllocationBitmapTest
         Assert.Throws<ArgumentOutOfRangeException>(() => fs.IsBlockAllocated(fs.TotalClusters));
     }
 
-    [Fact]
-    public void UninitializedBigallocGroupsReserveEntireMetadataAllocationUnits()
+    [Theory]
+    [InlineData(64, false)]
+    [InlineData(1024, true)]
+    public void UninitializedBigallocGroupsReserveEntireMetadataAllocationUnits(int descriptorSize, bool secondUnitReserved)
     {
-        var image = Image(64, MetadataChecksum, true, 0x12345678, uninitializedGroup: 1, bigalloc: true);
+        var image = Image(descriptorSize, MetadataChecksum, true, 0x12345678, uninitializedGroup: 1, bigalloc: true);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
         Assert.True(fs.IsBlockAllocated(131));
+        // With three descriptor blocks, the reserved GDT block occupies block 132,
+        // so the entire allocation unit covering blocks 132 through 135 is reserved.
+        Assert.Equal(secondUnitReserved, fs.IsBlockAllocated(135));
         Assert.True(fs.IsBlockAllocated(139));
         Assert.True(fs.IsBlockAllocated(147));
         Assert.False(fs.IsBlockAllocated(150));
@@ -227,6 +232,119 @@ public class AllocationBitmapTest
         Assert.True(inode ? fs.IsBlockAllocated(20) : fs.IsInodeAllocated(11));
     }
 
+    [Theory]
+    [InlineData(2)]   // Primary descriptor table.
+    [InlineData(4)]   // Last of three descriptor blocks.
+    [InlineData(5)]   // Reserved GDT block.
+    [InlineData(129)] // Backup superblock.
+    [InlineData(132)] // Last backup descriptor.
+    [InlineData(133)] // Reserved backup GDT block.
+    [InlineData(136)] // Another group's block bitmap.
+    [InlineData(137)] // Another group's inode bitmap.
+    [InlineData(138)] // First inode table block.
+    [InlineData(139)] // Last inode table block.
+    public void ConflictingBitmapFailsOnlyOnAccess(int location)
+    {
+        foreach (var inode in new[] { false, true })
+        {
+            var image = Image(1024, 0, false, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(DescriptorOffset + (inode ? 4 : 0)), (uint)location);
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            Assert.True(inode ? fs.IsBlockAllocated(20) : fs.IsInodeAllocated(11));
+            var position = raw.Position;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var error = Assert.Throws<IOException>(() => inode ? fs.IsInodeAllocated(11) : fs.IsBlockAllocated(20));
+                Assert.Contains("bitmap location", error.Message);
+                Assert.Equal(position, raw.Position);
+            }
+
+            Assert.True(fs.IsInodeAllocated(33));
+        }
+    }
+
+    [Theory]
+    [InlineData(1, false)] // Physical primary superblock in a 1 KiB bigalloc image.
+    [InlineData(3, false)] // Reserved primary descriptor.
+    [InlineData(4, true)]  // Shares a cluster with the inode bitmap at block seven.
+    [InlineData(140, true)] // Immediately beyond group one's inode table.
+    public void BigallocChecksPhysicalBitmapBlocks(int location, bool valid)
+    {
+        var image = Image(64, 0, false, 0, bigalloc: true);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(DescriptorOffset), (uint)location);
+        if (valid)
+        {
+            image.AsSpan(6 * Block, Block).CopyTo(image.AsSpan(location * Block));
+        }
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (valid)
+        {
+            Assert.True(fs.IsBlockAllocated(20));
+            Assert.False(fs.IsBlockAllocated(24));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.IsBlockAllocated(20));
+        }
+
+        Assert.True(fs.IsInodeAllocated(11));
+    }
+
+    [Theory]
+    [InlineData(true, 145, true)]
+    [InlineData(false, 145, false)]
+    [InlineData(false, 255, false)]
+    [InlineData(false, 256, true)]
+    [InlineData(false, 261, true)]
+    [InlineData(false, 262, false)]
+    public void FinalPartialGroupHonorsBitmapPlacement(bool flex, int location, bool valid)
+    {
+        var image = Image(64, 0, false, 0, bigalloc: true);
+        // Use the cached overhead so opening does not inspect every bitmap address.
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Block + 0x248), 8);
+        if (!flex)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Block + 96), 0x80);
+        }
+
+        var descriptor = image.AsSpan(DescriptorOffset + 2 * 64, 64);
+        BinaryPrimitives.WriteUInt32LittleEndian(descriptor[4..], (uint)location);
+        if (valid)
+        {
+            image[location * Block] = 1;
+        }
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (valid)
+        {
+            Assert.True(fs.IsInodeAllocated(33));
+            Assert.False(fs.IsInodeAllocated(48));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.IsInodeAllocated(33));
+        }
+
+        Assert.True(fs.IsBlockAllocated(20));
+    }
+
+    [Fact]
+    public void UninitializedBitmapStillRequiresDistinctStorage()
+    {
+        var image = Image(64, MetadataChecksum, true, 0x12345678, uninitializedGroup: 1);
+        var descriptor = image.AsSpan(DescriptorOffset + 64, 64);
+        BinaryPrimitives.WriteUInt32LittleEndian(descriptor, 146);
+        GroupDescriptorChecksumTest.UpdateMetadataChecksum(descriptor, 1, 0x12345678);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.IsBlockAllocated(150));
+        Assert.False(fs.IsInodeAllocated(17));
+    }
+
     private static byte[] Image(int size, int features, bool explicitSeed, uint seed,
         int uninitializedGroup = -1, bool bigalloc = false)
     {
@@ -277,14 +395,25 @@ public class AllocationBitmapTest
             inodeBitmap[..2].Clear();
             if (group == 0)
             {
-                for (var block = first; block <= 9; block++) SetBit(blockBitmap, (block - first) / (bigalloc ? 4 : 1));
+                for (var block = first; block <= 9; block++)
+                {
+                    SetBit(blockBitmap, (block - first) / (bigalloc ? 4 : 1));
+                }
+
                 SetBit(blockBitmap, (20 - first) / (bigalloc ? 4 : 1));
-                for (var i = 0; i <= 10; i++) SetBit(inodeBitmap, i);
+                for (var i = 0; i <= 10; i++)
+                {
+                    SetBit(inodeBitmap, i);
+                }
             }
             else
             {
                 SetBit(inodeBitmap, 0);
-                if (bigalloc && group == 2) SetBit(blockBitmap, 0);
+
+                if (bigalloc && group == 2)
+                {
+                    SetBit(blockBitmap, 0);
+                }
             }
 
             if (group == uninitializedGroup)
@@ -307,7 +436,11 @@ public class AllocationBitmapTest
 
         var root = image.AsSpan(8 * Block + 128, 128);
         BinaryPrimitives.WriteUInt16LittleEndian(root, 0x41ed);
-        if ((features & MetadataChecksum) != 0) InodeChecksumTest.UpdateChecksum(root, 2, effectiveSeed);
+        if ((features & MetadataChecksum) != 0)
+        {
+            InodeChecksumTest.UpdateChecksum(root, 2, effectiveSeed);
+        }
+
         return image;
     }
 

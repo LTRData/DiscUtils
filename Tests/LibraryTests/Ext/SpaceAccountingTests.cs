@@ -103,6 +103,38 @@ public class SpaceAccountingTests
     }
 
     [Theory]
+    [InlineData(0, 0)]
+    [InlineData(0, 3)]
+    [InlineData(2, 0)]
+    [InlineData(2, 3)]
+    public void BigAllocFallbackPreservesDescriptorOverhead(int blockLog, int reservedDescriptorBlocks)
+    {
+        const int blocks = 64;
+        var blockSize = 1024 << blockLog;
+        var header = Header(blockLog, blocks, blocks, Math.Max(16, blockSize / 128));
+        Write32(header, 20, 0);
+        Write32(header, 28, blockLog + 1);
+        Write32(header, 36, blocks / 2);
+        Write32(header, 100, 0x200);
+        Write16(header, 206, reservedDescriptorBlocks);
+        var descriptors = new byte[32];
+        Write32(descriptors, 0, 8);
+        Write32(descriptors, 4, 9);
+        Write32(descriptors, 8, 10);
+        Write16(descriptors, 12, 20);
+
+        using var image = CreateImage(header, descriptors, blockSize, blocks);
+        using var fs = new ExtFileSystem(image);
+
+        // The fallback charges one allocation unit for the group-relative superblock
+        // and descriptor table, one for the two bitmaps and one for the inode table.
+        // Reserved descriptor blocks are not part of this space-accounting overhead.
+        Assert.Equal(58L * blockSize, fs.Size);
+        Assert.Equal(40L * blockSize, fs.AvailableSpace);
+        Assert.Equal(18L * blockSize, fs.UsedSpace);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(262144)] // A 4 GiB journal
     public void HighBlockCountsAndLargeDescriptorTableUseFullWidth(int journalBlocks)
