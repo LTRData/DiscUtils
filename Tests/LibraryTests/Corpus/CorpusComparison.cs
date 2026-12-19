@@ -122,6 +122,10 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             {
                 report.Field("hole-sample").Available++;
                 report.Unsupported("hole-map");
+                if (HasMappingError(errors))
+                {
+                    report.Field(Ext4HoleProbe.ObservationField).Available++;
+                }
             }
         }
 
@@ -289,6 +293,12 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
+    // The fixture generator can turn any SEEK_DATA error into a final hole.
+    // FIEMAP's observer-side extent limit is not a kernel mapping failure.
+    private static bool HasMappingError(Row? errors)
+        => Get(errors, "seek") != null ||
+           Get(errors, "FS_IOC_FIEMAP") is string error && error != "OVER_65536_EXTENTS";
+
     private void FileData(string path, string name, Row entry, Row? errors)
     {
         var length = Number(Get(entry, "size"));
@@ -326,9 +336,18 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
         if (!sameLength || !length.HasValue || Get(entry, "content") is not Row content) { return; }
         var holes = Holes(content, length.Value);
+        var ranges = DataRanges(length.Value, holes);
+        var mappingError = HasMappingError(errors);
         if (Get(content, "sha256") is string digest)
         {
-            if (session.Run(path, "content", f => HashDataRanges(f, name, length.Value, holes), out var hash))
+            // With an explicit seek failure the range evidence is unavailable.
+            // A whole-file hole on a nonempty file with a mapping error can
+            // also be the generator's fallback, without reading any data.
+            if (Get(errors, "seek") != null || (mappingError && length.Value > 0 && !ranges.Any()))
+            {
+                report.Note("unobserved", path, "content: data-range digest unavailable after mapping error");
+            }
+            else if (session.Run(path, "content", f => HashDataRanges(f, name, ranges), out var hash))
             {
                 report.Compare("content", path, hash == digest, $"SHA-256 {hash}, view says {digest}");
             }
@@ -338,15 +357,26 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             var offsets = new[] { holes.First(), holes.Last() }
                 .SelectMany(hole => new[] { hole.Start, hole.End - 1 }).Distinct().ToArray();
-            if (extFixture != null && Get(errors, "FS_IOC_FIEMAP") != null)
+            if (mappingError)
             {
-                // A failed mapping ioctl does not establish a read error. The extra probe can
-                // encounter cyclic extent trees, so protect the test host and the remaining entries.
+                report.Note("unobserved", path, "hole-sample: reference hole evidence uncertain after mapping error");
+            }
+
+            // Preserve isolation even for the FIEMAP observer's extent cap.
+            if (extFixture != null && (mappingError || Get(errors, "FS_IOC_FIEMAP") != null))
+            {
 #if NETCOREAPP
-                Ext4HoleProbe.CompareInChild(report, extFixture, path, name, offsets);
+                Ext4HoleProbe.RunInChild(report, extFixture, path, name, offsets, mappingError);
 #else
-                report.Note("unobserved", path, "hole-sample requires process isolation after FIEMAP error");
+                report.Note("unobserved", path, "hole reads require process isolation after mapping error or limit");
 #endif
+            }
+            else if (mappingError)
+            {
+                if (session.Run(path, Ext4HoleProbe.ObservationField, f => Ext4HoleProbe.Observe(f, name, offsets), out var observation))
+                {
+                    report.Note(Ext4HoleProbe.ObservationField, path, observation);
+                }
             }
             else if (session.Run(path, "hole-sample", f => Ext4HoleProbe.Sample(f, name, offsets), out var difference))
             {
@@ -380,20 +410,33 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
     private static long? Number(object? v) => v switch { long l => l, double d => (long)d, int i => i, _ => null };
 
-    /// <summary>SHA-256 of the bytes of [0, length) outside <paramref name="holes" />, in offset order; hole bytes are never read.</summary>
-    private static string HashDataRanges(DiscFileSystem fileSystem, string path, long length, List<(long Start, long End)> holes)
+    private static IEnumerable<(long Start, long End)> DataRanges(long length, List<(long Start, long End)> holes)
+    {
+        var position = 0L;
+        foreach (var (start, end) in holes)
+        {
+            if (start > position)
+            {
+                yield return (position, start);
+            }
+
+            position = Math.Max(position, end);
+        }
+
+        if (position < length)
+        {
+            yield return (position, length);
+        }
+    }
+
+    /// <summary>SHA-256 of the recorded data ranges in offset order. Hole bytes are never read.</summary>
+    private static string HashDataRanges(DiscFileSystem fileSystem, string path, IEnumerable<(long Start, long End)> ranges)
     {
         using var stream = fileSystem.OpenFile(path, FileMode.Open, FileAccess.Read);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[64 * 1024];
-        long position = 0;
-        void Range(long start, long end)
+        foreach (var (start, end) in ranges)
         {
-            if (end <= start)
-            {
-                return;
-            }
-
             stream.Position = start;
             var left = end - start;
             while (left > 0)
@@ -409,13 +452,6 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             }
         }
 
-        foreach (var (start, end) in holes)
-        {
-            Range(position, Math.Min(start, length));
-            position = Math.Max(position, Math.Min(end, length));
-        }
-
-        Range(position, length);
         return BitConverter.ToString(sha.GetHashAndReset()).Replace("-", "").ToLowerInvariant();
     }
 }

@@ -33,13 +33,32 @@ public class CorpusComparisonTests
             _ => new() { Inode = 4, FileType = UnixFileType.Regular }
         };
 
-        public override long GetFileLength(string path) => path == "sparse" ? 3 : 0;
+        public override long GetFileLength(string path) => path.StartsWith("sparse", StringComparison.Ordinal) ? 3 : 0;
 
         public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
         {
-            if (path == "denied") { throw new IOException("open"); }
-            return SparseStream.FromStream(new MemoryStream(path == "sparse" ? [1, 0, 2] : []), Ownership.Dispose);
+            if (path is "denied" or "sparse-denied") { throw new IOException("open"); }
+            if (path == "sparse-read-error")
+            {
+                return SparseStream.FromStream(new RefusedRead(), Ownership.Dispose);
+            }
+
+            return SparseStream.FromStream(new MemoryStream(path switch
+            {
+                "sparse" => [1, 0, 2],
+                "sparse-zero" => [0, 0, 0],
+                _ => []
+            }), Ownership.Dispose);
         }
+    }
+
+    private sealed class RefusedRead() : MemoryStream(new byte[3], writable: false)
+    {
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("read");
+#if NETCOREAPP
+        public override int Read(Span<byte> buffer) => throw new IOException("read");
+#endif
+        public override int ReadByte() => throw new IOException("read");
     }
 
     private static string Compare(string text, Func<CorpusSession.Image> open, int differences)
@@ -141,4 +160,131 @@ public class CorpusComparisonTests
         Assert.Contains("type available=4 attempted=3 compared=3 matched=3", rows);
         Assert.DoesNotContain("volume available", rows);
     }
+
+    [Theory]
+    [InlineData("sparse", "offset 0=1, offset 2=2")]
+    [InlineData("sparse-zero", "offset 0=0, offset 2=0")]
+    [InlineData("sparse-denied", "IOException: open")]
+    [InlineData("sparse-read-error", "IOException: read")]
+    public void FailedMappingWithWholeFileHoleReportsOnlyDiagnosticReads(string name, string detail)
+    {
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/{{{name}}}","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EBADMSG"},"content":{"holes":[[0,3]],"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+            """, () => new(new Reader(name)), 0);
+        Assert.Contains("reference-error\t/" + name + "\tFS_IOC_FIEMAP EBADMSG", rows);
+        Assert.Contains("mapping-read-probe\t/" + name, rows);
+        Assert.Contains(detail, rows);
+        Assert.Contains("content available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("mapping-read-probe available=1 attempted=1 compared=0 matched=0", rows);
+        Assert.Contains("error.FS_IOC_FIEMAP available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.DoesNotContain("error.read available", rows);
+    }
+
+    [Fact]
+    public void VerifiedDataRangesRemainComparableWhenFiemapIsCappedOrRefused()
+    {
+        // SHA-256 of bytes 1 and 2, outside the reported hole.
+        const string digest = "a12871fee210fb8619291eaea194581cbd2531e4b23759d225f6806923f63222";
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EUCLEAN"},"content":{"holes":[[1,1]],"sha256":"{{{digest}}}"}}
+            """, () => new(new Reader("sparse")), 0);
+        Assert.Contains("content available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("mapping-read-probe\t/sparse\toffset 1=0", rows);
+
+        var capped = Compare(Root + "\n" + $$$"""
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"OVER_65536_EXTENTS"},"content":{"holes":[[1,1]],"sha256":"{{{digest}}}"}}
+            """, () => new(new Reader("sparse")), 0);
+        Assert.Contains("content available=1 attempted=1 compared=1 matched=1", capped);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=1", capped);
+        Assert.DoesNotContain("mapping-read-probe", capped);
+    }
+
+    [Fact]
+    public void MappingErrorDoesNotHideHashMismatchOrExpectedReadFailure()
+    {
+        const string empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EUCLEAN"},"content":{"holes":[[1,1]],"sha256":"{{{empty}}}"}}
+            """, () => new(new Reader("sparse")), 1);
+        Assert.Contains("content\t/sparse\tSHA-256", rows);
+        Assert.Contains("mapping-read-probe\t/sparse\toffset 1=0", rows);
+
+        var read = Compare(Root + "\n" + """
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EUCLEAN","read":"EIO"},"content":null}
+            """, () => new(new Reader("sparse")), 1);
+        Assert.Contains("unexpected-success\t/sparse\tread expected EIO", read);
+        Assert.DoesNotContain("mapping-read-probe", read);
+    }
+
+    [Fact]
+    public void ExplicitSeekFailureDoesNotEstablishHashOrReadFailure()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/sparse","type":"file","size":3,"errors":{"seek":"EIO"},"content":{"holes":[[0,3]],"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+            """, () => new(new Reader("sparse")), 0);
+        Assert.Contains("content available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("mapping-read-probe\t/sparse\toffset 0=1, offset 2=2", rows);
+        Assert.Contains("error.seek available=1 attempted=0 compared=0 matched=0", rows);
+
+        var read = Compare(Root + "\n" + """
+            {"path":"/sparse-read-error","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EUCLEAN","read":"EIO"},"content":null}
+            """, () => new(new Reader("sparse-read-error")), 0);
+        Assert.Contains("operation-refused\t/sparse-read-error\tread Linux EIO", read);
+        Assert.Contains("error.read available=1 attempted=1 compared=1 matched=1", read);
+        Assert.DoesNotContain("mapping-read-probe", read);
+    }
+
+    [Fact]
+    public void ZeroLengthDigestAndCompleteReferenceHoleStillCompare()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/zero","type":"file","size":0,"errors":{"FS_IOC_FIEMAP":"EUCLEAN"},"content":{"holes":[],"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+            {"path":"/sparse-zero","type":"file","size":3,"content":{"holes":[[0,3]],"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+            """, () => new(new Reader("zero", "sparse-zero")), 0);
+        Assert.Contains("content available=2 attempted=2 compared=2 matched=2", rows);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("mapping-read-probe", rows);
+    }
+
+    [Fact]
+    public void XattrMappingFailureDoesNotInvalidateFileData()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/sparse-zero","type":"file","size":3,"errors":{"FS_IOC_FIEMAP:xattr":"EUCLEAN"},"content":{"holes":[[0,3]],"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+            """, () => new(new Reader("sparse-zero")), 0);
+        Assert.Contains("content available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("mapping-read-probe", rows);
+    }
+
+#if NETCOREAPP
+    [Theory]
+    [InlineData(true, false, 0, "observation:offset 0=9", 0)]
+    [InlineData(true, false, 0, "observation:IOException: checked read", 0)]
+    [InlineData(true, false, 0, "unrecognized output", 1)]
+    [InlineData(true, false, 1, "observation:offset 0=9", 1)]
+    [InlineData(true, false, 139, "", 1)]
+    [InlineData(true, true, -1, "", 1)]
+    [InlineData(false, false, -1, "", 1)]
+    public void DiagnosticChildMustReportCompletedObservation(bool started, bool timedOut, int exitCode, string output, int differences)
+    {
+        using var rows = new StringWriter();
+        var report = new CorpusReport(rows);
+        var field = report.Field(Ext4HoleProbe.ObservationField);
+        field.Available++;
+        field.Attempted++;
+        Ext4HoleProbe.ReportChildResult(report, "/sparse",
+            new Helpers.ChildProcessResult(started, timedOut, exitCode, output, string.Empty), observeOnly: true);
+        report.Finish();
+        Assert.Equal(differences, report.Count);
+        Assert.Contains("mapping-read-probe available=1 attempted=1 compared=0 matched=0", rows.ToString());
+        if (differences == 0)
+        {
+            Assert.Contains("mapping-read-probe\t/sparse\t" + output.Substring("observation:".Length), rows.ToString());
+        }
+    }
+#endif
 }
