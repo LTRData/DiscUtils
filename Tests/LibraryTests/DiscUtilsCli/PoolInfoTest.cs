@@ -152,6 +152,7 @@ public class PoolInfoTest
     [Fact]
     public void WholeDisk_SingleDiskWithoutPartitionTable_IsOneChoice()
     {
+        SpacesTestSupport.Register();
         var path = Path.Combine(Path.GetTempPath(), "discutils-blank-" + Guid.NewGuid().ToString("N") + ".bin");
         File.WriteAllBytes(path, new byte[1 << 20]);
 

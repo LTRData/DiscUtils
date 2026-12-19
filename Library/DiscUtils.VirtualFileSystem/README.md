@@ -1,6 +1,6 @@
 # LTRData.DiscUtils.VirtualFileSystem
 
-Composable .NET virtual filesystem trees, TAR and ZIP filesystem readers, and a TAR image builder through DiscUtils abstractions.
+Composable .NET virtual filesystem trees, TAR, ZIP and CAB filesystem readers, and a TAR image builder through DiscUtils abstractions.
 
 Part of the [LTRData DiscUtils fork](https://github.com/LTRData/DiscUtils). Package IDs use `LTRData.DiscUtils`; C# namespaces remain `DiscUtils`.
 
@@ -17,14 +17,14 @@ dotnet add package LTRData.DiscUtils.VirtualFileSystem
 | Build a virtual directory tree | Yes |
 | Supply file content | Streams or file-open delegates |
 | Expose common filesystem APIs | Yes |
-| Read existing TAR / ZIP archives | Yes, as read-only filesystem views |
+| Read existing TAR / ZIP / CAB archives | Yes, as read-only filesystem views |
 | Create TAR archives | Yes, using TarFileSystemBuilder |
-| Create ZIP archives / modify existing archives | No through these filesystem wrappers |
+| Create ZIP or CAB archives / modify existing archives | No through these filesystem wrappers |
 | Write behavior | Depends on options, callbacks and implemented operations |
 
 ## Usage notes
 
-VirtualFileSystem, its directory/file entries and VirtualFileSystemOptions let applications compose a filesystem view. TarFileSystem and ZipFileSystem provide read-only archive views; TarFileSystemBuilder builds new TAR images. The TAR view skips symbolic links. ZIP entries are decompressed into memory when opened, including large entries backed by sparse memory buffers. CopyFile is not implemented; some metadata APIs also have limitations. Freeze can make an assembled tree read-only. Registration enables automatic TAR/ZIP filesystem detection; no registration is needed to construct a tree or use the readers/builder directly.
+VirtualFileSystem, its directory/file entries and VirtualFileSystemOptions let applications compose a filesystem view. TarFileSystem, ZipFileSystem and CabFileSystem provide read-only archive views; TarFileSystemBuilder builds new TAR images. The TAR view skips symbolic links. ZIP and CAB entries are decompressed into memory when opened, including large entries backed by sparse memory buffers. CabFileSystem reads single Microsoft Cabinet files with uncompressed, MSZIP or LZX data; Quantum compression, cabinets spanning several files and InstallShield cabinets are not supported, and stored file attributes are not exposed. CopyFile is not implemented; some metadata APIs also have limitations. Freeze can make an assembled tree read-only. Registration enables automatic TAR/ZIP/CAB filesystem detection; no registration is needed to construct a tree or use the readers/builder directly.
 
 ## Registration
 
