@@ -14,10 +14,9 @@ namespace LibraryTests.Corpus;
 /// Only a complete listing on both sides can establish absence. Never descend into an unexpected
 /// or unresolved subtree.</summary>
 internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture,
-    HashSet<string> ambiguousReferencePaths)
+    HashSet<string> ambiguousReferencePaths, CorpusLimits limits)
 {
     private const int MaxDepth = 64;
-    private const int MaxEntries = 1_000_000;
     private readonly Dictionary<string, HashSet<string>> _listings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _directories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
@@ -249,37 +248,67 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
-    private void List(string path, string name, string? errno)
+    private sealed class DirectoryListing
     {
-        if (!session.Run(path, "readdir", f => f.GetFileSystemEntries(name).Take(MaxEntries + 1).ToList(), out var entries, errno))
-        {
-            return;
-        }
+        internal HashSet<string> Names { get; } = new(StringComparer.Ordinal);
+        internal List<(string Kind, string Path, string Detail)> Issues { get; } = [];
+    }
 
-        if (entries.Count > MaxEntries)
+    // Consume the enumerable into the comparison set directly. Nothing from a
+    // partial listing, including duplicate/invalid-name diagnostics, is published.
+    private DirectoryListing? ReadListing(DiscFileSystem fs, string path, string name)
+    {
+        var listing = new DirectoryListing();
+        var count = 0;
+        foreach (var item in fs.GetFileSystemEntries(name))
         {
-            report.Fail("limit", path, $"listing exceeds {MaxEntries}");
-            return;
-        }
+            if (count == limits.DirectoryEntries)
+            {
+                return null;
+            }
 
-        report.Compare("readdir", path, true, string.Empty);
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in entries)
-        {
+            count++;
             var child = "/" + item.TrimStart('\\', '/').Replace('\\', '/');
             if (child == path || child.EndsWith("/.", StringComparison.Ordinal) || child.EndsWith("/..", StringComparison.Ordinal)
                 || Parent(child) != path || child.EndsWith("/", StringComparison.Ordinal))
             {
-                report.Fail("invalid-name", path, item);
+                listing.Issues.Add(("invalid-name", path, item));
             }
-            else if (!names.Add(child))
+            else if (!listing.Names.Add(child))
             {
-                _ambiguousReaderPaths.Add(child);
-                report.Fail("duplicate-reader", child, "repeated listing");
+                listing.Issues.Add(("duplicate-reader", child, "repeated listing"));
             }
         }
 
-        _listings.Add(path, names);
+        return listing;
+    }
+
+    private void List(string path, string name, string? errno)
+    {
+        if (!session.Run(path, "readdir", f => ReadListing(f, path, name), out var listing, errno,
+            TimeSpan.FromSeconds(limits.ListingSeconds), static result => result != null))
+        {
+            return;
+        }
+
+        if (listing == null)
+        {
+            report.Fail("limit", path, $"listing exceeds {limits.DirectoryEntries}");
+            return;
+        }
+
+        report.Compare("readdir", path, true, string.Empty);
+        foreach (var (kind, child, detail) in listing.Issues)
+        {
+            if (kind == "duplicate-reader")
+            {
+                _ambiguousReaderPaths.Add(child);
+            }
+
+            report.Fail(kind, child, detail);
+        }
+
+        _listings.Add(path, listing.Names);
     }
 
     private static (string Type, UnixFileSystemInfo? Info) Lookup(DiscFileSystem fs, string name)

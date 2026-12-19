@@ -17,6 +17,9 @@ namespace LibraryTests.Corpus;
 /// Each file system has a folder of fixtures, named by <c>DISCUTILS_CORPUS_&lt;FS&gt;</c> (for example <c>DISCUTILS_CORPUS_EXT4</c>);
 /// the images may sit in another folder, named by <c>DISCUTILS_CORPUS_&lt;FS&gt;_IMAGES</c>. Tests of a file system whose folder is not
 /// set are skipped. <c>DISCUTILS_CORPUS_TRACE</c> optionally names a file that always holds the step being run, so that a hang names its path.
+/// The optional <c>DISCUTILS_CORPUS_MAX_DIRECTORY_ENTRIES</c>, <c>DISCUTILS_CORPUS_READER_BUDGET_SECONDS</c> and
+/// <c>DISCUTILS_CORPUS_LISTING_TIMEOUT_SECONDS</c> settings override the observer defaults of 1000000 entries, 300 seconds overall
+/// and 15 seconds per listing. A truncated enumeration establishes no presence or absence assertions.
 /// </remarks>
 internal static class CorpusFixture
 {
@@ -170,10 +173,13 @@ internal static class CorpusFixture
         }
     }
 
-    internal static void Compare(CorpusReport report, Func<TextReader> view, Func<CorpusSession.Image> open, string? extFixture = null)
+    internal static void Compare(CorpusReport report, Func<TextReader> view, Func<CorpusSession.Image> open,
+        string? extFixture = null, CorpusLimits? requestedLimits = null)
     {
         try
         {
+            var limits = requestedLimits ?? CorpusLimits.FromEnvironment();
+            limits.Validate();
             using var reader = view();
             var headerLine = reader.ReadLine() ?? throw new InvalidDataException("Empty view");
             var header = (Dictionary<string, object?>)MiniJson.Parse(headerLine)!;
@@ -185,12 +191,17 @@ internal static class CorpusFixture
             }
 
             report.Note("reference", "/", state ?? "listed");
+            if (limits != CorpusLimits.Default)
+            {
+                report.Note("resource-budget", "/", limits.Describe());
+            }
+
             // This pass reads only the reference and retains only repeated paths.
             // Perform it before starting the reader-operation budget.
             var ambiguousPaths = state == "refused"
                 ? new HashSet<string>(StringComparer.Ordinal)
                 : CorpusComparison.FindAmbiguousPaths(reader);
-            using var session = new CorpusSession(report, open);
+            using var session = new CorpusSession(report, open, limits);
             var mounted = session.Open(state == "refused");
             report.FinishEntry("/");
             if (state == "refused")
@@ -209,7 +220,7 @@ internal static class CorpusFixture
                 throw new InvalidDataException("Reference header changed during comparison");
             }
 
-            new CorpusComparison(report, session, extFixture, ambiguousPaths).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
+            new CorpusComparison(report, session, extFixture, ambiguousPaths, limits).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
         }
         catch (Exception ex)
         {

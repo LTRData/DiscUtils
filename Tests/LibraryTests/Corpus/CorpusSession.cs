@@ -7,7 +7,7 @@ using DiscUtils;
 namespace LibraryTests.Corpus;
 
 /// <summary>Bounds synchronous reader calls. Only the process supervisor can stop a stuck worker.</summary>
-internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Image> open) : IDisposable
+internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Image> open, CorpusLimits limits) : IDisposable
 {
     internal sealed class Image(DiscFileSystem fileSystem, IDisposable? disk = null) : IDisposable
     {
@@ -22,20 +22,22 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
 
     private readonly string? _trace = Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_TRACE");
     private readonly Stopwatch _clock = Stopwatch.StartNew();
-    private static readonly TimeSpan Budget = TimeSpan.FromMinutes(5);
+    private readonly TimeSpan _budget = TimeSpan.FromSeconds(limits.ReaderSeconds);
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
     private Image? _image;
     private bool _stopped;
 
-    private bool Wait(Task task, string path, string operation)
+    private bool Wait(Task task, string path, string operation, TimeSpan? timeout = null)
     {
-        var remaining = Budget - _clock.Elapsed;
-        if (remaining > TimeSpan.Zero && task.Wait(remaining < Timeout ? remaining : Timeout))
+        var remaining = _budget - _clock.Elapsed;
+        var operationTimeout = timeout ?? Timeout;
+        var budgetFirst = remaining <= operationTimeout;
+        if (remaining > TimeSpan.Zero && task.Wait(budgetFirst ? remaining : operationTimeout))
         {
             return true;
         }
 
-        _stopped = _clock.Elapsed >= Budget;
+        _stopped = budgetFirst || _clock.Elapsed >= _budget;
         report.Fail(_stopped ? "budget" : "timeout", path, operation);
         return false;
     }
@@ -116,8 +118,10 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
     }
 
     /// <summary>Keep workers away from the report. After a timeout, retire that entire image
-    /// and reopen lazily for the next operation. Compare Linux errors only at the named operation.</summary>
-    internal bool Run<T>(string path, string operation, Func<DiscFileSystem, T> action, out T value, string? errno = null)
+    /// and reopen lazily for the next operation. Compare Linux errors only at the named operation.
+    /// An incomplete result is returned to the caller without comparing a reference refusal.</summary>
+    internal bool Run<T>(string path, string operation, Func<DiscFileSystem, T> action, out T value,
+        string? errno = null, TimeSpan? timeout = null, Func<T, bool>? completed = null)
     {
         value = default!;
         if (_stopped || (_image == null && !Open(false, retry: true)))
@@ -139,7 +143,7 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         var task = Task.Run(() => action(image.FileSystem));
         try
         {
-            if (!Wait(task, path, operation))
+            if (!Wait(task, path, operation, timeout))
             {
                 _image = null;
                 _ = task.ContinueWith(t =>
@@ -151,7 +155,7 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
             }
 
             value = task.Result;
-            if (errno == null) { return true; }
+            if (errno == null || (completed != null && !completed(value))) { return true; }
             report.Compare("error." + operation, path, false, $"{operation} expected {errno}", "unexpected-success");
         }
         catch (AggregateException e)

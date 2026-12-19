@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using DiscUtils;
 using DiscUtils.Streams;
 
@@ -17,9 +18,11 @@ public class CorpusComparisonTests
 
     private sealed class Reader(params string[] names) : InMemoryFileSystem, IUnixFileSystem
     {
+        public Func<IEnumerable<string>>? RootListing { get; set; }
+
         public override IEnumerable<string> GetFileSystemEntries(string path) => path switch
         {
-            "" => names,
+            "" => RootListing?.Invoke() ?? names,
             "broken" => throw new IOException("listing"),
             _ => []
         };
@@ -62,11 +65,11 @@ public class CorpusComparisonTests
         public override int ReadByte() => throw new IOException("read");
     }
 
-    private static string Compare(string text, Func<CorpusSession.Image> open, int differences)
+    private static string Compare(string text, Func<CorpusSession.Image> open, int differences, CorpusLimits? limits = null)
     {
         using var output = new StringWriter();
         var report = new CorpusReport(output);
-        CorpusFixture.Compare(report, () => new StringReader(text), open);
+        CorpusFixture.Compare(report, () => new StringReader(text), open, requestedLimits: limits ?? CorpusLimits.Default);
         var rows = output.ToString();
         Assert.Contains($"result\t/\tdifferences={differences} ", rows);
         Assert.Equal(differences, report.Count);
@@ -197,6 +200,182 @@ public class CorpusComparisonTests
         Assert.DoesNotContain("duplicate-view", rows);
         Assert.DoesNotContain("duplicate-reader", rows);
         Assert.DoesNotContain("unobserved", rows);
+    }
+
+    [Fact]
+    public void ListingLimitDoesNotEstablishUnexpectedSuccessForReferenceRefusal()
+    {
+        const string view = """
+            {"volume":{"label":null}}
+            {"path":"/","type":"dir","errors":{"readdir":"EIO"}}
+            {"path":"/first","type":"file"}
+            """;
+        var rows = Compare(view, () => new(new Reader("first", "second", "third")), 1,
+            CorpusLimits.Default with { DirectoryEntries = 2 });
+        Assert.Contains("limit\t/\tlisting exceeds 2", rows);
+        Assert.Contains("error.readdir available=1 attempted=1 compared=0 matched=0", rows);
+        Assert.DoesNotContain("unexpected-success", rows);
+        Assert.Contains("blocked\t/first", rows);
+    }
+
+    [Fact]
+    public void ListingAtExactLimitEstablishesPresenceAndAbsence()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/first","type":"file","size":0}
+            {"path":"/absent","type":"file"}
+            """, () => new(new Reader("first", "extra")), 2, CorpusLimits.Default with { DirectoryEntries = 2 });
+        Assert.Contains("resource-budget\t/\tdirectory entries=2, reader seconds=300, listing seconds=15", rows);
+        Assert.Contains("verified\t/first\tpresence,type,length", rows);
+        Assert.Contains("missing\t/absent", rows);
+        Assert.Contains("extra\t/extra", rows);
+        Assert.Contains("readdir available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("presence available=2 attempted=2 compared=2 matched=1", rows);
+        Assert.DoesNotContain("limit\t/", rows);
+    }
+
+    [Fact]
+    public void TruncatedListingDisposesEnumeratorAndPublishesNoPartialEvidence()
+    {
+        var yielded = 0;
+        var disposed = false;
+        IEnumerable<string> Listing()
+        {
+            try
+            {
+                foreach (var name in new[] { "first", "first", "extra" })
+                {
+                    yielded++;
+                    yield return name;
+                }
+
+                throw new InvalidOperationException("Enumeration continued past the cap probe");
+            }
+            finally
+            {
+                disposed = true;
+            }
+        }
+
+        var rows = Compare(Root + "\n" + """
+            {"path":"/first","type":"file"}
+            {"path":"/absent","type":"file"}
+            """, () => new(new Reader { RootListing = Listing }), 1, CorpusLimits.Default with { DirectoryEntries = 2 });
+        Assert.Equal(3, yielded);
+        Assert.True(disposed);
+        Assert.Contains("limit\t/\tlisting exceeds 2", rows);
+        Assert.Contains("blocked\t/first", rows);
+        Assert.Contains("blocked\t/absent", rows);
+        Assert.Contains("presence available=2 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("readdir available=1 attempted=1 compared=0 matched=0", rows);
+        Assert.DoesNotContain("missing\t/", rows);
+        Assert.DoesNotContain("extra\t/", rows);
+        Assert.DoesNotContain("duplicate-reader", rows);
+    }
+
+    [Fact]
+    public void CompleteListingAtCapEstablishesUnexpectedSuccessForReferenceRefusal()
+    {
+        var rows = Compare("""
+            {"volume":{"label":null}}
+            {"path":"/","type":"dir","errors":{"readdir":"EIO"}}
+            """, () => new(new Reader("first", "second")), 1, CorpusLimits.Default with { DirectoryEntries = 2 });
+        Assert.Contains("unexpected-success\t/\treaddir expected EIO", rows);
+        Assert.Contains("error.readdir available=1 attempted=1 compared=1 matched=0", rows);
+        Assert.DoesNotContain("limit\t/", rows);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ListingFailureBeforeCapRemainsOperationFailureOrRefusal(bool expectedRefusal)
+    {
+        var disposed = false;
+        IEnumerable<string> Listing()
+        {
+            try
+            {
+                yield return "first";
+                throw new IOException("late listing failure");
+            }
+            finally
+            {
+                disposed = true;
+            }
+        }
+
+        var view = expectedRefusal ? """
+            {"volume":{"label":null}}
+            {"path":"/","type":"dir","errors":{"readdir":"EIO"}}
+            """ : Root;
+        var rows = Compare(view + "\n" + """
+            {"path":"/first","type":"file"}
+            """, () => new(new Reader { RootListing = Listing }), expectedRefusal ? 0 : 1,
+            CorpusLimits.Default with { DirectoryEntries = 2 });
+        Assert.True(disposed);
+        Assert.Contains(expectedRefusal ? "operation-refused\t/\treaddir Linux EIO" : "error\t/\treaddir IOException: late listing failure", rows);
+        Assert.Contains("blocked\t/first", rows);
+        Assert.Contains("presence available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.DoesNotContain("limit\t/", rows);
+        Assert.DoesNotContain("missing\t/", rows);
+        Assert.DoesNotContain("extra\t/", rows);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ListingDeadlineOrReaderBudgetDoesNotPublishPartialListing(bool readerBudget)
+    {
+        using var release = new ManualResetEventSlim();
+        using var disposed = new ManualResetEventSlim();
+        IEnumerable<string> Listing()
+        {
+            try
+            {
+                yield return "first";
+                if (!release.Wait(TimeSpan.FromSeconds(15)))
+                {
+                    throw new InvalidOperationException("Test release timed out");
+                }
+
+                yield return "second";
+            }
+            finally
+            {
+                disposed.Set();
+            }
+        }
+
+        try
+        {
+            var rows = Compare(Root + "\n" + """
+                {"path":"/first","type":"file"}
+                """, () => new(new Reader { RootListing = Listing }), 1,
+                new CorpusLimits(2, readerBudget ? 1 : 15, readerBudget ? 15 : 1));
+            Assert.Contains((readerBudget ? "budget" : "timeout") + "\t/\treaddir", rows);
+            Assert.Contains("blocked\t/first", rows);
+            Assert.Contains("readdir available=1 attempted=1 compared=0 matched=0", rows);
+            Assert.DoesNotContain("missing\t/", rows);
+            Assert.DoesNotContain("extra\t/", rows);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(disposed.Wait(TimeSpan.FromSeconds(15)));
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 300, 15)]
+    [InlineData(2, 0, 15)]
+    [InlineData(2, 300, 0)]
+    [InlineData(2, int.MaxValue, 15)]
+    public void InvalidResourceLimitsAreSetupFailures(int entries, int budget, int listing)
+    {
+        var rows = Compare(Root, () => throw new InvalidOperationException("Reader should not open"), 1,
+            new CorpusLimits(entries, budget, listing));
+        Assert.Contains("setup\t/\tSystem.IO.InvalidDataException: Invalid corpus resource limits", rows);
+        Assert.DoesNotContain("mount available", rows);
     }
 
     [Fact]
