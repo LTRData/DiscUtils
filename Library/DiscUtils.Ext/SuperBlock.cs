@@ -110,6 +110,9 @@ internal class SuperBlock : IByteArraySerializable
 
     public bool HasMetadataChecksum => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.MetadataChecksum) != 0;
 
+    // The low inode checksum occupies Linux-specific OS-dependent fields.
+    public bool HasInodeChecksum => HasMetadataChecksum && CreatorOS == 0;
+
     public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) != 0;
 
     public bool HasBigAlloc => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.BigAlloc) != 0;

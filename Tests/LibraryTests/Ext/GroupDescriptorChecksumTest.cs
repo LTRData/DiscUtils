@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using DiscUtils;
 using DiscUtils.Ext;
+using DiscUtils.Streams;
 
 namespace LibraryTests.Ext;
 
@@ -28,7 +29,7 @@ public class GroupDescriptorChecksumTest
     public void ReadsAllDescriptorsAcrossTableBlocks(int size, int features, bool explicitSeed, uint seed)
     {
         var (header, descriptors, blocks) = CreateTable(size, features, explicitSeed, seed);
-        using var image = SpaceAccountingTests.CreateImage(header, descriptors, BlockSize, blocks);
+        using var image = CreateImage(header, descriptors, blocks);
         using var fs = new ExtFileSystem(image);
         Assert.Equal(blocks, fs.TotalClusters);
         var groups = descriptors.Length / size;
@@ -48,7 +49,7 @@ public class GroupDescriptorChecksumTest
         var (header, descriptors, blocks) = CreateTable(size, features, false, 0);
         var group = descriptors.Length / size - 1;
         descriptors[group * size + byteOffset] ^= 1;
-        using var image = SpaceAccountingTests.CreateImage(header, descriptors, BlockSize, blocks);
+        using var image = CreateImage(header, descriptors, blocks);
         AssertRejected(image, group);
         Assert.Equal(TableOffset + ((long)group * size / BlockSize + 1) * BlockSize, image.Position);
 
@@ -70,7 +71,7 @@ public class GroupDescriptorChecksumTest
         var first = descriptors.AsSpan(0, size).ToArray();
         descriptors.AsSpan(size, size).CopyTo(descriptors);
         first.AsSpan().CopyTo(descriptors.AsSpan(size, size));
-        using var image = SpaceAccountingTests.CreateImage(header, descriptors, BlockSize, blocks);
+        using var image = CreateImage(header, descriptors, blocks);
         AssertRejected(image, 0);
 
         DiscUtils.Ext.Formats.Register();
@@ -86,9 +87,29 @@ public class GroupDescriptorChecksumTest
     {
         var (header, descriptors, blocks) = CreateTable(64, features, false, 0);
         BinaryPrimitives.WriteUInt32LittleEndian(descriptors.AsSpan(8), 0);
-        using var image = SpaceAccountingTests.CreateImage(header, descriptors, BlockSize, blocks);
+        using var image = CreateImage(header, descriptors, blocks);
         AssertRejected(image, 0);
         Assert.Equal(TableOffset + BlockSize, image.Position);
+    }
+
+    // Keep the synthetic root inode valid even when a test deliberately corrupts its descriptor.
+    private static SparseMemoryStream CreateImage(byte[] header, byte[] descriptors, long blocks)
+    {
+        var image = SpaceAccountingTests.CreateImage(header, descriptors, BlockSize, blocks);
+        if ((BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0x64)) & MetadataChecksum) != 0)
+        {
+            var seed = (BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0x60)) & 0x2000) != 0
+                ? BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0x270))
+                : SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, header.AsSpan(0x68, 16));
+            var root = new byte[128];
+            BinaryPrimitives.WriteUInt16LittleEndian(root, 0x41ed);
+            InodeChecksumTest.UpdateChecksum(root, 2, seed);
+            var descriptorBlocks = (descriptors.Length + BlockSize - 1) / BlockSize;
+            image.Position = (descriptorBlocks + 4L) * BlockSize + root.Length;
+            image.Write(root, 0, root.Length);
+        }
+
+        return image;
     }
 
     private static void AssertRejected(Stream image, int group)

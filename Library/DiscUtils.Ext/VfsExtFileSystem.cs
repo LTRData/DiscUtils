@@ -546,11 +546,21 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                (blockOffset * superBlock.InodeSize);
     }
 
-    // Listing needs only i_mode. Do not parse unrelated extent trees or cache whole inodes.
+    // Name-only listing does not call this method. Type lookup verifies checksummed
+    // inodes without parsing their extent trees or caching whole inode records.
     private UnixFileType ReadInodeType(uint inodeNum)
     {
-        Span<byte> mode = stackalloc byte[sizeof(ushort)];
+        var superBlock = Context.SuperBlock;
         Context.RawStream.Position = GetInodeOffset(inodeNum);
+        if (superBlock.HasInodeChecksum)
+        {
+            Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
+            Context.RawStream.ReadExactly(inodeData);
+            Inode.ValidateMetadata(inodeData, superBlock, inodeNum, out _);
+            return Inode.TypeFromMode(EndianUtilities.ToUInt16LittleEndian(inodeData));
+        }
+
+        Span<byte> mode = stackalloc byte[sizeof(ushort)];
         Context.RawStream.ReadExactly(mode);
         return Inode.TypeFromMode(EndianUtilities.ToUInt16LittleEndian(mode));
     }
@@ -563,7 +573,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         Context.RawStream.ReadExactly(inodeData);
 
-        var inode = new Inode(inodeData, superBlock);
+        var inode = new Inode(inodeData, superBlock, inodeNum);
         inode.Extents.ValidateIndexes(superBlock, ReadOnlySpan<long>.Empty);
         return inode;
     }

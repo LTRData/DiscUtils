@@ -22,12 +22,18 @@
 
 using System;
 using System.IO;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
 
 internal struct Inode
 {
+    private const int LegacySize = 128;
+
+    /// <summary>CRC-32C state derived from the filesystem metadata seed, inode number and generation.</summary>
+    public uint ChecksumSeed { get; }
+
     public DateTime AccessTimeUtc;
     public DateTime ChangeTimeUtc;
     public DateTime? BirthTimeUtc;
@@ -58,19 +64,69 @@ internal struct Inode
 
     internal static UnixFileType TypeFromMode(ushort mode) => (UnixFileType)(mode >> 12);
 
-    public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
+    /// <summary>
+    /// Checks the complete inode record and returns its metadata checksum seed without parsing its payload.
+    /// </summary>
+    internal static uint ValidateMetadata(ReadOnlySpan<byte> buffer, SuperBlock superBlock, uint inodeNumber, out int extraSize)
     {
-        const int legacySize = 128;
-        if (buffer.Length < legacySize || buffer.Length == legacySize + 1)
+        if (buffer.Length != superBlock.InodeSize || buffer.Length < LegacySize || buffer.Length == LegacySize + 1)
         {
             throw new IOException("Truncated ext inode");
         }
 
-        var extraSize = buffer.Length == legacySize ? 0 : EndianUtilities.ToUInt16LittleEndian(buffer[legacySize..]);
-        if (extraSize > buffer.Length - legacySize || (extraSize % 4) != 0)
+        extraSize = buffer.Length == LegacySize ? 0 : EndianUtilities.ToUInt16LittleEndian(buffer[LegacySize..]);
+        if (extraSize > buffer.Length - LegacySize || (extraSize % 4) != 0)
         {
             throw new IOException("Invalid ext inode extra size");
         }
+
+        if (!superBlock.HasMetadataChecksum)
+        {
+            return 0;
+        }
+
+        Span<byte> number = stackalloc byte[sizeof(uint)];
+        EndianUtilities.WriteBytesLittleEndian(inodeNumber, number);
+        var seed = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, superBlock.ChecksumSeed, number);
+        seed = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, seed, buffer.Slice(100, sizeof(uint)));
+        if (!superBlock.HasInodeChecksum)
+        {
+            return seed;
+        }
+
+        const int ChecksumLowOffset = 124;
+        const int ChecksumHighOffset = 130;
+        var hasHigh = extraSize >= 4;
+        uint storedChecksum = EndianUtilities.ToUInt16LittleEndian(buffer[ChecksumLowOffset..]);
+        Span<byte> zeroChecksum = stackalloc byte[sizeof(ushort)];
+        zeroChecksum.Clear();
+        var crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, seed, buffer[..ChecksumLowOffset]);
+        crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, zeroChecksum);
+        if (hasHigh)
+        {
+            storedChecksum |= (uint)EndianUtilities.ToUInt16LittleEndian(buffer[ChecksumHighOffset..]) << 16;
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, buffer[(ChecksumLowOffset + sizeof(ushort))..ChecksumHighOffset]);
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, zeroChecksum);
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, buffer[(ChecksumHighOffset + sizeof(ushort))..]);
+        }
+        else
+        {
+            // High checksum bytes outside the declared extra fields participate as ordinary data.
+            crc = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, crc, buffer[(ChecksumLowOffset + sizeof(ushort))..]);
+            crc &= ushort.MaxValue;
+        }
+
+        if (crc != storedChecksum)
+        {
+            throw new IOException($"Invalid ext inode checksum for inode {inodeNumber}");
+        }
+
+        return seed;
+    }
+
+    public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock, uint inodeNumber)
+    {
+        ChecksumSeed = ValidateMetadata(buffer, superBlock, inodeNumber, out var extraSize);
 
         Flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
         if ((Flags & InodeFlags.EaInode) != 0)
@@ -80,7 +136,7 @@ internal struct Inode
         }
 
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
-        var fields = buffer[..(legacySize + extraSize)];
+        var fields = buffer[..(LegacySize + extraSize)];
         AccessTimeUtc = ReadTime(fields, 8, 140);
         ChangeTimeUtc = ReadTime(fields, 12, 132);
         ModificationTimeUtc = ReadTime(fields, 16, 136);

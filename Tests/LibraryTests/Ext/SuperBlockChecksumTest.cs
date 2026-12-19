@@ -63,6 +63,16 @@ public class SuperBlockChecksumTest
         var expected = explicitSeed ? seed : ReferenceCrc32C(uint.MaxValue, header.Slice(0x68, 16));
         // The embedded image has one 64-byte group descriptor in block two.
         GroupDescriptorChecksumTest.UpdateMetadataChecksum(image.AsSpan(2048, 64), 0, expected);
+        // Refresh the embedded image's populated 128-byte inodes in table block 35.
+        for (uint number = 1; number <= 16; number++)
+        {
+            var inode = image.AsSpan((35 * 1024) + (((int)number - 1) * 128), 128);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(inode) != 0)
+            {
+                InodeChecksumTest.UpdateChecksum(inode, number, expected);
+            }
+        }
+
         AssertReadable(image);
         var type = typeof(ExtFileSystem).Assembly.GetType("DiscUtils.Ext.SuperBlock");
         Assert.NotNull(type);
