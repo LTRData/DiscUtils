@@ -57,6 +57,13 @@ internal sealed class Crc32LittleEndian : Crc32
         return Process(Tables[(int)algorithm], 0xFFFFFFFF, buffer) ^ 0xFFFFFFFF;
     }
 
+    /// <summary>
+    /// Updates an uncomplemented CRC accumulator using the supplied initial state.
+    /// The returned state can be passed directly to another call for incremental checksums.
+    /// </summary>
+    internal static uint ComputeRaw(Crc32Algorithm algorithm, uint initial, ReadOnlySpan<byte> buffer)
+        => Process(Tables[(int)algorithm], initial, buffer);
+
     public override void Process(ReadOnlySpan<byte> buffer)
     {
         _value = Process(Table, _value, buffer);

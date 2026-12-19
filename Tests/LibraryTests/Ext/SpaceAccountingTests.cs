@@ -31,10 +31,13 @@ public class SpaceAccountingTests
     public void InternalJournalIsCountedOnceRegardlessOfCachedOverhead(uint overhead)
     {
         using var image = Helpers.Helpers.LoadTestDataFileFromGZipFile("Ext", "data.ext4.links.gz");
-        image.Position = 1024 + 0x248;
-        var field = new byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(field, overhead);
-        image.Write(field, 0, field.Length);
+        image.Position = 1024;
+        var header = new byte[1024];
+        StreamUtilities.ReadExactly(image, header, 0, header.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x248), overhead);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        image.Position = 1024;
+        image.Write(header, 0, header.Length);
 
         using var fs = new ExtFileSystem(image);
         Assert.Equal(10966 * 4096, fs.Size);

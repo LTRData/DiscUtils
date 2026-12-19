@@ -112,9 +112,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
         Span<byte> superblockData = stackalloc byte[1024];
         stream.ReadExactly(superblockData);
 
-        var superblock = new SuperBlock();
-        superblock.ReadFrom(superblockData);
-
-        return superblock.Magic == SuperBlock.Ext2Magic;
+        // Discovery identifies the format by magic. Opening validates the full superblock.
+        return EndianUtilities.ToUInt16LittleEndian(superblockData[56..]) == SuperBlock.Ext2Magic;
     }
 }

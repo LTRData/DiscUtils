@@ -27,6 +27,28 @@ public class CrcTest
     }
 
     [Theory]
+    [InlineData(uint.MaxValue, 0x1cf96d7cu)]
+    [InlineData(0u, 0x58e3fa20u)]
+    [InlineData(0x12345678u, 0x9c3d13c9u)]
+    public void Crc32CRawStateContinuesAcrossChunks(uint initial, uint expected)
+    {
+        const Crc32Algorithm algorithm = Crc32Algorithm.Castagnoli;
+        Assert.Equal(initial, Crc32LittleEndian.ComputeRaw(algorithm, initial, ReadOnlySpan<byte>.Empty));
+        Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, initial, Check));
+        for (var split = 0; split <= Check.Length; split++)
+        {
+            var intermediate = Crc32LittleEndian.ComputeRaw(algorithm, initial, Check.AsSpan(0, split));
+            Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, intermediate, Check.AsSpan(split)));
+        }
+
+        Assert.Equal(0xe3069283u, Crc32LittleEndian.Compute(algorithm, Check));
+        var crc = new Crc32LittleEndian(algorithm);
+        crc.Process(Check, 0, 4);
+        crc.Process(Check.AsSpan(4));
+        Assert.Equal(0xe3069283u, crc.Value);
+    }
+
+    [Theory]
     [InlineData((int)Crc64Algorithm.Nvme, 0xAE8B14860A799888UL)]
     [InlineData((int)Crc64Algorithm.Ecma182, 0x995DC9BBDF1939FAUL)]
     [InlineData((int)Crc64Algorithm.Iso, 0xB90956C775A41001UL)]

@@ -158,6 +158,7 @@ public class SuperBlockFeatureTest
         field.Clear();
         Encoding.GetEncoding(28591).GetBytes(bytes).AsSpan().CopyTo(field);
         image[SuperBlock + 0x88] = 0xa9;
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(SuperBlock, 1024));
         return image;
     }
 
@@ -180,5 +181,6 @@ public class SuperBlockFeatureTest
     {
         var word = image.AsSpan(offset, sizeof(uint));
         BinaryPrimitives.WriteUInt32LittleEndian(word, BinaryPrimitives.ReadUInt32LittleEndian(word) | bits);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(SuperBlock, 1024));
     }
 }

@@ -21,7 +21,9 @@
 //
 
 using System;
+using System.IO;
 using System.Text;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
@@ -103,6 +105,11 @@ internal class SuperBlock : IByteArraySerializable
     public ushort WantExtraInodeSize;
     public uint WriteTime;
 
+    /// <summary>The uncomplemented CRC-32C seed for metadata other than the superblock.</summary>
+    public uint ChecksumSeed { get; private set; }
+
+    public bool HasMetadataChecksum => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.MetadataChecksum) != 0;
+
     public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) != 0;
 
     public bool HasBigAlloc => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.BigAlloc) != 0;
@@ -175,10 +182,46 @@ internal class SuperBlock : IByteArraySerializable
 
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
+        if (buffer.Length < Size)
+        {
+            throw new IOException("Invalid ext superblock size");
+        }
+
+        ChecksumSeed = 0;
         Magic = EndianUtilities.ToUInt16LittleEndian(buffer[56..]);
         if (Magic != Ext2Magic)
         {
             return Size;
+        }
+
+        CompatibleFeatures = (CompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[92..]);
+        IncompatibleFeatures = (IncompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[96..]);
+        ReadOnlyCompatibleFeatures =
+            (ReadOnlyCompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
+
+        // The superblock checksum uses an all-ones initial state and includes the raw UUID.
+        // Validate the fixed-size header before interpreting its geometry or other metadata.
+        if (HasMetadataChecksum)
+        {
+            if (buffer[0x175] != 1)
+            {
+                throw new IOException("Invalid ext superblock checksum type");
+            }
+
+            var storedChecksum = EndianUtilities.ToUInt32LittleEndian(buffer[0x3fc..]);
+            if (Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, uint.MaxValue, buffer[..0x3fc]) != storedChecksum)
+            {
+                throw new IOException("Invalid ext superblock checksum");
+            }
+        }
+
+        if ((IncompatibleFeatures & IncompatibleFeatures.ChecksumSeed) != 0)
+        {
+            ChecksumSeed = EndianUtilities.ToUInt32LittleEndian(buffer[0x270..]);
+        }
+        else if (HasMetadataChecksum)
+        {
+            ChecksumSeed = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, uint.MaxValue, buffer.Slice(104, 16));
         }
 
         InodesCount = EndianUtilities.ToUInt32LittleEndian(buffer);
@@ -209,10 +252,6 @@ internal class SuperBlock : IByteArraySerializable
         FirstInode = EndianUtilities.ToUInt32LittleEndian(buffer[84..]);
         InodeSize = EndianUtilities.ToUInt16LittleEndian(buffer[88..]);
         BlockGroupNumber = EndianUtilities.ToUInt16LittleEndian(buffer[90..]);
-        CompatibleFeatures = (CompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[92..]);
-        IncompatibleFeatures = (IncompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[96..]);
-        ReadOnlyCompatibleFeatures =
-            (ReadOnlyCompatibleFeatures)EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
         UniqueId = EndianUtilities.ToGuidLittleEndian(buffer[104..]);
         _volumeName = buffer.Slice(120, 16).ToArray();
         LastMountPoint = EndianUtilities.BytesToZString(buffer.Slice(136, 64));

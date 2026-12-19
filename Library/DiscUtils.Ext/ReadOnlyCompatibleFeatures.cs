@@ -66,5 +66,8 @@ internal enum ReadOnlyCompatibleFeatures : uint
     ExtraInodeSize = 0x0040,
 
     /// <summary>Group free counts and cached overhead use allocation clusters.</summary>
-    BigAlloc = 0x0200
+    BigAlloc = 0x0200,
+
+    /// <summary>Filesystem metadata uses CRC-32C checksums.</summary>
+    MetadataChecksum = 0x0400
 }

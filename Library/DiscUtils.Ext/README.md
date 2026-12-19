@@ -32,6 +32,8 @@ The UTC time getters now decode signed seconds, epoch bits and fractions, trunca
 
 Volume labels are read from the 16-byte superblock field up to the first zero byte. By default, valid UTF-8 is decoded as UTF-8. If the bytes are invalid UTF-8, the entire label is decoded as Latin-1 to preserve its legacy byte values. An explicitly supplied `FileSystemParameters.FileNameEncoding` takes precedence for the label, including its decoder fallback behavior. The encoding is selected at open time. A strict decoder can throw when reading `VolumeLabel`, while the filesystem can still be opened and its files accessed. The label field has no encoding identifier, so ambiguous byte sequences require an explicit encoding for their intended interpretation.
 
+When the ext4 `metadata_csum` feature is set, opening verifies the primary superblock's CRC-32C and checksum algorithm before interpreting filesystem geometry. An invalid checksum or unknown algorithm raises `IOException`. Detection still recognizes the ext magic. Images without this feature retain the existing checksum-free behavior. The reader does not automatically retry with a backup superblock, repair the image or replay its journal. Other metadata checksums are not yet verified.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:
