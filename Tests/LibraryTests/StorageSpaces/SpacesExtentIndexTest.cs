@@ -148,6 +148,22 @@ public partial class SpacesExtentIndexTest
         Assert.False(index.TryFind(3, out _));
     }
 
+    /// <summary>Looks up 10,000 slabs in an index of <paramref name="count" /> one-slab extents in reverse order; the number found at the right list position.</summary>
+    private static int CountFound(ExtentIndex index, int count)
+    {
+        var found = 0;
+
+        for (var i = 0; i < 10_000; i++)
+        {
+            if (index.TryFind((ulong)(i % count) * (256ul << 20), out var item) && item == count - 1 - (i % count))
+            {
+                found++;
+            }
+        }
+
+        return found;
+    }
+
     [Fact]
     public void Lookup_AllocatesNothingAtAnyExtentCount()
     {
@@ -156,37 +172,24 @@ public partial class SpacesExtentIndexTest
             // A thin column copy: one extent per slab, in reverse order.
             var list = Enumerable.Range(0, count).Select(i => ((ulong)(count - 1 - i), 1ul)).ToArray();
             var index = ExtentIndex.Build(list, 256ul << 20, 256ul << 20, 256ul << 20);
-            index.TryFind(0, out _);
+            Assert.Equal(10_000, CountFound(index, count));
 
+#if NETCOREAPP
+            // .NET Framework has no per-thread allocation counter; the lookups are still checked there.
+            // A collection started by a test on another thread can move this thread's counter by part of its allocation buffer,
+            // so one attempt has to read exactly 0. A lookup that allocates moves the counter in every attempt.
             var allocated = long.MaxValue;
 
-            // While other tests cause garbage collections, the runtime's counter occasionally includes a few KB that this thread did not
-            // allocate. An allocation in the lookup itself shows in every round, so one round without any is enough.
-            for (var round = 0; round < 10 && allocated != 0; round++)
+            for (var attempt = 0; attempt < 20 && allocated != 0; attempt++)
             {
-                var found = 0;
-#if NETCOREAPP
                 var before = GC.GetAllocatedBytesForCurrentThread();
-#endif
-
-                for (var i = 0; i < 10_000; i++)
-                {
-                    if (index.TryFind((ulong)(i % count) * (256ul << 20), out var item) && item == count - 1 - (i % count))
-                    {
-                        found++;
-                    }
-                }
-
-#if NETCOREAPP
+                var found = CountFound(index, count);
                 allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-#else
-                // .NET Framework has no per-thread allocation counter; the lookups are still checked there.
-                allocated = 0;
-#endif
                 Assert.Equal(10_000, found);
             }
 
             Assert.Equal(0, allocated);
+#endif
             Assert.Equal(count, index.SegmentCount);
         }
     }
