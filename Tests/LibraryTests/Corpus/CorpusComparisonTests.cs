@@ -88,6 +88,49 @@ public class CorpusComparisonTests
         Assert.Contains("setup\t/", Compare(Refused, () => throw new InvalidDataException("container"), 1));
     }
 
+    [Theory]
+    [InlineData("Invalid superblock magic", "malformed-metadata", 0)]
+    [InlineData("Old ext revision - not supported", "missing-capability", 1)]
+    [InlineData("disk error", "unknown-io", 1)]
+    public void MountRefusalsRecordCauseWithoutClaimingErrno(string message, string category, int differences)
+    {
+        var rows = Compare(Refused, () => throw new IOException(message), differences);
+        Assert.Contains("reader-refusal\t/\topen " + category, rows);
+        Assert.Contains("errno-unavailable\t/\tmount reference errno unavailable", rows);
+        Assert.DoesNotContain("errno.mount available=", rows);
+    }
+
+    [Theory]
+    [InlineData("Invalid extent header magic", "malformed-metadata", 0)]
+    [InlineData("listing", "operation-refusal", 0)]
+    [InlineData("Incompatible ext features present: Encrypt", "missing-capability", 1)]
+    public void OperationRefusalsSeparateCapabilityAndErrno(string message, string category, int differences)
+    {
+        var rows = Compare("""
+            {"volume":{"label":null}}
+            {"path":"/","type":"dir","errors":{"readdir":"EIO","seek":"EUNKNOWN","FS_IOC_FIEMAP":"OVER_65536_EXTENTS"}}
+            """, () => new(new Reader { RootListing = () => throw new IOException(message) }), differences);
+        Assert.Contains("reader-refusal\t/\treaddir " + category, rows);
+        Assert.Contains("error.readdir available=1 attempted=1 compared=" + (differences == 0 ? "1 matched=1" : "0 matched=0"), rows);
+        Assert.Contains("errno.readdir available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("unsupported\t/\terrno.readdir", rows);
+        Assert.DoesNotContain("errno.seek available=", rows);
+        Assert.DoesNotContain("errno.FS_IOC_FIEMAP available=", rows);
+    }
+
+    [Fact]
+    public void TypedUnsupportedOperationIsNotARefusalMatch()
+    {
+        var rows = Compare("""
+            {"volume":{"label":null}}
+            {"path":"/","type":"dir","errors":{"readdir":"EIO"}}
+            """, () => new(new Reader { RootListing = () => throw new NotSupportedException() }), 1);
+        Assert.Contains("reader-refusal\t/\treaddir missing-capability", rows);
+        Assert.Contains("error\t/\treaddir NotSupportedException", rows);
+        Assert.Contains("error.readdir available=1 attempted=1 compared=0 matched=0", rows);
+        Assert.DoesNotContain("operation-refused\t/", rows);
+    }
+
     [Fact]
     public void MissingViewAndFailedOpenHaveFinalReports()
     {
@@ -394,6 +437,10 @@ public class CorpusComparisonTests
         Assert.Contains("unexpected-success\t/readable\tread", rows);
         Assert.Contains("length\t/readable", rows);
         Assert.Contains("error.seek available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("errno.seek available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("errno.readdir available=2 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("errno.open available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("errno.read available=1 attempted=0 compared=0 matched=0", rows);
     }
 
     [Fact]

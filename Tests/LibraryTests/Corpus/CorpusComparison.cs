@@ -186,6 +186,15 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             report.Note("reference-error", path, $"{error.Key} {error.Value}");
             report.Field("error." + error.Key).Available++;
+            // errors contains Linux errno names, an unknown errno marker and observer limit markers.
+            // DiscUtils exposes exceptions, so error.* records only the operation outcome.
+            if (error.Value is string errno && errno.Length > 1 && errno[0] == 'E' && errno != "EUNKNOWN" &&
+                errno.Skip(1).All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9'))
+            {
+                var field = "errno." + error.Key;
+                report.Field(field).Available++;
+                report.Unsupported(field);
+            }
             if (error.Key is not ("open" or "read" or "lstat" or "readdir"))
             {
                 report.Unsupported("error." + error.Key);

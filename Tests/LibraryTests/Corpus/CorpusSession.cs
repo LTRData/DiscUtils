@@ -50,25 +50,59 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         }
     }
 
-    /// <summary>Ext currently signals both unsupported features and invalid metadata with IOException.
-    /// Recognize only known validation failures. Unknown I/O failures remain failures even on refused views.</summary>
-    private static string OpenFailure(Exception ex)
+    /// <summary>Ext uses IOException for both unsupported features and validation failures.
+    /// Classify the reader's evidence without inferring an equivalent Linux errno.</summary>
+    private static string RefusalCategory(Exception error, bool mounting)
     {
-        if (ex is InvalidDataException) { return "setup"; }
-        if (ex is NotSupportedException) { return "unsupported-open"; }
-        if (ex is not IOException) { return "open-error"; }
-        var message = ex.Message;
-        if (message.StartsWith("Incompatible ext features present:", StringComparison.Ordinal) ||
-            message == "Old ext revision - not supported")
+        if (error is InvalidDataException)
         {
-            return "unsupported-open";
+            return "setup";
         }
 
-        return message.StartsWith("Invalid ext ", StringComparison.Ordinal) ||
-            message.StartsWith("Invalid superblock magic", StringComparison.Ordinal) ||
-            message.StartsWith("Invalid journal ", StringComparison.Ordinal) ||
-            message.StartsWith("Inconsistent ext metadata", StringComparison.Ordinal) ||
-            message == "Ext group descriptor table exceeds the filesystem" ? "rejected" : "open-error";
+        if (error is NotSupportedException)
+        {
+            return "missing-capability";
+        }
+
+        if (error is IOException)
+        {
+            var message = error.Message;
+            if (message.StartsWith("Incompatible ext features present:", StringComparison.Ordinal) ||
+                message == "Old ext revision - not supported")
+            {
+                return "missing-capability";
+            }
+
+            // Preserve the mount rejection allowlist. Recognize additional known extent
+            // validation failures when observing a file or directory operation.
+            if (message.StartsWith("Invalid ext ", StringComparison.Ordinal) ||
+                message.StartsWith("Invalid superblock magic", StringComparison.Ordinal) ||
+                message.StartsWith("Invalid journal ", StringComparison.Ordinal) ||
+                message.StartsWith("Inconsistent ext metadata", StringComparison.Ordinal) ||
+                message == "Ext group descriptor table exceeds the filesystem" ||
+                (!mounting && message is "Invalid extent header magic" or "Invalid extent tree depth" or
+                    "Invalid extent node capacity or entry count" or "Invalid extent logical block order" or
+                    "Invalid zero-length extent" or "Extent index points outside the filesystem data blocks" or
+                    "Truncated extent header" or "Cyclic extent index" or "Extent index exceeds its parent range" or
+                    "Empty indexed extent leaf" or "Invalid allocation extent range" or "Invalid extent file size" or
+                    "Truncated ext inode" or "Unexpected ext attribute value inode" or "Incomplete ext directory record" or
+                    "Directory entry references an invalid inode" or "Ext logical block exceeds the legacy block map" or
+                    "Ext file size exceeds the legacy block map"))
+            {
+                return "malformed-metadata";
+            }
+
+            return mounting ? "unknown-io" : "operation-refusal";
+        }
+
+        return !mounting && error is UnauthorizedAccessException ? "operation-refusal" : "unexpected-exception";
+    }
+
+    private string ObserveRefusal(string path, string operation, Exception error, bool mounting)
+    {
+        var category = RefusalCategory(error, mounting);
+        report.Note("reader-refusal", path, $"{operation} {category}, {error.GetType().Name}: {error.Message}");
+        return category;
     }
 
     internal bool Open(bool refused, bool retry = false)
@@ -79,6 +113,10 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         {
             report.Field("mount").Available++;
             report.Field("mount").Attempted++;
+            if (refused)
+            {
+                report.Note("errno-unavailable", "/", "mount reference errno unavailable");
+            }
         }
 
         var task = Task.Run(open);
@@ -100,7 +138,14 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         catch (AggregateException e)
         {
             var error = e.InnerException ?? e;
-            var kind = OpenFailure(error);
+            var category = ObserveRefusal("/", operation, error, mounting: true);
+            var kind = category switch
+            {
+                "setup" => "setup",
+                "missing-capability" => "unsupported-open",
+                "malformed-metadata" => "rejected",
+                _ => "open-error"
+            };
             if (!retry && kind == "rejected")
             {
                 if (report.Compare("mount", "/", refused, error.Message, kind))
@@ -161,8 +206,10 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         catch (AggregateException e)
         {
             var error = e.InnerException ?? e;
-            if (errno != null && error is IOException or UnauthorizedAccessException)
+            var category = ObserveRefusal(path, operation, error, mounting: false);
+            if (errno != null && category is "malformed-metadata" or "operation-refusal")
             {
+                // This compares the outcome of the named call only. The reader does not expose POSIX errno.
                 report.Compare("error." + operation, path, true, string.Empty);
                 report.Note("operation-refused", path, $"{operation} Linux {errno}, reader {error.GetType().Name}: {error.Message}");
             }
