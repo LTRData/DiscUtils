@@ -22,6 +22,7 @@
 
 using System;
 using System.IO;
+using DiscUtils.Internal;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
@@ -41,9 +42,10 @@ internal struct ExtentBlock : IByteArraySerializable
 
     public int ReadFrom(ReadOnlySpan<byte> buffer) => ReadFrom(buffer, null, null);
 
-    /// <summary>Validate the header against the actual node span before allocating either entry array.
-    /// A child must descend exactly one level and start at its parent's index key.</summary>
-    internal int ReadFrom(ReadOnlySpan<byte> buffer, int? expectedDepth, uint? expectedFirstBlock)
+    /// <summary>Validate the header and any external-node checksum before allocating or decoding entries.
+    /// A child must descend exactly one level and start at its parent's index key.
+    /// A supplied checksum seed denotes a checksummed external node, including a seed of zero.</summary>
+    internal int ReadFrom(ReadOnlySpan<byte> buffer, int? expectedDepth, uint? expectedFirstBlock, uint? checksumSeed = null)
     {
         if (buffer.Length < HeaderSize)
         {
@@ -61,11 +63,24 @@ internal struct ExtentBlock : IByteArraySerializable
             throw new IOException("Invalid extent tree depth");
         }
 
-        var capacity = (buffer.Length - HeaderSize) / EntrySize;
+        var tailSize = checksumSeed.HasValue ? sizeof(uint) : 0;
+        var capacity = (buffer.Length - HeaderSize - tailSize) / EntrySize;
         if (Header.MaxEntries == 0 || Header.MaxEntries > capacity || Header.Entries > Header.MaxEntries ||
             (Header.Depth != 0 && Header.Entries == 0))
         {
             throw new IOException("Invalid extent node capacity or entry count");
+        }
+
+        if (checksumSeed is uint seed)
+        {
+            // eh_max determines the tail location, including unused entry slots in the checksum.
+            // Capacity validation above proves that both the prefix and the stored CRC fit.
+            var tailOffset = Size;
+            var storedChecksum = EndianUtilities.ToUInt32LittleEndian(buffer[tailOffset..]);
+            if (Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, seed, buffer[..tailOffset]) != storedChecksum)
+            {
+                throw new IOException("Invalid ext extent block checksum");
+            }
         }
 
         Extents = Header.Depth == 0 ? new Extent[Header.Entries] : null;

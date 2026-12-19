@@ -23,6 +23,246 @@ public class ExtentTreeTest
     private const int Root = Inode + 40;
     private const int Capacity = (Block - 12) / 12;
 
+    [Theory]
+    [InlineData(0, 1024, 4, false, 0u)]
+    [InlineData(1, 1024, Capacity, false, 0u)]
+    [InlineData(2, 2048, 169, true, 0u)]
+    [InlineData(2, 4096, 2, true, 0x12345678u)]
+    [InlineData(5, 1024, 1, true, 0xdeb79babu)] // Produces a zero inode checksum seed.
+    public async Task ReadsChecksummedMultilevelTrees(int depth, int blockSize, int maxEntries, bool explicitSeed, uint seed)
+    {
+        var image = ResizeTestBlocks(Tree(depth), blockSize);
+        for (var level = 0; level < depth; level++)
+        {
+            var offset = (Child + level) * blockSize;
+            Write16(image, offset + 4, maxEntries);
+            var tail = 12 + maxEntries * 12;
+            if (tail + 4 < blockSize)
+            {
+                // Bytes after the tail are outside the checksum coverage.
+                image[offset + blockSize - 1] = 0x7b;
+            }
+        }
+
+        var inodeSeed = ProtectExtentTree(image, blockSize, explicitSeed, seed, Enumerable.Range(Child, depth).ToArray());
+        if (seed == 0xdeb79babu)
+        {
+            Assert.Equal(0u, inodeSeed);
+        }
+
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 0, 2, [0x31, 0x32]);
+        await CheckReads(fs, blockSize - 1, 2, [0]);
+        var extent = Assert.Single(fs.PathToExtents("tree"));
+        Assert.Equal(Data * (long)blockSize, extent.Start);
+        Assert.Equal(blockSize, extent.Length);
+        var range = Assert.Single(fs.PathToClusters("tree"));
+        Assert.Equal(Data, range.Offset);
+        Assert.Equal(1, range.Count);
+        Assert.Equal(1, fs.GetAllocatedClustersCount("tree"));
+        Assert.Equal(original, image);
+    }
+
+    [Theory]
+    [InlineData(1, 1024, 0, 1020)] // Leaf checksum
+    [InlineData(2, 2048, 0, 2040)] // Internal checksum before block-end padding
+    [InlineData(2, 4096, 1, 4092)] // Leaf checksum in a pooled buffer
+    [InlineData(2, 1024, 0, 24)] // Unused index slot is covered
+    [InlineData(2, 1024, 1, 24)] // Unused leaf slot is covered
+    [InlineData(2, 1024, 0, 16)] // Child pointer
+    [InlineData(1, 1024, 0, 20)] // Leaf physical pointer
+    public async Task InvalidExtentChecksumRejectsAllTraversals(int depth, int blockSize, int level, int field)
+    {
+        var image = ResizeTestBlocks(Tree(depth), blockSize);
+        for (var index = 0; index < depth; index++)
+        {
+            Write16(image, (Child + index) * blockSize + 4, (blockSize - 12 - 4) / 12);
+        }
+
+        ProtectExtentTree(image, blockSize, false, 0, Enumerable.Range(Child, depth).ToArray());
+        var offset = (Child + level) * blockSize + field;
+        image[offset] ^= 1;
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tree"));
+        Assert.Equal(blockSize, fs.GetFileLength("tree"));
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc, 0xcc, 0xcc };
+
+        void Check(IOException error)
+        {
+            Assert.Equal("Invalid ext extent block checksum", error.Message);
+            Assert.Equal(0, file.Position);
+            Assert.Equal(new byte[] { 0xcc, 0xcc, 0xcc }, bytes);
+        }
+
+        Check(Assert.Throws<IOException>(() => file.Read(bytes, 1, 1)));
+        Check(await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 1, 1)));
+#if NETCOREAPP
+        Check(Assert.Throws<IOException>(() => file.Read(bytes.AsSpan(1, 1))));
+        Check(await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory(1, 1)).AsTask()));
+#endif
+        Check(Assert.Throws<IOException>(() => fs.PathToExtents("tree").ToArray()));
+        Check(Assert.Throws<IOException>(() => fs.PathToClusters("tree").ToArray()));
+        Check(Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree")));
+        Assert.Equal(new byte[] { 0x55 }, fs.ReadAllBytes("ok"));
+        Assert.Equal(original, image);
+        Assert.True(raw.CanRead);
+
+        // A later read can retry the same external block, using freshly read bytes.
+        image[offset] ^= 1;
+        await CheckReads(fs, 0, 2, [0x31, 0x32]);
+    }
+
+    [Fact]
+    public async Task ChecksumFailureIsScopedToVisitedSubtrees()
+    {
+        var image = Tree(1);
+        Header(image, Root, 1, 2, 4);
+        Index(image, Root + 24, 1, Child + 1);
+        Header(image, (Child + 1) * Block, 0, 1, Capacity);
+        Leaf(image, (Child + 1) * Block + 12, 1, Data + 1);
+        Write32(image, Inode + 4, 2 * Block);
+        image[(Data + 1) * Block - 1] = 0xab;
+        image[(Data + 1) * Block] = 0x72;
+        ProtectExtentTree(image, Block, true, 0x12345678, Child, Child + 1);
+        image[(Child + 2) * Block - 4] ^= 1;
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+
+        await CheckReads(fs, 0, 2, [0x31, 0x32]);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc, 0xcc };
+        file.Position = Block - 1;
+        Assert.Equal("Invalid ext extent block checksum", Assert.Throws<IOException>(() => file.Read(bytes, 0, 2)).Message);
+        Assert.Equal(new byte[] { 0xab, 0xcc }, bytes);
+        Assert.Equal(Block - 1, file.Position);
+        file.Position = Block;
+        Assert.Equal("Invalid ext extent block checksum", (await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 2))).Message);
+        Assert.Equal(Block, file.Position);
+
+        using var ranges = fs.PathToClusters("tree").GetEnumerator();
+        Assert.True(ranges.MoveNext());
+        Assert.Equal(Data, ranges.Current.Offset);
+        Assert.Equal("Invalid ext extent block checksum", Assert.Throws<IOException>(() => ranges.MoveNext()).Message);
+        Assert.Equal(new byte[] { 0x55 }, fs.ReadAllBytes("ok"));
+    }
+
+    [Fact]
+    public async Task UnwrittenExternalExtentRequiresValidChecksum()
+    {
+        var image = Tree(1);
+        Write16(image, Child * Block + 16, 0x8001);
+        ProtectExtentTree(image, Block, false, 0, Child);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 0, 2, [0, 0]);
+        Assert.Equal(1, fs.GetAllocatedClustersCount("tree"));
+
+        image[(Child + 1) * Block - 4] ^= 1;
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc };
+        Assert.Equal("Invalid ext extent block checksum",
+            (await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1))).Message);
+        Assert.Equal(0xcc, bytes[0]);
+        Assert.Equal(0, file.Position);
+        Assert.Equal("Invalid ext extent block checksum",
+            Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree")).Message);
+    }
+
+    [Fact]
+    public void ChangedInodeGenerationInvalidatesExternalChecksum()
+    {
+        const uint seed = 0x12345678;
+        var image = Tree(1);
+        ProtectExtentTree(image, Block, true, seed, Child);
+        Write32(image, Inode + 100, 0x12345679);
+        InodeChecksumTest.UpdateChecksum(image.AsSpan(Inode, 256), 11, seed);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(Block, fs.GetFileLength("tree"));
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.Equal("Invalid ext extent block checksum", Assert.Throws<IOException>(() => file.ReadByte()).Message);
+        Assert.Equal("Invalid ext extent block checksum",
+            Assert.Throws<IOException>(() => fs.PathToExtents("tree").ToArray()).Message);
+    }
+
+    [Fact]
+    public async Task ChecksumFreeExternalNodesIgnoreTailBytes()
+    {
+        var image = Tree(2);
+        Write32(image, (Child + 1) * Block - 4, uint.MaxValue);
+        Write32(image, (Child + 2) * Block - 4, uint.MaxValue);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 0, 2, [0x31, 0x32]);
+        Assert.Equal(Data, Assert.Single(fs.PathToClusters("tree")).Offset);
+    }
+
+    /// <summary>Scale the existing small test image while retaining contiguous inode table bytes.</summary>
+    private static byte[] ResizeTestBlocks(byte[] source, int blockSize)
+    {
+        if (blockSize == Block)
+        {
+            return source;
+        }
+
+        var image = new byte[(Blocks + 1) * blockSize];
+        source.AsSpan(Block, Block).CopyTo(image.AsSpan(Block));
+        source.AsSpan(2 * Block, 32).CopyTo(image.AsSpan(blockSize));
+        source.AsSpan(Table, 16 * 256).CopyTo(image.AsSpan(5 * blockSize));
+        for (var block = DirectoryBlock; block <= Blocks; block++)
+        {
+            source.AsSpan(block * Block, Block).CopyTo(image.AsSpan(block * blockSize));
+        }
+
+        var logSize = blockSize == 2048 ? 1 : 2;
+        Write32(image, Block + 20, 0);
+        Write32(image, Block + 24, logSize);
+        Write32(image, Block + 28, logSize);
+        Write32(image, 5 * blockSize + 256 + 4, blockSize);
+        Write32(image, 5 * blockSize + 10 * 256 + 4, blockSize);
+        Write16(image, DirectoryBlock * blockSize + 16, blockSize - 12);
+        return image;
+    }
+
+    /// <summary>Checksum the selected external nodes, their owning inode, and the synthetic image's enclosing metadata.</summary>
+    private static uint ProtectExtentTree(byte[] image, int blockSize, bool explicitSeed, uint seed, params int[] externalBlocks)
+    {
+        var header = image.AsSpan(Block, Block);
+        "0123456789ABCDEF"u8.CopyTo(header[104..]);
+        Write32(image, Block + 96, explicitSeed ? 0x2042 : 0x42);
+        Write32(image, Block + 100, 0x400);
+        Write32(image, Block + 0x270, seed);
+        header[0x175] = 1;
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        var metadataSeed = explicitSeed ? seed : SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, header.Slice(104, 16));
+        GroupDescriptorChecksumTest.UpdateMetadataChecksum(image.AsSpan(Math.Max(2048, blockSize), 32), 0, metadataSeed);
+        var table = 5 * blockSize;
+        Write32(image, table + 10 * 256 + 100, 0x12345678);
+        foreach (var number in new uint[] { 2, 11, 12 })
+        {
+            InodeChecksumTest.UpdateChecksum(image.AsSpan(table + ((int)number - 1) * 256, 256), number, metadataSeed);
+        }
+
+        var identity = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(identity, 11);
+        BinaryPrimitives.WriteUInt32LittleEndian(identity.AsSpan(4), 0x12345678);
+        var inodeSeed = SuperBlockChecksumTest.ReferenceCrc32C(metadataSeed, identity);
+        foreach (var block in externalBlocks)
+        {
+            var node = image.AsSpan(block * blockSize, blockSize);
+            var offset = 12 + BinaryPrimitives.ReadUInt16LittleEndian(node[4..]) * 12;
+            var checksum = SuperBlockChecksumTest.ReferenceCrc32C(inodeSeed, node[..offset]);
+            BinaryPrimitives.WriteUInt32LittleEndian(node[offset..], checksum);
+        }
+
+        return inodeSeed;
+    }
+
     [Fact]
     public async Task ZeroLengthIsInvalidInBothRootAndExternalLeaf()
     {
