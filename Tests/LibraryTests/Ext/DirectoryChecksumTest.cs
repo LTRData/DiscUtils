@@ -275,6 +275,47 @@ public class DirectoryChecksumTest
     public void RecursiveSearchMatchesSuccessiveParentListings(bool alias, bool symlink)
     {
         var image = TraversalImage(alias, symlink);
+        CheckRecursiveSearch(image, alias, 1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecursiveSearchAcrossGapsMatchesSuccessiveParentListings(bool alias)
+    {
+        var image = TraversalImage(alias, false);
+        Map(image, 0, First, 0, First + 1, 0, First + 2, 0);
+        CheckRecursiveSearch(image, alias, 3);
+    }
+
+    [Fact]
+    public void ChildFailureBeyondGapIsObservedOnlyOnDescent()
+    {
+        var image = TraversalImage(false, false);
+        Map(image, First, 0, First + 2);
+        image[(ChildBlock * Block) + 8] ^= 1;
+        using var raw = new TrackingStream(image);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal("c", Path.GetFileName(fs.GetDirectories("", "*", SearchOption.AllDirectories).First()));
+        Assert.Equal(0, raw.ChildBlockReads);
+        foreach (var pattern in new[] { "*", "c", "missing" })
+        {
+            using var referenceStream = new MemoryStream(image, writable: false);
+            using var reference = new ExtFileSystem(referenceStream);
+            var expected = new List<string>();
+            var actual = new List<string>();
+            var refusal = Assert.Throws<IOException>(() => expected.AddRange(Walk(reference, "", pattern, true, true)));
+            var error = Assert.Throws<IOException>(() =>
+                actual.AddRange(fs.GetFileSystemEntries("", pattern, SearchOption.AllDirectories)));
+            Assert.Equal(expected, actual);
+            Assert.Contains("checksum", error.Message);
+            Assert.Equal(refusal.Message, error.Message);
+            Assert.True(fs.FileExists("a"));
+        }
+    }
+
+    private static void CheckRecursiveSearch(byte[] image, bool alias, int barrier)
+    {
         foreach (var pattern in new[] { "*", "c", "z", "x" })
         {
             foreach (var (directories, files) in new[] { (true, false), (false, true), (true, true) })
@@ -287,7 +328,7 @@ public class DirectoryChecksumTest
                 var actual = new List<string>();
                 var refusal = Assert.Throws<IOException>(() =>
                     expected.AddRange(Walk(reference, "", pattern, directories, files)));
-                Assert.Contains("block 1", refusal.Message);
+                Assert.Contains($"block {barrier}", refusal.Message);
 
                 var results = (directories, files) switch
                 {
@@ -378,6 +419,178 @@ public class DirectoryChecksumTest
         using var fs = new ExtFileSystem(raw);
         Assert.Single(fs.GetFileSystemEntries(""));
         Assert.Contains("block 1", Assert.Throws<IOException>(() => fs.Exists("missing")).Message);
+        Assert.True(fs.FileExists("a"));
+    }
+
+    /// <summary>Replace the logical block map without changing the independently sealed leaves.</summary>
+    private static void Map(byte[] image, params int[] blocks)
+    {
+        var inode = image.AsSpan((5 * Block) + 128, 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], (uint)(blocks.Length * Block));
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(inode[(40 + (4 * i))..], (uint)blocks[i]);
+        }
+
+        InodeChecksumTest.UpdateChecksum(inode, 2, Seed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GapsAndFormerNodesNeedAnOrdinaryLeaf(bool unusedLeaf)
+    {
+        var image = Image();
+        FormerNode(image.AsSpan((First + 1) * Block, Block));
+        var last = image.AsSpan((First + 2) * Block, Block);
+        Entry(last, 0, Block - 12, '/');
+        Protect(last, Seed, 2, Generation);
+        Map(image, 0, First + 1, 0, unusedLeaf ? First + 2 : 0, 0);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.Contains("block 1", Assert.Throws<IOException>(() => fs.FileExists("missing")).Message);
+            if (unusedLeaf)
+            {
+                Assert.Empty(fs.GetFileSystemEntries(""));
+            }
+            else
+            {
+                Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerifiedPrefixBeforeGapAndFormerNodeSurvivesResume(bool corrupt)
+    {
+        var image = Image();
+        FormerNode(image.AsSpan((First + 1) * Block, Block));
+        Map(image, 0, First, 0, 0, First + 1, 0, First + 2, 0);
+        if (corrupt)
+        {
+            image[((First + 2) * Block) + 8] ^= 1;
+        }
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.True(fs.FileExists("a"));
+            Assert.Contains("block 4", Assert.Throws<IOException>(() => fs.FileExists("c")).Message);
+            if (corrupt)
+            {
+                Assert.Contains("checksum", Assert.Throws<IOException>(() => fs.GetFiles("").ToArray()).Message);
+            }
+            else
+            {
+                Assert.Equal(new[] { "a", "c" }, fs.GetFiles("").Select(Path.GetFileName));
+            }
+
+            Assert.True(fs.FileExists("a"));
+            Assert.Contains("block 4", Assert.Throws<IOException>(() => fs.FileExists("absent")).Message);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LargeExtentGapUsesOneMapReadAndNeverReadsUnwrittenData(bool unwritten)
+    {
+        const uint logical = 1 << 20;
+        var image = Image();
+        var header = image.AsSpan(Block, Block);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[96..], 0x2040);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        var inode = image.AsSpan((5 * Block) + 128, 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], (logical + 3) * Block);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[32..], 0x80000);
+        var root = inode.Slice(40, 60);
+        root.Clear();
+        BinaryPrimitives.WriteUInt16LittleEndian(root, 0xf30a);
+        root[2] = 1;
+        root[4] = 4;
+        root[6] = 1;
+        BinaryPrimitives.WriteUInt32LittleEndian(root[12..], logical);
+        root[16] = ChildBlock;
+        InodeChecksumTest.UpdateChecksum(inode, 2, Seed);
+
+        var node = image.AsSpan(ChildBlock * Block, Block);
+        BinaryPrimitives.WriteUInt16LittleEndian(node, 0xf30a);
+        node[2] = 1;
+        node[4] = 84;
+        BinaryPrimitives.WriteUInt32LittleEndian(node[12..], logical);
+        BinaryPrimitives.WriteUInt16LittleEndian(node[16..], unwritten ? (ushort)0x8002 : (ushort)2);
+        node[20] = First;
+        var crc = SuperBlockChecksumTest.ReferenceCrc32C(OwnerSeed(Seed, 2, Generation), node[..^4]);
+        BinaryPrimitives.WriteUInt32LittleEndian(node[^4..], crc);
+
+        using var raw = new TrackingStream(image);
+        using var fs = new ExtFileSystem(raw);
+        if (unwritten)
+        {
+            Assert.Contains("Unwritten", Assert.Throws<IOException>(() => fs.GetFiles("").ToArray()).Message);
+            Assert.Equal(0, raw.Reads);
+        }
+        else
+        {
+            Assert.Equal(new[] { "a", "b" }, fs.GetFiles("").Select(Path.GetFileName));
+            Assert.Equal(2, raw.Reads);
+            Assert.False(fs.FileExists("missing"));
+        }
+
+        Assert.Equal(1, raw.ChildBlockReads);
+    }
+
+    [Fact]
+    public void DuplicateAfterGapDoesNotInvalidateEarlierPointMatch()
+    {
+        var image = Image();
+        Map(image, First, 0, First + 2);
+        var leaf = image.AsSpan((First + 2) * Block, Block);
+        Entry(leaf, 11, Block - 12, 'a');
+        Protect(leaf, Seed, 2, Generation);
+        using var raw = new TrackingStream(image);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("a"));
+        Assert.Equal(1, raw.Reads);
+        Assert.Contains("offset 2048", Assert.Throws<IOException>(() => fs.GetFiles("").ToArray()).Message);
+        Assert.Equal(2, raw.Reads);
+        Assert.True(fs.FileExists("a"));
+        Assert.Throws<IOException>(() => fs.FileExists("missing"));
+    }
+
+    [Fact]
+    public void VerifiedLeafBeforeOnlyGapsAndNodesCompletesListing()
+    {
+        var image = Image();
+        FormerNode(image.AsSpan((First + 1) * Block, Block));
+        Map(image, First, 0, First + 1, 0);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("a"));
+        Assert.Single(fs.GetFiles(""));
+        Assert.Throws<IOException>(() => fs.FileExists("missing"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(47)]
+    public void InvalidNameAfterGapCannotPublishPartialResults(int value)
+    {
+        var image = Image();
+        Map(image, First, 0, First + 2);
+        var leaf = image.AsSpan((First + 2) * Block, Block);
+        Entry(leaf, 11, Block - 12, (char)value);
+        Protect(leaf, Seed, 2, Generation);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("a"));
+        Assert.Contains("name", Assert.Throws<IOException>(() => fs.FileExists("absent")).Message);
+        Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
         Assert.True(fs.FileExists("a"));
     }
 

@@ -42,6 +42,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         internal HashSet<string> BeforeBarrier;
         internal long BarrierBlock;
         internal long NextOffset;
+        internal bool HasDataBlock;
         internal bool RoutesVerified;
         internal Dictionary<string, DirEntry> Exceptions;
         internal Dictionary<string, byte[]> OriginalNames;
@@ -75,19 +76,39 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 return result;
             }
 
-            for (var pos = result.NextOffset; pos < Inode.FileSize; pos += blockSize)
+            if (content is not IFileBuffer file)
             {
-                content.ReadExactly(pos, blockData, 0, blockSize);
-                var remaining = blockData.AsSpan(0, blockSize);
-                // A zero rec_len can mean a full 64 KiB record, but a hole is not an unused entry.
-                if (indexed && blockSize == 65536 && BufferUtilities.IsAllZeros(remaining))
+                throw new IOException("Missing ext directory block map");
+            }
+
+            var buffer = blockData.AsMemory(0, blockSize);
+            foreach (var run in file.ReadLogicalBlocks(result.NextOffset / blockSize, buffer))
+            {
+                var pos = result.NextOffset;
+                var block = pos / blockSize;
+                var remaining = buffer.Span;
+                if (!indexed && run.State == LogicalBlockState.Unmapped)
                 {
-                    throw new IOException($"Invalid ext directory block in inode {InodeNumber} at block {pos / blockSize}");
+                    if (run.Count <= 0 || run.Count > (Inode.FileSize - pos) / blockSize)
+                    {
+                        throw new IOException($"Invalid ext directory gap in inode {InodeNumber} at block {block}");
+                    }
+
+                    result.NextOffset = pos + (run.Count * blockSize);
+                    continue;
                 }
 
+                // A legacy index restart still requires every block. An initialized
+                // all-zero 64 KiB free record is legal only for ordinary linear scans.
+                if (run.State != LogicalBlockState.Initialized
+                    || (indexed && blockSize == 65536 && BufferUtilities.IsAllZeros(remaining)))
+                {
+                    throw new IOException($"Invalid ext directory block in inode {InodeNumber} at block {block} ({run.State})");
+                }
+
+                result.NextOffset = pos + blockSize;
                 if (VerifyLeaves)
                 {
-                    var block = pos / blockSize;
                     if (block != 0 && IsFormerNode(remaining))
                     {
                         if (result.BeforeBarrier == null)
@@ -109,14 +130,21 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     remaining = remaining[..^12];
                 }
 
-                ReadRecords(result, remaining, pos, indexed);
+                ReadRecords(result, remaining, pos, legacyIndex: indexed, fullLinearBlock: !indexed && !VerifyLeaves);
+                result.HasDataBlock = true;
 
                 // Finish the matching leaf so a malformed suffix or duplicate cannot be hidden.
-                result.NextOffset = pos + blockSize;
                 if (lookup != null && entries.ContainsKey(lookup))
                 {
                     return result;
                 }
+            }
+
+            // An initialized leaf with only free records is sufficient. Neither a
+            // gap nor a verified former index node can establish an empty listing.
+            if (result.NextOffset != Inode.FileSize || (Inode.FileSize != 0 && !result.HasDataBlock))
+            {
+                throw new IOException($"Missing ext directory data in inode {InodeNumber}");
             }
 
             return result;
@@ -438,10 +466,10 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         return true;
     }
 
-    private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length)
+    private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length, bool fullLinearBlock = false)
     {
         var record = new DirectoryRecord(Context.Options.FileNameEncoding);
-        length = record.ReadFrom(data);
+        length = record.ReadFrom(data, fullLinearBlock);
         if (record.Inode > Context.SuperBlock.InodesCount)
         {
             throw new IOException("Directory entry references an invalid inode");
@@ -452,11 +480,12 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             : null;
     }
 
-    private void ReadRecords(Listing result, ReadOnlySpan<byte> remaining, long recordOffset, bool legacyIndex = false)
+    private void ReadRecords(Listing result, ReadOnlySpan<byte> remaining, long recordOffset, bool legacyIndex = false, bool fullLinearBlock = false)
     {
         while (!remaining.IsEmpty)
         {
-            var entry = ReadRecord(remaining, out var length);
+            var entry = ReadRecord(remaining, out var length, fullLinearBlock);
+            fullLinearBlock = false;
             if (entry != null)
             {
                 Add(result, entry, recordOffset);

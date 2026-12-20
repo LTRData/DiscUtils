@@ -98,24 +98,80 @@ internal class FileBuffer : Buffer, IFileBuffer
         throw new IOException("Ext logical block exceeds the legacy block map");
     }
 
-    private long ResolveBlock(long logical)
+    public IEnumerable<(LogicalBlockState State, long Count)> ReadLogicalBlocks(long first, Memory<byte> destination)
     {
+        var size = _context.SuperBlock.BlockSize;
+        var blocks = CheckedLength() / size;
+        if (first < 0 || first > blocks)
+        {
+            throw new ArgumentOutOfRangeException(nameof(first));
+        }
+
+        if (destination.Length != size)
+        {
+            throw new ArgumentException("Expected one filesystem block", nameof(destination));
+        }
+
+        var logical = first;
+        while (logical < blocks)
+        {
+            var offset = ResolveBlock(logical, out var count);
+            if (offset == 0)
+            {
+                count = Math.Min(count, blocks - logical);
+                yield return (LogicalBlockState.Unmapped, count);
+            }
+            else
+            {
+                _context.RawStream.Position = offset;
+                _context.RawStream.ReadExactly(destination.Span);
+                yield return (LogicalBlockState.Initialized, 1);
+            }
+
+            logical += count;
+        }
+    }
+
+    private long ResolveBlock(long logical, out long count)
+    {
+        // A missing indirect pointer covers the rest of that subtree. Count from
+        // the requested slot, without following pointers in the next subtree.
+        var entries = (long)_context.SuperBlock.BlockSize / sizeof(uint);
+        count = 1;
         var path = GetBlockPath(logical);
         var offset = BlockOffset(path.Block);
-        if (offset != 0 && path.Top.HasValue)
+        if (path.Top.HasValue)
         {
+            if (offset == 0)
+            {
+                count = ((entries - path.Top.Value) * entries - path.Outer.Value) * entries - path.Inner.Value;
+                return 0;
+            }
+
             _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
             offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
         }
 
-        if (offset != 0 && path.Outer.HasValue)
+        if (path.Outer.HasValue)
         {
+            if (offset == 0)
+            {
+                count = (entries - path.Outer.Value) * entries - path.Inner.Value;
+                return 0;
+            }
+
             _context.RawStream.Position = offset + (path.Outer.Value * sizeof(uint));
             offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
         }
 
-        if (offset != 0 && path.Inner.HasValue)
+        if (path.Inner.HasValue)
         {
+            if (offset == 0)
+            {
+                count = entries - path.Inner.Value;
+                return 0;
+            }
+
             _context.RawStream.Position = offset + (path.Inner.Value * sizeof(uint));
             offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
         }
@@ -254,7 +310,7 @@ internal class FileBuffer : Buffer, IFileBuffer
         var total = 0;
         while (total < count)
         {
-            var offset = ResolveBlock(pos / blockSize);
+            var offset = ResolveBlock(pos / blockSize, out _);
             var within = (int)(pos % blockSize);
             var size = Math.Min(count - total, blockSize - within);
             var destination = buffer.Slice(total, size);

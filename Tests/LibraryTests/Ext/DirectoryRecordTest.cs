@@ -46,10 +46,8 @@ public class DirectoryRecordTest
     }
 
     [Theory]
-    [InlineData(0)]
     [InlineData(1020)]
     [InlineData(1028)]
-    [InlineData(65535)]
     public void InvalidLiveRecordLength(int length)
     {
         var image = Image(Block);
@@ -65,6 +63,152 @@ public class DirectoryRecordTest
     {
         var image = Image(Block);
         image[Data + offset] = (byte)value;
+        Reject(image);
+    }
+
+    [Theory]
+    [InlineData(1024, 0)]
+    [InlineData(1024, 65535)]
+    [InlineData(4096, 0)]
+    [InlineData(4096, 65535)]
+    [InlineData(65536, 0)]
+    [InlineData(65536, 65535)]
+    public void LiveSentinelConsumesExactlyOneBlock(int size, int encoding)
+    {
+        var image = Image(size);
+        var root = (4 * size) + 128;
+        Write32(image, root + 4, 2 * size);
+        Write32(image, root + 44, 8);
+        Write16(image, (7 * size) + 4, encoding);
+        // A plausible second record is slack, even when it would duplicate a live name.
+        Array.Copy(image, 7 * size, image, (7 * size) + 12, 12);
+        Array.Copy(image, 7 * size, image, 8 * size, size);
+        image[(8 * size) + 8] = (byte)'m';
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("mile"));
+        Assert.Equal(2, fs.GetFiles("").Count());
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65535)]
+    public void SentinelCannotConsumePartialBlockOrSmallUnusedRecord(int encoding)
+    {
+        var image = Image(Block);
+        Write16(image, Data + 16, encoding);
+        Write32(image, Data + 12, 11);
+        image[Data + 18] = 1;
+        image[Data + 20] = (byte)'x';
+        Reject(image);
+        Write32(image, Data, 0);
+        Write16(image, Data + 4, encoding);
+        Reject(image);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(0, 2)]
+    [InlineData(0, 3)]
+    [InlineData(47, 0)]
+    [InlineData(47, 2)]
+    [InlineData(47, 3)]
+    public void InvalidStoredComponentCannotBecomeAnAlias(int value, int index)
+    {
+        var image = Image(Block);
+        image[Data + 8 + index] = (byte)value;
+        Reject(image);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.FileExists("missing"));
+    }
+
+    [Fact]
+    public void LegacyProjectionIgnoresDeletedNamesAndPadding()
+    {
+        var image = Image(Block);
+        "a:b"u8.CopyTo(image.AsSpan(Data + 8));
+        image[Data + 6] = 3;
+        image[Data + 11] = (byte)'/';
+        image[Data + 18] = 2;
+        image[Data + 20] = (byte)'/';
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("a_b"));
+        Assert.Single(fs.GetFiles(""));
+    }
+
+    [Theory]
+    [InlineData(1024, false)]
+    [InlineData(1024, true)]
+    [InlineData(4096, false)]
+    [InlineData(65536, true)]
+    [InlineData(65536, false)]
+    public void OnlyMappedInitializedRecordsCanEstablishAListing(int size, bool extent)
+    {
+        var image = Image(size);
+        var root = (4 * size) + 128;
+        Write32(image, root + 4, 5 * size);
+        Write32(image, root + 40, 0);
+        if (extent)
+        {
+            Write32(image, root + 32, 0x80000);
+            Write16(image, root + 40, 0xf30a);
+            Write16(image, root + 42, 1);
+            Write16(image, root + 44, 4);
+            Write32(image, root + 52, 2);
+            Write16(image, root + 56, 1);
+            Write32(image, root + 60, 7);
+        }
+        else
+        {
+            Write32(image, root + 48, 7);
+        }
+
+        CheckListing(image);
+        if (extent)
+        {
+            Write16(image, root + 56, 0x8001);
+            Reject(image);
+            Write16(image, root + 42, 0);
+        }
+        else
+        {
+            Write32(image, root + 48, 0);
+        }
+
+        Reject(image);
+    }
+
+    [Fact]
+    public void InitializedZeroBlockCannotBeSkippedAsAGap()
+    {
+        var image = Image(Block);
+        Write32(image, Root + 4, 3 * Block);
+        Write32(image, Root + 48, 8);
+        Reject(image);
+        Write16(image, (8 * Block) + 4, Block);
+        CheckListing(image);
+    }
+
+    [Theory]
+    [InlineData(12, 88, 1)]
+    [InlineData(268, 92, 2)]
+    [InlineData(65804, 96, 3)]
+    public void LegacyGapEndsAtTheFirstMappedBranch(int logical, int pointer, int depth)
+    {
+        var image = Image(Block);
+        Write32(image, Root + 4, (logical + 1) * Block);
+        Write32(image, Root + 40, 0);
+        Write32(image, Root + pointer, 8);
+        for (var level = 0; level < depth; level++)
+        {
+            Write32(image, (8 + level) * Block, level + 1 == depth ? 7 : 9 + level);
+        }
+
+        CheckListing(image);
+        Write32(image, Root + pointer, 16);
         Reject(image);
     }
 

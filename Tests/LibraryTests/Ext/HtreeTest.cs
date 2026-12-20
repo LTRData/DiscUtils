@@ -1071,6 +1071,22 @@ public class HtreeTest
         Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(47)]
+    public void InvalidStoredNameIsScopedToRequiredLeaves(int value)
+    {
+        var image = Image();
+        Name(image, 2, new byte[] { (byte)value });
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        Assert.Throws<IOException>(() => fs.FileExists("c"));
+        Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        Assert.Throws<IOException>(() => fs.FileExists("_"));
+        Assert.True(fs.FileExists("b"));
+    }
+
     [Fact]
     public void EmptyBatchKeepsItsLowerBound()
     {

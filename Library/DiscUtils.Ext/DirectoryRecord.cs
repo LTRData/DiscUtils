@@ -43,7 +43,9 @@ internal struct DirectoryRecord : IByteArraySerializable
     public int Size { get; private set; }
 
     // The caller supplies exactly the remainder of one directory block.
-    public int ReadFrom(ReadOnlySpan<byte> buffer)
+    public int ReadFrom(ReadOnlySpan<byte> buffer) => ReadFrom(buffer, false);
+
+    internal int ReadFrom(ReadOnlySpan<byte> buffer, bool fullLinearBlock)
     {
         if (buffer.Length < 12)
         {
@@ -52,6 +54,12 @@ internal struct DirectoryRecord : IByteArraySerializable
 
         Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
         Size = RecordLength(buffer);
+        // Linux also accepts both full-block encodings on smaller blocks. Restrict
+        // this to live records at the start of complete checksum-free linear blocks.
+        if (fullLinearBlock && Inode != 0 && Size is 0 or ushort.MaxValue)
+        {
+            Size = buffer.Length;
+        }
 
         // Names are limited to 255 bytes. Converted volumes can retain a type
         // in byte 7 even after FILETYPE is cleared. Never use it to classify entries.
@@ -63,12 +71,13 @@ internal struct DirectoryRecord : IByteArraySerializable
 
         if (Inode != 0)
         {
-            if (nameLen == 0)
+            var name = buffer.Slice(8, nameLen);
+            if (name.IsEmpty || name.IndexOfAny((byte)0, (byte)'/') >= 0)
             {
                 throw new IOException("Invalid ext directory entry name");
             }
 
-            Name = _nameEncoding.GetString(buffer.Slice(8, nameLen)).SanitizeFileName();
+            Name = _nameEncoding.GetString(name).SanitizeFileName();
         }
 
         return Size;

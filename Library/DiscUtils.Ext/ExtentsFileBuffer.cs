@@ -85,6 +85,54 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
     }
 
+    public IEnumerable<(LogicalBlockState State, long Count)> ReadLogicalBlocks(long first, Memory<byte> destination)
+    {
+        var size = GetBlockSize();
+        var blocks = _inode.FileSize / size;
+        if (first < 0 || first > blocks)
+        {
+            throw new ArgumentOutOfRangeException(nameof(first));
+        }
+
+        if (destination.Length != size)
+        {
+            throw new ArgumentException("Expected one filesystem block", nameof(destination));
+        }
+
+        // Keep the validated extent path for this walk only. A byte read merges
+        // holes and unwritten allocations, but these have different map states.
+        var logical = first;
+        foreach (var extent in EnumerateExtents(first, blocks))
+        {
+            if (logical < extent.FirstLogicalBlock)
+            {
+                yield return (LogicalBlockState.Unmapped, extent.FirstLogicalBlock - logical);
+                logical = extent.FirstLogicalBlock;
+            }
+
+            var end = Math.Min(blocks, (long)extent.FirstLogicalBlock + extent.NumBlocks);
+            if (extent.IsUnwritten)
+            {
+                yield return (LogicalBlockState.Unwritten, end - logical);
+                logical = end;
+                continue;
+            }
+
+            for (; logical < end; logical++)
+            {
+                var physical = (long)extent.FirstPhysicalBlock + (logical - extent.FirstLogicalBlock);
+                _context.RawStream.Position = checked(physical * size);
+                _context.RawStream.ReadExactly(destination.Span);
+                yield return (LogicalBlockState.Initialized, 1);
+            }
+        }
+
+        if (logical < blocks)
+        {
+            yield return (LogicalBlockState.Unmapped, blocks - logical);
+        }
+    }
+
     private IEnumerable<Extent> EnumerateExtents(long first, long blocks)
     {
         var root = _inode.Extents;
