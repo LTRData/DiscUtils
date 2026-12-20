@@ -235,6 +235,7 @@ public class DirectoryRecordTest
         "bad"u8.CopyTo(image.AsSpan(Data + 20));
         var child = Root + (10 * 128);
         Write16(image, child, 0x41ed);
+        Write16(image, child + 26, 2);
         Write32(image, child + 4, Block);
         Write32(image, child + 40, 8);
         Array.Copy(image, Data, image, Data + Block, Block);
@@ -468,8 +469,10 @@ public class DirectoryRecordTest
         Write32(image, Block + 40, 80);
         for (var level = 0; level <= depth; level++)
         {
-            var inode = Root + (level * 128);
+            // Keep the 64 descendants above the reserved inode range.
+            var inode = level == 0 ? Root : Root + ((level + 8) * 128);
             Write16(image, inode, 0x41ed);
+            Write16(image, inode + 26, 2);
             Write32(image, inode + 4, Block);
             Write32(image, inode + 40, firstData + level);
             var offset = (firstData + level) * Block;
@@ -477,10 +480,11 @@ public class DirectoryRecordTest
             {
                 Entry(image, offset, 80, 1, "end");
                 Write16(image, Root + (78 * 128), 0x81a4);
+                Write16(image, Root + (78 * 128) + 26, 1);
             }
             else
             {
-                Entry(image, offset, level + 3, 2, "sub");
+                Entry(image, offset, level + 11, 2, "sub");
             }
         }
 
@@ -682,6 +686,7 @@ public class DirectoryRecordTest
         var image = Image(LinkBlock);
         Entry(image, LinkDirectory + 12, 14, 7, "link", LinkBlock - 12);
         Write16(image, LinkInode, 0xa1ff);
+        Write16(image, LinkInode + 26, 1);
         Write32(image, LinkInode + 4, target.Length);
         Write32(image, LinkInode + 28, (externalData ? 8 : 0) + (externalAttributes ? 8 : 0));
         Write32(image, LinkInode + 104, externalAttributes ? 12 : 0);
@@ -704,6 +709,7 @@ public class DirectoryRecordTest
         {
             var inode = Root + ((10 + i) * 128);
             Write16(image, inode, 0x41ed);
+            Write16(image, inode + 26, 2);
             Write32(image, inode + 4, Block);
             Write32(image, inode + 40, 8 + i);
         }
@@ -724,6 +730,7 @@ public class DirectoryRecordTest
     {
         var inode = Root + ((number - 2) * 128);
         Write16(image, inode, 0xa1ff);
+        Write16(image, inode + 26, 1);
         Write32(image, inode + 4, target.Length);
         System.Text.Encoding.ASCII.GetBytes(target, 0, target.Length, image, inode + 40);
     }
@@ -859,10 +866,10 @@ public class DirectoryRecordTest
     }
 
     // One group, inode table at block four and root directory at block seven.
-    private static byte[] Image(int size)
+    internal static byte[] Image(int size)
     {
         var image = new byte[16 * size];
-        var log = size == Block ? 0 : size == LinkBlock ? 2 : 6;
+        var log = DiscUtils.Streams.MathUtilities.Log2(size / Block);
         var inodes = Math.Max(16, size / 128);
         Write32(image, Block, inodes);
         Write32(image, Block + 4, 16);
@@ -879,9 +886,11 @@ public class DirectoryRecordTest
         Write32(image, Math.Max(2048, size) + 8, 4);
         var root = (4 * size) + 128;
         Write16(image, root, 0x41ed);
+        Write16(image, root + 26, 2);
         Write32(image, root + 4, size);
         Write32(image, root + 40, 7);
         Write16(image, (4 * size) + (10 * 128), 0x81a4);
+        Write16(image, (4 * size) + (10 * 128) + 26, 1);
         var entry = 7 * size;
         Write32(image, entry, 11);
         Write16(image, entry + 4, 12);

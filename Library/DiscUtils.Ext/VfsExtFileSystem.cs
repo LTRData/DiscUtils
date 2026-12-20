@@ -85,6 +85,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         };
 
         ValidateGeometry(superblock, stream.Length);
+        superblock.InitializeFileSizeLimits();
         TotalClusters = (long)superblock.TotalBlocks;
 
         var groups = MathUtilities.Ceil(TotalClusters - superblock.FirstDataBlock, superblock.BlocksPerGroup);
@@ -104,7 +105,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         Size = (TotalClusters - overhead) * superblock.BlockSize;
         AvailableSpace = free * superblock.BlockSize;
-        RootDirectory = new Directory(Context, 2, GetInode(2));
+        RootDirectory = new Directory(Context, 2, GetInode(2, UnixFileType.Directory));
     }
 
     private static void ValidateGeometry(SuperBlock sb, long length)
@@ -194,7 +195,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             return 0;
         }
 
-        var inode = GetInode(sb.JournalInode);
+        var inode = GetInode(sb.JournalInode, UnixFileType.Regular);
         if (inode.FileSize <= 0 || inode.FileSize % sb.BlockSize != 0 || inode.FileSize > TotalClusters * sb.BlockSize)
         {
             throw new IOException("Invalid ext internal journal size");
@@ -293,30 +294,15 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         var file = GetFile(path);
         var inode = file.Inode;
 
-        var fileType = inode.FileType;
-
-        uint deviceId = 0;
-        if (fileType is UnixFileType.Character or UnixFileType.Block)
-        {
-            if (inode.DirectBlocks[0] != 0)
-            {
-                deviceId = inode.DirectBlocks[0];
-            }
-            else
-            {
-                deviceId = inode.DirectBlocks[1];
-            }
-        }
-
         return new UnixFileSystemInfo
         {
-            FileType = fileType,
+            FileType = inode.FileType,
             Permissions = (UnixFilePermissions)(inode.Mode & 0xfff),
             UserId = (inode.UserIdHigh << 16) | inode.UserIdLow,
             GroupId = (inode.GroupIdHigh << 16) | inode.GroupIdLow,
             Inode = file.InodeNumber,
             LinkCount = inode.LinksCount,
-            DeviceId = deviceId
+            DeviceId = inode.DeviceId
         };
     }
 
@@ -551,10 +537,10 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return new File(Context, dirEntry.Record.Inode, inode);
     }
 
-    private long GetInodeOffset(uint inodeNum)
+    private long GetInodeOffset(uint inodeNum, bool internalFile)
     {
         var superBlock = Context.SuperBlock;
-        if (inodeNum == 0 || inodeNum > superBlock.InodesCount)
+        if (inodeNum == 0 || inodeNum > superBlock.InodesCount || (!internalFile && superBlock.IsSystemInode(inodeNum)))
         {
             throw new IOException("Invalid ext inode number");
         }
@@ -578,29 +564,31 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     private UnixFileType ReadInodeType(uint inodeNum)
     {
         var superBlock = Context.SuperBlock;
-        Context.RawStream.Position = GetInodeOffset(inodeNum);
+        Context.RawStream.Position = GetInodeOffset(inodeNum, false);
+        Span<byte> data = stackalloc byte[superBlock.HasInodeChecksum ? superBlock.InodeSize : Inode.HeaderSize];
+        Context.RawStream.ReadExactly(data);
         if (superBlock.HasInodeChecksum)
         {
-            Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
-            Context.RawStream.ReadExactly(inodeData);
-            Inode.ValidateMetadata(inodeData, superBlock, inodeNum, out _);
-            return Inode.TypeFromMode(EndianUtilities.ToUInt16LittleEndian(inodeData));
+            Inode.ValidateMetadata(data, superBlock, inodeNum, out _);
         }
 
-        Span<byte> mode = stackalloc byte[sizeof(ushort)];
-        Context.RawStream.ReadExactly(mode);
-        return Inode.TypeFromMode(EndianUtilities.ToUInt16LittleEndian(mode));
+        return Inode.TypeFromMode(Inode.ReadHeader(data, superBlock, inodeNum).Mode);
     }
 
-    private Inode GetInode(uint inodeNum)
+    // Only the root and internal journal are opened directly from the superblock.
+    private Inode GetInode(uint inodeNum, UnixFileType? requiredType = null)
     {
         var superBlock = Context.SuperBlock;
-        Context.RawStream.Position = GetInodeOffset(inodeNum);
+        Context.RawStream.Position = GetInodeOffset(inodeNum, requiredType.HasValue);
         Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
-
         Context.RawStream.ReadExactly(inodeData);
 
         var inode = new Inode(inodeData, superBlock, inodeNum);
+        if (requiredType.HasValue && inode.FileType != requiredType.Value)
+        {
+            throw new IOException($"Invalid ext type for inode {inodeNum}");
+        }
+
         inode.Extents.ValidateIndexes(superBlock, ReadOnlySpan<long>.Empty);
         return inode;
     }

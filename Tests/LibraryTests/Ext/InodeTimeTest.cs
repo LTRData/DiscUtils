@@ -164,10 +164,13 @@ public class InodeTimeTest
         Put(image, (2 * Block) + 8, Table / Block);
         var root = Table + inodeSize;
         Put(image, root, 0x41ed);
+        image[root + 26] = 2;
         Put(image, root + 4, Block);
         Put(image, root + 40, 10);
         Put(image, Table + (10 * inodeSize), 0x81a4);
+        image[Table + (10 * inodeSize) + 26] = 1;
         Put(image, Table + (11 * inodeSize), 0x41ed);
+        image[Table + (11 * inodeSize) + 26] = 2;
         var entry = 10 * Block;
         Put(image, entry, 11);
         Put(image, entry + 4, 0x0104000c);

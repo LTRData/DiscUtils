@@ -181,6 +181,7 @@ public class SpaceAccountingTests
         {
             var inode = new byte[128];
             Write16(inode, 0, 0x8180); // Regular file
+            Write16(inode, 26, 1);
             var length = (long)journalBlocks * 16384;
             Write32(inode, 4, length);
             Write32(inode, 108, length >> 32); // i_size_high
@@ -344,6 +345,7 @@ public class SpaceAccountingTests
         Assert.Contains("block group 0", error.Message);
 
         Write32(descriptors, 8, 62);
+        WriteRoot(image, 62, 1024, 128);
         image.Position = 2048;
         image.Write(descriptors, 0, descriptors.Length);
         using var reopened = new ExtFileSystem(image);
@@ -393,7 +395,7 @@ public class SpaceAccountingTests
         Assert.Equal(0, reopened.UsedSpace);
     }
 
-    /// <summary>Creates a minimal superblock for tests that only need space queries and a zero-filled root inode.</summary>
+    /// <summary>Creates a minimal superblock for tests that only need space queries.</summary>
     internal static byte[] Header(int logBlockSize, long blocks, int blocksPerGroup, int inodesPerGroup)
     {
         var header = new byte[1024];
@@ -423,7 +425,24 @@ public class SpaceAccountingTests
         image.Write(header, 0, header.Length);
         image.Position = Math.Max(2048, blockSize);
         image.Write(descriptors, 0, descriptors.Length);
+
+        // Invalid geometry tests can deliberately omit the table or place it beyond the image.
+        var table = BinaryPrimitives.ReadUInt32LittleEndian(descriptors.AsSpan(8));
+        if (table > 0 && table < blocks)
+        {
+            WriteRoot(image, table, blockSize, BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(88)));
+        }
+
         return image;
+    }
+
+    private static void WriteRoot(Stream image, uint table, int blockSize, int inodeSize)
+    {
+        var root = new byte[128];
+        Write16(root, 0, 0x41ed);
+        Write16(root, 26, 2);
+        image.Position = (long)table * blockSize + inodeSize;
+        image.Write(root, 0, root.Length);
     }
 
     private static void Write16(byte[] buffer, int offset, int value) =>

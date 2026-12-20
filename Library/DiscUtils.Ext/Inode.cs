@@ -30,6 +30,8 @@ namespace DiscUtils.Ext;
 internal struct Inode
 {
     private const int LegacySize = 128;
+    internal const int DirectBlockCount = 12;
+    internal const int HeaderSize = 36;
 
     /// <summary>CRC-32C state derived from the filesystem metadata seed, inode number and generation.</summary>
     public uint ChecksumSeed { get; }
@@ -38,7 +40,7 @@ internal struct Inode
     public DateTime ChangeTimeUtc;
     public DateTime? BirthTimeUtc;
     public uint DeletionTime;
-    public uint DirAcl;
+    public uint DeviceId { get; }
     public uint[] DirectBlocks;
     public uint DoubleIndirectBlock;
 
@@ -63,6 +65,49 @@ internal struct Inode
     public UnixFileType FileType => TypeFromMode(Mode);
 
     internal static UnixFileType TypeFromMode(ushort mode) => (UnixFileType)(mode >> 12);
+
+    internal bool IsSpecial => FileType is UnixFileType.Character or UnixFileType.Block or UnixFileType.Fifo or UnixFileType.Socket;
+
+    /// <summary>Check the same fixed fields for lazy classification and full inode reads.</summary>
+    internal static (ushort Mode, ushort Links, InodeFlags Flags) ReadHeader(ReadOnlySpan<byte> buffer,
+        SuperBlock superBlock, uint inodeNumber)
+    {
+        var mode = EndianUtilities.ToUInt16LittleEndian(buffer);
+        var type = TypeFromMode(mode);
+        var links = EndianUtilities.ToUInt16LittleEndian(buffer[26..]);
+        var flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
+        if (type is not (UnixFileType.Regular or UnixFileType.Directory or UnixFileType.Link
+            or UnixFileType.Character or UnixFileType.Block or UnixFileType.Fifo or UnixFileType.Socket))
+        {
+            throw new IOException($"Invalid ext mode for inode {inodeNumber}");
+        }
+
+        if (links == 0)
+        {
+            throw new IOException($"Invalid ext link count for inode {inodeNumber}");
+        }
+
+        if ((flags & InodeFlags.EaInode) != 0)
+        {
+            // EA value inodes repurpose the three legacy timestamps for attribute metadata.
+            throw new IOException("Unexpected ext attribute value inode");
+        }
+
+        if (((flags & InodeFlags.InlineData) != 0 && (flags & InodeFlags.ExtentsUsed) != 0)
+            || ((flags & InodeFlags.Casefold) != 0 && (superBlock.IncompatibleFeatures & IncompatibleFeatures.Casefold) == 0)
+            || (type == UnixFileType.Link && (flags & (InodeFlags.ImmutableFile | InodeFlags.AppendOnly)) != 0))
+        {
+            throw new IOException($"Invalid ext flags for inode {inodeNumber}");
+        }
+
+        if ((flags & InodeFlags.IndexedDirectory) != 0 && superBlock.HasMetadataChecksum
+            && (superBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0)
+        {
+            throw new IOException($"Invalid ext directory index flag in inode {inodeNumber} without DIR_INDEX");
+        }
+
+        return (mode, links, flags);
+    }
 
     /// <summary>
     /// Checks the complete inode record and returns its metadata checksum seed without parsing its payload.
@@ -128,12 +173,7 @@ internal struct Inode
     {
         ChecksumSeed = ValidateMetadata(buffer, superBlock, inodeNumber, out var extraSize);
 
-        Flags = (InodeFlags)EndianUtilities.ToUInt32LittleEndian(buffer[32..]);
-        if ((Flags & InodeFlags.EaInode) != 0)
-        {
-            // EA value inodes repurpose the three legacy timestamps for attribute metadata.
-            throw new IOException("Unexpected ext attribute value inode");
-        }
+        (Mode, LinksCount, Flags) = ReadHeader(buffer, superBlock, inodeNumber);
 
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
         var fields = buffer[..(LegacySize + extraSize)];
@@ -142,16 +182,41 @@ internal struct Inode
         ModificationTimeUtc = ReadTime(fields, 16, 136);
         BirthTimeUtc = fields.Length >= 148 ? ReadTime(fields, 144, 148) : null;
 
-        Mode = EndianUtilities.ToUInt16LittleEndian(buffer);
         UserIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[2..]);
         FileSize = EndianUtilities.ToUInt32LittleEndian(buffer[4..]);
         DeletionTime = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
         GroupIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[24..]);
-        LinksCount = EndianUtilities.ToUInt16LittleEndian(buffer[26..]);
+        // LARGE_DIR is unsupported. Only regular files use the high word on admitted volumes.
+        if (FileType == UnixFileType.Regular)
+        {
+            FileSize |= (long)EndianUtilities.ToUInt32LittleEndian(buffer[108..]) << 32;
+        }
 
-        FastSymlink = null;
-        Extents = default;
-        DirectBlocks = null;
+        var extents = (Flags & InodeFlags.ExtentsUsed) != 0;
+        if (FileSize < 0 || FileSize > (extents ? superBlock.MaxExtentBytes : superBlock.MaxIndirectBytes))
+        {
+            throw new IOException($"Invalid ext file size for inode {inodeNumber}");
+        }
+
+        FileVersion = EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
+        FragAddress = EndianUtilities.ToUInt32LittleEndian(buffer[112..]);
+        Fragment = buffer[116];
+        FragmentSize = buffer[117];
+        UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
+        GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
+
+        // Special files never have a block map, even with EXTENTS_FL or a nonzero size.
+        if (IsSpecial)
+        {
+            if (FileType is UnixFileType.Character or UnixFileType.Block)
+            {
+                var oldDevice = EndianUtilities.ToUInt32LittleEndian(buffer[40..]);
+                DeviceId = oldDevice != 0 ? oldDevice : EndianUtilities.ToUInt32LittleEndian(buffer[44..]);
+            }
+
+            return;
+        }
+
         if (FileType == UnixFileType.Link && IsFastSymlink(buffer, superBlock))
         {
             // Linux checks fast links before the extents flag. The target and its terminator
@@ -163,38 +228,29 @@ internal struct Inode
 
             FastSymlink = buffer.Slice(40, (int)FileSize).ToArray();
         }
-        else if ((Flags & InodeFlags.ExtentsUsed) != 0)
+        else if ((Flags & InodeFlags.InlineData) != 0)
+        {
+            // A cleared volume feature bit does not turn inline bytes into pointers.
+            return;
+        }
+        else if (extents)
         {
             // i_block ends at i_generation, even in a large inode.
             Extents = EndianUtilities.ToStruct<ExtentBlock>(buffer.Slice(40, 60));
         }
         else
         {
-            DirectBlocks = new uint[12];
-            for (var i = 0; i < 12; ++i)
+            DirectBlocks = new uint[DirectBlockCount];
+            for (var i = 0; i < DirectBlocks.Length; ++i)
             {
                 DirectBlocks[i] = EndianUtilities.ToUInt32LittleEndian(buffer[(40 + i * 4)..]);
+                FileBuffer.ValidateBlock(superBlock, DirectBlocks[i]);
             }
 
             IndirectBlock = EndianUtilities.ToUInt32LittleEndian(buffer[88..]);
             DoubleIndirectBlock = EndianUtilities.ToUInt32LittleEndian(buffer[92..]);
             TripleIndirectBlock = EndianUtilities.ToUInt32LittleEndian(buffer[96..]);
         }
-
-        FileVersion = EndianUtilities.ToUInt32LittleEndian(buffer[100..]);
-        DirAcl = EndianUtilities.ToUInt32LittleEndian(buffer[108..]);
-        
-        if (FileType == UnixFileType.Regular
-            && DirAcl != 0)
-        {
-            FileSize |= ((long)DirAcl) << 32;
-        }
-        
-        FragAddress = EndianUtilities.ToUInt32LittleEndian(buffer[112..]);
-        Fragment = buffer[116];
-        FragmentSize = buffer[117];
-        UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
-        GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
     }
 
     private static DateTime ReadTime(ReadOnlySpan<byte> fields, int secondsOffset, int extraOffset)
@@ -242,6 +298,21 @@ internal struct Inode
 
     public IBuffer GetContentBuffer(Context context)
     {
+        if (IsSpecial)
+        {
+            if (FileSize != 0)
+            {
+                throw new NotSupportedException("Cannot read special file contents from an ext image");
+            }
+
+            return new StreamBuffer(new MemoryStream(Array.Empty<byte>(), false), Ownership.Dispose);
+        }
+
+        if ((Flags & InodeFlags.InlineData) != 0)
+        {
+            throw new NotSupportedException("Inline ext file contents are unsupported");
+        }
+
         if (FastSymlink != null)
         {
             return new StreamBuffer(new MemoryStream(FastSymlink, false), Ownership.Dispose);

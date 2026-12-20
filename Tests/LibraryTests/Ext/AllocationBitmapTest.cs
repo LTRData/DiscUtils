@@ -436,6 +436,7 @@ public class AllocationBitmapTest
 
         var root = image.AsSpan(8 * Block + 128, 128);
         BinaryPrimitives.WriteUInt16LittleEndian(root, 0x41ed);
+        BinaryPrimitives.WriteUInt16LittleEndian(root[26..], 2);
         if ((features & MetadataChecksum) != 0)
         {
             InodeChecksumTest.UpdateChecksum(root, 2, effectiveSeed);

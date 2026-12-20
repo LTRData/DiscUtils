@@ -69,7 +69,7 @@ internal class File : IVfsFile
 
     public FileAttributes FileAttributes
     {
-        get => FromMode(Inode.Mode);
+        get => Utilities.FileAttributesFromUnixFileType(Inode.FileType);
 
         set => throw new NotImplementedException();
     }
@@ -88,9 +88,7 @@ internal class File : IVfsFile
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
     {
-        _content ??= Inode.GetContentBuffer(Context);
-
-        if (_content is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || FileContent is not IFileBuffer fileBuffer)
         {
             return [];
         }
@@ -100,18 +98,11 @@ internal class File : IVfsFile
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        _content ??= Inode.GetContentBuffer(Context);
-
-        if (_content is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || FileContent is not IFileBuffer fileBuffer)
         {
             return [];
         }
 
         return fileBuffer.EnumerateAllocationClusters();
-    }
-
-    private static FileAttributes FromMode(uint mode)
-    {
-        return Utilities.FileAttributesFromUnixFileType((UnixFileType)((mode >> 12) & 0xF));
     }
 }

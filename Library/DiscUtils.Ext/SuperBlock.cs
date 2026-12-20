@@ -101,12 +101,55 @@ internal class SuperBlock : IByteArraySerializable
     public uint RevisionLevel;
     public ushort State;
     public Guid UniqueId;
+    private uint _userQuotaInode;
+    private uint _groupQuotaInode;
+    private uint _projectQuotaInode;
+    private uint _orphanFileInode;
     private byte[] _volumeName = [];
     public ushort WantExtraInodeSize;
     public uint WriteTime;
 
     /// <summary>The uncomplemented CRC-32C seed for metadata other than the superblock.</summary>
     public uint ChecksumSeed { get; private set; }
+
+    /// <summary>Internal files can also occupy ordinary inode numbers on converted volumes.</summary>
+    internal bool IsSystemInode(uint number)
+        => (number < 11 && number != 2) || number == _userQuotaInode || number == _groupQuotaInode
+            || number == _projectQuotaInode || number == _orphanFileInode;
+
+    internal long MaxExtentBytes { get; private set; }
+    internal long MaxIndirectBytes { get; private set; }
+
+    /// <summary>Compute Linux ext4_max_size and ext4_max_bitmap_size once after validating geometry.</summary>
+    internal void InitializeFileSizeLimits()
+    {
+        var huge = (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.HugeFile) != 0;
+        var budget = huge ? (1L << 48) - 1 : uint.MaxValue / (BlockSize / 512);
+        MaxExtentBytes = Math.Min(uint.MaxValue, budget) * BlockSize;
+
+        // A full indirect tree needs one single, one double and one triple root, plus their children.
+        var n = (long)BlockSize / sizeof(uint);
+        var data = Inode.DirectBlockCount + n + n * n + n * n * n;
+        var metadata = 3 + 2 * n + n * n;
+        if (data + metadata > budget)
+        {
+            // Linux charges the indirect overhead at the sector budget, including partial branches.
+            var remaining = budget - Inode.DirectBlockCount - n;
+            if (remaining < n * n)
+            {
+                metadata = 2 + MathUtilities.Ceil(remaining, n);
+            }
+            else
+            {
+                remaining -= n * n;
+                metadata = 3 + n + MathUtilities.Ceil(remaining, n) + MathUtilities.Ceil(remaining, n * n);
+            }
+
+            data = budget - metadata;
+        }
+
+        MaxIndirectBytes = data * BlockSize;
+    }
 
     public bool HasMetadataChecksum => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.MetadataChecksum) != 0;
 
@@ -271,6 +314,10 @@ internal class SuperBlock : IByteArraySerializable
         JournalInode = EndianUtilities.ToUInt32LittleEndian(buffer[224..]);
         JournalDevice = EndianUtilities.ToUInt32LittleEndian(buffer[228..]);
         LastOrphan = EndianUtilities.ToUInt32LittleEndian(buffer[232..]);
+        _userQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x240..]);
+        _groupQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x244..]);
+        _projectQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x26c..]);
+        _orphanFileInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x280..]);
         HashSeed = new uint[4];
         HashSeed[0] = EndianUtilities.ToUInt32LittleEndian(buffer[236..]);
         HashSeed[1] = EndianUtilities.ToUInt32LittleEndian(buffer[240..]);

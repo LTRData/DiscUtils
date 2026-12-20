@@ -51,20 +51,18 @@ internal class FileBuffer : Buffer, IFileBuffer
 
     // Legacy maps store 32-bit filesystem block numbers. A zero at any level
     // represents a hole. Validate every other pointer before seeking or publishing it.
-    private long BlockOffset(uint block)
+    internal static void ValidateBlock(SuperBlock sb, uint block)
     {
-        if (block == 0)
-        {
-            return 0;
-        }
-
-        var sb = _context.SuperBlock;
-        if (block <= sb.FirstDataBlock || block >= sb.TotalBlocks)
+        if (block != 0 && (block <= sb.FirstDataBlock || block >= sb.TotalBlocks))
         {
             throw new IOException("Invalid ext block pointer");
         }
+    }
 
-        return (long)block * sb.BlockSize;
+    private long BlockOffset(uint block)
+    {
+        ValidateBlock(_context.SuperBlock, block);
+        return (long)block * _context.SuperBlock.BlockSize;
     }
 
     private (uint Block, int? Top, int? Outer, int? Inner) GetBlockPath(long logical)

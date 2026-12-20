@@ -52,5 +52,6 @@ internal enum InodeFlags : uint
     ExtentsUsed = 0x00080000,
     Migrating = 0x00100000,
     EaInode = 0x00200000,
-    InlineData = 0x10000000
+    InlineData = 0x10000000,
+    Casefold = 0x40000000
 }

@@ -390,6 +390,7 @@ public class DirectoryChecksumTest
         if (symlink)
         {
             BinaryPrimitives.WriteUInt16LittleEndian(child, 0xa1ff);
+            BinaryPrimitives.WriteUInt16LittleEndian(child[26..], 1);
             BinaryPrimitives.WriteUInt32LittleEndian(child[4..], 1);
             child[40] = (byte)'a';
         }
@@ -665,6 +666,7 @@ public class DirectoryChecksumTest
         GroupDescriptorChecksumTest.UpdateMetadataChecksum(descriptor, 0, Seed);
         var root = image.AsSpan(5 * size + 128, 128);
         BinaryPrimitives.WriteUInt16LittleEndian(root, 0x41ed);
+        BinaryPrimitives.WriteUInt16LittleEndian(root[26..], 2);
         BinaryPrimitives.WriteUInt32LittleEndian(root[4..], (uint)(3 * size));
         BinaryPrimitives.WriteUInt32LittleEndian(root[100..], Generation);
         for (var i = 0; i < 3; i++)
@@ -678,9 +680,11 @@ public class DirectoryChecksumTest
         InodeChecksumTest.UpdateChecksum(root, 2, Seed);
         var file = image.AsSpan(5 * size + 10 * 128, 128);
         BinaryPrimitives.WriteUInt16LittleEndian(file, 0x81a4);
+        BinaryPrimitives.WriteUInt16LittleEndian(file[26..], 1);
         InodeChecksumTest.UpdateChecksum(file, 11, Seed);
         var child = image.AsSpan(5 * size + 11 * 128, 128);
         BinaryPrimitives.WriteUInt16LittleEndian(child, 0x41ed);
+        BinaryPrimitives.WriteUInt16LittleEndian(child[26..], 2);
         InodeChecksumTest.UpdateChecksum(child, 12, Seed);
         return image;
     }

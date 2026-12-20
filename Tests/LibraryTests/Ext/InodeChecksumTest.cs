@@ -165,7 +165,7 @@ public class InodeChecksumTest
 
     private static int Offset(uint number, int size) => Table + ((int)number - 1) * size;
 
-    private static byte[] CreateImage(int size, int extraSize, bool explicitSeed, uint seed,
+    internal static byte[] CreateImage(int size, int extraSize, bool explicitSeed, uint seed,
         bool metadataChecksum = true, uint creatorOs = 0)
     {
         var image = new byte[32 * Block];

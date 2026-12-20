@@ -859,6 +859,7 @@ public class ExtentTreeTest
     {
         const long size = (long)uint.MaxValue * Block;
         var image = Tree(0);
+        Write32(image, Block + 100, 8); // HUGE_FILE
         Write32(image, Inode + 4, size & uint.MaxValue);
         Write32(image, Inode + 108, size >> 32);
         Header(image, Root, 0, 0, 4);
@@ -988,6 +989,7 @@ public class ExtentTreeTest
         Write32(image, 2 * Block + 8, Table / Block);
         var directory = Table + inodeSize;
         Write16(image, directory, 0x41ED);
+        Write16(image, directory + 26, 2);
         Write32(image, directory + 4, Block);
         Write32(image, directory + 40, DirectoryBlock);
         var entry = DirectoryBlock * Block;
@@ -1003,11 +1005,13 @@ public class ExtentTreeTest
         "ok"u8.CopyTo(image.AsSpan(entry + 20));
         var inode = Table + 10 * inodeSize;
         Write16(image, inode, 0x81A4);
+        Write16(image, inode + 26, 1);
         Write32(image, inode + 4, Block);
         Write32(image, inode + 32, 0x80000); // EXTENTS_FL
         Header(image, inode + 40, 0, 1, 4);
         Leaf(image, inode + 52, 0, Data);
         Write16(image, inode + inodeSize, 0x81A4);
+        Write16(image, inode + inodeSize + 26, 1);
         Write32(image, inode + inodeSize + 4, 1);
         Write32(image, inode + inodeSize + 40, Data + 2);
         image[(Data + 2) * Block] = 0x55;

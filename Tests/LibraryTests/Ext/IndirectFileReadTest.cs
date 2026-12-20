@@ -91,8 +91,24 @@ public class IndirectFileReadTest
         => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), checked((uint)value));
 
     [Theory]
-    [InlineData(0, FileInode + 40, 1)]
-    [InlineData(0, FileInode + 40, Blocks)]
+    [InlineData(40, 1)]
+    [InlineData(40, Blocks)]
+    [InlineData(84, 1)]
+    [InlineData(84, Blocks)]
+    public void DirectPointersAreCheckedOnInodeLoadEvenBeyondEof(int field, int pointer)
+    {
+        var image = MappedImage(0);
+        Put(image, FileInode + field, pointer);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tail"));
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("tail"));
+        Assert.Throws<IOException>(() => fs.OpenFile("tail", FileMode.Open, FileAccess.Read));
+        Assert.Throws<IOException>(() => fs.PathToClusters("tail").ToArray());
+        Assert.Throws<IOException>(() => fs.PathToExtents("tail").ToArray());
+    }
+
+    [Theory]
     [InlineData(12, FileInode + 88, Blocks)]
     [InlineData(12, Inner, Blocks)]
     [InlineData(FirstDouble, FileInode + 92, Blocks)]
@@ -406,6 +422,7 @@ public class IndirectFileReadTest
         Put(image, Block + 92, 4);
         Put(image, Block + 224, 8);
         Put(image, journal, 0x81A4);
+        image[journal + 26] = 1;
         Put(image, journal + 4, Block);
         Put(image, journal + 40, Blocks + 1);
         using var raw = new MemoryStream(image, writable: false);

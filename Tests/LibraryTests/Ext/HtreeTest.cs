@@ -316,7 +316,9 @@ public class HtreeTest
         if (checksum)
         {
             SuperBlockChecksumTest.UpdateChecksum(header);
-            Reject(image);
+            using var raw = new MemoryStream(image, writable: false);
+            var error = Assert.Throws<IOException>(() => new ExtFileSystem(raw));
+            Assert.Contains("without DIR_INDEX", error.Message);
         }
         else
         {

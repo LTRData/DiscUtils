@@ -338,11 +338,6 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     {
         if ((Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0)
         {
-            if (Context.SuperBlock.HasMetadataChecksum)
-            {
-                throw new IOException($"Invalid ext directory index flag in inode {InodeNumber} without DIR_INDEX");
-            }
-
             return false;
         }
 

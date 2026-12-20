@@ -103,6 +103,7 @@ public class GroupDescriptorChecksumTest
                 : SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, header.AsSpan(0x68, 16));
             var root = new byte[128];
             BinaryPrimitives.WriteUInt16LittleEndian(root, 0x41ed);
+            BinaryPrimitives.WriteUInt16LittleEndian(root.AsSpan(26), 2);
             InodeChecksumTest.UpdateChecksum(root, 2, seed);
             var descriptorBlocks = (descriptors.Length + BlockSize - 1) / BlockSize;
             image.Position = (descriptorBlocks + 4L) * BlockSize + root.Length;
