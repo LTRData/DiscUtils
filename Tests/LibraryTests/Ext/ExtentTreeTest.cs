@@ -1,7 +1,9 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Ext;
 #if NETCOREAPP
@@ -573,13 +575,248 @@ public class ExtentTreeTest
     [InlineData(2, 65535)]
     [InlineData(4, 0)]
     [InlineData(4, 5)] // excessive capacity, even with one live entry
-    [InlineData(6, 6)]
-    [InlineData(6, 65535)]
     public void RejectsInvalidRootHeader(int field, int value)
     {
         var image = CreateImage();
         Write16(image, Root + field, value);
         RejectRoot(image);
+    }
+
+    [Theory]
+    [InlineData(6, Block)]
+    [InlineData(32, Block)]
+    [InlineData(6, 0)]
+    public async Task UnsupportedDepthPreservesMetadataButRefusesMapping(int depth, int size)
+    {
+        var image = Tree(1);
+        Write16(image, Root + 6, depth);
+        Write32(image, Inode + 4, size);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(size, fs.GetFileLength("tree"));
+        Assert.Equal(11, fs.GetUnixFileInfo("tree").Inode);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc };
+        Assert.Equal(0, file.Read(bytes, 0, 0));
+        file.Position = size;
+        Assert.Equal(0, await file.ReadAsync(bytes, 0, 1));
+        if (size != 0)
+        {
+            file.Position = 0;
+            Assert.Equal("Invalid extent tree depth", Assert.Throws<IOException>(() => file.ReadByte()).Message);
+            await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1));
+            Assert.Equal(0, file.Position);
+        }
+
+        Assert.Equal(0xcc, bytes[0]);
+        using var clusters = fs.PathToClusters("tree").GetEnumerator();
+        using var extents = fs.PathToExtents("tree").GetEnumerator();
+        Assert.Throws<IOException>(() => clusters.MoveNext());
+        Assert.Throws<IOException>(() => extents.MoveNext());
+        Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree"));
+        Assert.DoesNotContain(Child, raw.Visited);
+        Assert.Equal(1, fs.GetFileLength("ok"));
+    }
+
+    [Theory]
+    [InlineData(33, Child)]
+    [InlineData(65535, Child)]
+    [InlineData(6, Blocks)]
+    public void DeepRootStillRequiresValidHeaderAndPointers(int depth, int address)
+    {
+        var image = Tree(1);
+        Write16(image, Root + 6, depth);
+        Index(image, Root + 12, 0, address);
+        RejectRoot(image);
+    }
+
+    [Theory]
+    [InlineData(0, uint.MaxValue, 0x8001, Data, 0)]
+    [InlineData(Block, uint.MaxValue - 1, 2, Data, 0)]
+    [InlineData(Block, 1u, 1, Data, 1)]
+    [InlineData(Block, 2u, 0x8002, Blocks - 1, 0)]
+    [InlineData(1, 1u, 1, 1, 0)]
+    public void ResidentLeafChecksUnclippedRangesAtInodeLoad(int size, uint logical, int encoded, int physical, int high)
+    {
+        var image = Tree(0);
+        Write32(image, Inode + 4, size);
+        Header(image, Root, 0, 2, 4);
+        Write32(image, Root + 24, logical);
+        Write16(image, Root + 28, encoded);
+        Write16(image, Root + 30, high);
+        Write32(image, Root + 32, physical);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tree"));
+        Assert.Contains(fs.GetFileSystemEntries(""), path => path.EndsWith("tree", StringComparison.Ordinal));
+        Assert.Equal("Invalid allocation extent range", Assert.Throws<IOException>(() => fs.GetUnixFileInfo("tree")).Message);
+        Assert.Throws<IOException>(() => fs.OpenFile("tree", FileMode.Open, FileAccess.Read));
+        Assert.Throws<IOException>(() => fs.GetFileLength("tree"));
+        Assert.DoesNotContain(Data, raw.Visited);
+    }
+
+    [Theory]
+    [InlineData(0, 2)]
+    [InlineData(1, Blocks - 2)]
+    public void LegalPreallocationMayReachBothExclusiveLimits(int size, int physical)
+    {
+        var image = Tree(0);
+        Write32(image, Inode + 4, size);
+        Write32(image, Root + 12, uint.MaxValue - 2);
+        Write16(image, Root + 16, 0x8002);
+        Write32(image, Root + 20, physical);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(new byte[size], fs.ReadAllBytes("tree"));
+        Assert.Empty(fs.PathToClusters("tree"));
+        Assert.Empty(fs.PathToExtents("tree"));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void IncreasingStartsCannotHideLocalOverlap(int depth, bool unwritten)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : Child * Block;
+        Header(image, leaf, 0, 2, depth == 0 ? 4 : Capacity);
+        Write16(image, leaf + 16, unwritten ? 0x8002 : 2);
+        Leaf(image, leaf + 24, 1, Data + 2);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (depth == 0)
+        {
+            Assert.Throws<IOException>(() => fs.GetFileLength("tree"));
+        }
+        else
+        {
+            Assert.Equal(Block, fs.GetFileLength("tree"));
+            Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public async Task InvalidLaterRecordPreventsPublicationFromWholeExternalLeaf(bool checksum, bool damageChecksum, bool overflow)
+    {
+        var image = Tree(1);
+        const int leaf = Child * Block;
+        Header(image, leaf, 0, 2, Capacity);
+        Leaf(image, leaf + 24, 2, overflow ? Data + 1 : Blocks);
+        if (overflow)
+        {
+            Write32(image, leaf + 24, uint.MaxValue);
+        }
+
+        if (checksum)
+        {
+            ProtectExtentTree(image, Block, true, 0x12345678, Child);
+            if (damageChecksum)
+            {
+                image[leaf + 36] ^= 1;
+            }
+        }
+
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.DoesNotContain(Child, raw.Visited);
+        var bytes = new byte[] { 0xcc };
+        var expected = damageChecksum ? "Invalid ext extent block checksum" : "Invalid allocation extent range";
+#if NETCOREAPP
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            file.ReadAsync(bytes.AsMemory(), new CancellationToken(true)).AsTask());
+        Assert.DoesNotContain(Child, raw.Visited);
+        Assert.Throws<IOException>(() => file.Read(bytes.AsSpan()));
+        await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
+#endif
+        Assert.Equal(expected, Assert.Throws<IOException>(() => file.Read(bytes, 0, 1)).Message);
+        Assert.Equal(expected, (await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1))).Message);
+        Assert.Equal(0xcc, bytes[0]);
+        Assert.Equal(0, file.Position);
+        Assert.Throws<IOException>(() => fs.PathToClusters("tree").First());
+        Assert.Throws<IOException>(() => fs.PathToExtents("tree").First());
+        Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree"));
+        Assert.Contains(Child, raw.Visited);
+        Assert.DoesNotContain(Data, raw.Visited);
+        Assert.Equal(new byte[] { 0x55 }, fs.ReadAllBytes("ok"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidExternalLeafCannotSupplySyntheticZeroes(bool unwritten)
+    {
+        var image = Tree(1);
+        const int leaf = Child * Block;
+        Write32(image, Inode + 4, 2 * Block);
+        Header(image, leaf, 0, 2, Capacity);
+        Leaf(image, leaf + 24, 2, Blocks);
+        if (unwritten)
+        {
+            Write16(image, leaf + 16, 0x8002);
+        }
+
+        // Block one is a gap or unwritten. The invalid record starts exactly at EOF.
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc };
+        file.Position = Block;
+        Assert.Throws<IOException>(() => file.Read(bytes, 0, 1));
+        await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1));
+        Assert.Equal(Block, file.Position);
+        Assert.Equal(0xcc, bytes[0]);
+        Assert.DoesNotContain(Data + 1, raw.Visited);
+    }
+
+    [Fact]
+    public void InvalidExternalLeafCannotPublishDirectoryEntries()
+    {
+        var image = CreateImage();
+        const int directory = Table + 256;
+        const int leaf = Child * Block;
+        Write32(image, directory + 32, 0x80000);
+        Header(image, directory + 40, 1, 1, 4);
+        Index(image, directory + 52, 0, Child);
+        Header(image, leaf, 0, 2, Capacity);
+        Leaf(image, leaf + 12, 0, DirectoryBlock);
+        Leaf(image, leaf + 24, 1, Blocks);
+        using var raw = new TracedImage(image);
+        using (var fs = new ExtFileSystem(raw))
+        {
+            Assert.DoesNotContain(Child, raw.Visited);
+            Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+            Assert.Throws<IOException>(() => fs.GetFileLength("tree"));
+            Assert.Contains(Child, raw.Visited);
+            Assert.DoesNotContain(DirectoryBlock, raw.Visited);
+        }
+
+        // A valid off-EOF allocation allows the same directory block on a fresh mount.
+        Write32(image, leaf + 32, Blocks - 1);
+        using var reopened = new ExtFileSystem(raw);
+        Assert.Equal(Block, reopened.GetFileLength("tree"));
+        Assert.Contains(DirectoryBlock, raw.Visited);
+    }
+
+    /// <summary>Record block selections on the raw stream, including seeks before async reads.</summary>
+    private sealed class TracedImage(byte[] image) : MemoryStream(image, writable: false)
+    {
+        internal HashSet<int> Visited { get; } = new();
+
+        public override long Position
+        {
+            get => base.Position;
+            set
+            {
+                Visited.Add((int)(value / Block));
+                base.Position = value;
+            }
+        }
     }
 
     [Fact]
@@ -778,6 +1015,78 @@ public class ExtentTreeTest
         }
 
         RejectAllocation(image);
+    }
+
+    [Theory]
+    [InlineData(1, 1, 19)]
+    [InlineData(2, 1, 19)]
+    [InlineData(1, 2, 19)]
+    [InlineData(2, 2, 20)]
+    [InlineData(2, 0x8002, 19)]
+    public async Task InheritedBoundaryProtectsOnlyTheCrossingRun(int depth, int encoded, int rightData)
+    {
+        // The left branch maps 0, skips 1, then claims block 2 and possibly 3.
+        // Only the root supplies the limit, even with an intermediate index.
+        var image = Tree(depth);
+        Write32(image, Inode + 4, 4 * Block);
+        Header(image, Root, depth, 2, 4);
+        var left = (Child + depth - 1) * Block;
+        Header(image, left, 0, 2, Capacity);
+        Leaf(image, left + 24, 2, 18);
+        Write16(image, left + 28, encoded);
+        var right = Child + depth;
+        Index(image, Root + 24, 3, right);
+        if (depth == 2)
+        {
+            Header(image, right * Block, 1, 1, Capacity);
+            Index(image, (right * Block) + 12, 3, right + 1);
+            right++;
+        }
+
+        Header(image, right * Block, 0, 1, Capacity);
+        Leaf(image, (right * Block) + 12, 3, rightData);
+        image[(Data + 1) * Block - 1] = 0x44;
+        image[18 * Block] = 0x66;
+        image[rightData * Block] = 0x77;
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 3 * Block, 1, [0x77]);
+        Assert.DoesNotContain(Child, raw.Visited);
+        raw.Visited.Clear();
+        await CheckReads(fs, Block - 1, 2, [0x44, 0]);
+        Assert.Equal(Data, fs.PathToClusters("tree").First().Offset);
+        Assert.DoesNotContain(Child + depth, raw.Visited);
+        if (encoded == 1)
+        {
+            await CheckReads(fs, 2 * Block, 1, [0x66]);
+            Assert.Equal(3, fs.GetAllocatedClustersCount("tree"));
+            return;
+        }
+
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        file.Position = Block - 1;
+        var bytes = Enumerable.Repeat((byte)0xcc, Block + 2).ToArray();
+        var expected = (byte[])bytes.Clone();
+        expected[0] = 0x44;
+        Assert.Throws<IOException>(() => file.Read(bytes, 0, bytes.Length));
+        Assert.Equal(expected, bytes);
+        Assert.Equal(Block - 1, file.Position);
+        file.Position = 2 * Block;
+        await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 1, 1));
+        Assert.Equal(expected, bytes);
+        Assert.Equal(2 * Block, file.Position);
+        using var clusters = fs.PathToClusters("tree").GetEnumerator();
+        using var extents = fs.PathToExtents("tree").GetEnumerator();
+        Assert.True(clusters.MoveNext());
+        Assert.True(extents.MoveNext());
+        Assert.Equal(Data, clusters.Current.Offset);
+        Assert.Equal(Data * Block, extents.Current.Start);
+        Assert.Throws<IOException>(() => clusters.MoveNext());
+        Assert.Throws<IOException>(() => extents.MoveNext());
+        Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree"));
+        Assert.DoesNotContain(18, raw.Visited);
+        Assert.DoesNotContain(Child + depth, raw.Visited);
+        await CheckReads(fs, 3 * Block, 1, [0x77]);
     }
 
     private static void RejectAllocation(byte[] image)

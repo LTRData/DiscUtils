@@ -39,6 +39,9 @@ internal struct Extent : IByteArraySerializable
 
     public int NumBlocks => IsUnwritten ? _encodedLength - MaxInitializedLength : _encodedLength;
 
+    /// <summary>Exclusive logical end, widened before addition so an invalid run cannot wrap.</summary>
+    public long LogicalEnd => (long)FirstLogicalBlock + NumBlocks;
+
     public ulong FirstPhysicalBlock => FirstPhysicalBlockLow | ((ulong)FirstPhysicalBlockHi << 32);
 
     public int Size => 12;

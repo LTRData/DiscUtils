@@ -29,8 +29,9 @@ namespace DiscUtils.Ext;
 
 internal struct ExtentBlock : IByteArraySerializable
 {
-    // ext4 allows at most five index levels above a leaf, including the inode root.
-    internal const int MaxDepth = 5;
+    // Linux admits a wider depth range for inode metadata than for building a mapping path.
+    private const int MaxRootDepth = 32;
+    internal const int MaxMappingDepth = 5;
     private const int HeaderSize = 12;
     private const int EntrySize = 12;
 
@@ -58,7 +59,8 @@ internal struct ExtentBlock : IByteArraySerializable
             throw new IOException("Invalid extent header magic");
         }
 
-        if (Header.Depth > MaxDepth || (expectedDepth.HasValue && Header.Depth != expectedDepth.Value))
+        var maxDepth = expectedDepth.HasValue ? MaxMappingDepth : MaxRootDepth;
+        if ((Header.Depth > maxDepth) || (expectedDepth.HasValue && (Header.Depth != expectedDepth.Value)))
         {
             throw new IOException("Invalid extent tree depth");
         }
@@ -112,11 +114,30 @@ internal struct ExtentBlock : IByteArraySerializable
         return Size;
     }
 
-    /// <summary>Check all child pointers in a loaded node before following any of them.
-    /// The mounted filesystem may occupy only a prefix of the backing stream.</summary>
-    internal readonly void ValidateIndexes(SuperBlock superBlock, ReadOnlySpan<long> ancestors)
+    /// <summary>Validate the entire resident node before using any entry. Preallocation can extend
+    /// beyond EOF, but every run must fit the logical address space and the mounted filesystem.</summary>
+    internal readonly void ValidateEntries(SuperBlock superBlock, ReadOnlySpan<long> ancestors)
     {
-        if (Index == null)
+        if (Extents is not null)
+        {
+            var previousEnd = 0L;
+            foreach (var extent in Extents)
+            {
+                if ((extent.FirstLogicalBlock < previousEnd) || (extent.LogicalEnd > uint.MaxValue)
+                    || (extent.FirstPhysicalBlock <= superBlock.FirstDataBlock)
+                    || ((extent.FirstPhysicalBlock + (ulong)extent.NumBlocks) > superBlock.TotalBlocks))
+                {
+                    throw new IOException("Invalid allocation extent range");
+                }
+
+                previousEnd = extent.LogicalEnd;
+            }
+
+            return;
+        }
+
+        // Inodes without an extent tree leave both arrays unset.
+        if (Index is null)
         {
             return;
         }

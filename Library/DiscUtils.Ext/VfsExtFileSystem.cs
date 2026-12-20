@@ -589,7 +589,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             throw new IOException($"Invalid ext type for inode {inodeNum}");
         }
 
-        inode.Extents.ValidateIndexes(superBlock, ReadOnlySpan<long>.Empty);
+        inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty);
         return inode;
     }
 

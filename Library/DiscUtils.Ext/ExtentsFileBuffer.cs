@@ -110,7 +110,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 logical = extent.FirstLogicalBlock;
             }
 
-            var end = Math.Min(blocks, (long)extent.FirstLogicalBlock + extent.NumBlocks);
+            var end = Math.Min(blocks, extent.LogicalEnd);
             if (extent.IsUnwritten)
             {
                 yield return (LogicalBlockState.Unwritten, end - logical);
@@ -136,6 +136,11 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     private IEnumerable<Extent> EnumerateExtents(long first, long blocks)
     {
         var root = _inode.Extents;
+        if (root.Header.Depth > ExtentBlock.MaxMappingDepth)
+        {
+            throw new IOException("Invalid extent tree depth");
+        }
+
         return EnumerateExtents(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0);
     }
 
@@ -180,23 +185,21 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             throw new IOException("Empty indexed extent leaf");
         }
 
-        for (var i = 0; i < node.Extents.Length; i++)
+        foreach (var extent in node.Extents)
         {
-            var extent = node.Extents[i];
             if (extent.FirstLogicalBlock >= blocks)
             {
                 yield break;
             }
 
-            var end = i + 1 < node.Extents.Length ? Math.Min(limit, node.Extents[i + 1].FirstLogicalBlock) : limit;
-            if ((long)extent.FirstLogicalBlock + extent.NumBlocks > end ||
-                extent.FirstPhysicalBlock <= _context.SuperBlock.FirstDataBlock ||
-                extent.FirstPhysicalBlock + (ulong)extent.NumBlocks > _context.SuperBlock.TotalBlocks)
+            // Local ranges are valid. Check the inherited boundary only when the walk
+            // reaches this run, before exposing even a clipped part of it.
+            if (extent.LogicalEnd > limit)
             {
                 throw new IOException("Invalid allocation extent range");
             }
 
-            if ((long)extent.FirstLogicalBlock + extent.NumBlocks > first)
+            if (extent.LogicalEnd > first)
             {
                 yield return extent;
             }
@@ -318,7 +321,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     {
         var blockSize = _context.SuperBlock.BlockSize;
 
-        // ValidateIndexes bounded the 48-bit address by TotalBlocks, which fits the mounted stream.
+        // ValidateEntries bounded the 48-bit address by TotalBlocks, which fits the mounted stream.
         _context.RawStream.Position = checked(idxEntry.LeafPhysicalBlock * blockSize);
 
         byte[] allocated = null;
@@ -334,7 +337,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             var subBlock = new ExtentBlock();
             uint? checksumSeed = _context.SuperBlock.HasMetadataChecksum ? _inode.ChecksumSeed : null;
             subBlock.ReadFrom(buffer, expectedDepth, idxEntry.FirstLogicalBlock, checksumSeed);
-            subBlock.ValidateIndexes(_context.SuperBlock, path);
+            subBlock.ValidateEntries(_context.SuperBlock, path);
 
             return subBlock;
         }
