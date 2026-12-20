@@ -132,6 +132,48 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="IOException">The bitmap or its requested reserved inode allocation is invalid.</exception>
     public bool IsInodeAllocated(long inodeNumber) => GetRealFileSystem<VfsExtFileSystem>().IsInodeAllocated(inodeNumber);
 
+    /// <summary>Lists immediate stored names after validating the complete directory, without loading child inodes.</summary>
+    /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
+    /// <returns>A repeatable listing in directory order, excluding dot and dot-dot.</returns>
+    /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
+    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// <exception cref="ArgumentNullException">The list is null.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="DirectoryNotFoundException">The directory or an ancestor is missing or is not a directory.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
+    /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
+    public IEnumerable<ExtDirectoryEntry> GetRawDirectoryEntries(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().GetRawDirectoryEntries(components);
+
+    /// <summary>Reads inode metadata using exact stored filename bytes.</summary>
+    /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
+    /// <returns>A detached metadata snapshot.</returns>
+    /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
+    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// <exception cref="ArgumentNullException">The list is null.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
+    /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
+    public ExtFileMetadata GetRawFileInfo(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfo(components);
+
+    /// <summary>Opens a regular file for reading using exact stored filename bytes.</summary>
+    /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
+    /// <returns>An independent stream. Dispose it before disposing the filesystem.</returns>
+    /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
+    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// <exception cref="ArgumentNullException">The list is null.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="UnauthorizedAccessException">The path denotes a directory.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link or opening a special file.</exception>
+    /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
+    public SparseStream OpenRawFile(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().OpenRawFile(components);
+
     internal static bool Detect(Stream stream)
     {
         if (stream.Length < 2048)

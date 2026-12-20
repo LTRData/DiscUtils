@@ -637,6 +637,9 @@ public class HtreeTest
         Assert.True(fs.FileExists("b"));
         Assert.DoesNotContain(2, raw.Blocks);
         Assert.Throws<IOException>(() => fs.GetUnixFileInfo("c"));
+        Assert.Throws<IOException>(() => fs.GetRawDirectoryEntries([]).First());
+        Assert.Equal(11, fs.GetRawFileInfo(["b"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Throws<IOException>(() => fs.GetRawFileInfo(["c"u8.ToArray()]));
         Assert.Throws<IOException>(() => fs.GetFiles("").First());
         Assert.False(fs.Exists("missing"));
         Assert.True(fs.Exists("b"));
@@ -708,6 +711,9 @@ public class HtreeTest
         Assert.False(fs.Exists(display + "x"));
         Assert.True(fs.Exists(display));
         Assert.False(fs.Exists(new string('x', 256)));
+        using var exact = new MemoryStream(image, writable: false);
+        using var byteFs = new ExtFileSystem(exact);
+        Assert.Equal(11, byteFs.GetRawFileInfo([Enumerable.Repeat((byte)0xfe, 255).ToArray()]).UnixInfo.Inode);
         Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
     }
 
@@ -904,6 +910,11 @@ public class HtreeTest
         Assert.Throws<IOException>(() => fs.Exists("a_b"));
         Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
         Assert.Throws<IOException>(() => fs.GetUnixFileInfo("a_b"));
+        // a:b is physically in leaf 1 but hashes to leaf 2. A display match cannot rescue it.
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo(["a:b"u8.ToArray()]));
+        Assert.Contains(fs.GetRawDirectoryEntries([]), entry => entry.GetNameBytes().SequenceEqual("a:b"u8.ToArray()));
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo(["a:b"u8.ToArray()]));
+        Assert.Throws<IOException>(() => fs.Exists("a_b"));
     }
 
     [Theory]
@@ -927,6 +938,38 @@ public class HtreeTest
         Assert.Equal(new[] { 0, expected }, raw.Blocks);
         Assert.Equal(2, fs.GetFiles("").Count());
         Assert.True(fs.FileExists("b"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RawIndexedAliasesCannotAuthorizeAnUnreachableChild(bool warm)
+    {
+        var image = Image();
+        Name(image, 1, "a"u8, 12);
+        Name(image, 2, "c"u8, 12);
+        var child = image.AsSpan((5 * Block) + (11 * 128), 128);
+        Put32(child, 4, Block);
+        Put32(child, 40, First + 3);
+        InodeChecksumTest.UpdateChecksum(child, 12, Seed);
+        Name(image, 3, "x"u8);
+        DirectoryChecksumTest.Protect(Data(image, 3), Seed, 12, 0);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (warm)
+        {
+            Assert.Single(fs.GetFiles("c"));
+            Assert.Single(fs.GetRawDirectoryEntries(["c"u8.ToArray()]));
+        }
+
+        raw.Blocks.Clear();
+        var first = fs.GetRawDirectoryEntries([]).First();
+        Assert.Equal("a"u8.ToArray(), first.GetNameBytes());
+        Assert.Equal(12, first.Inode);
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetRawDirectoryEntries([first.GetNameBytes()]));
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo([first.GetNameBytes()]));
+        Assert.DoesNotContain(3, raw.Blocks);
+        Assert.Equal(11, fs.GetRawFileInfo(["c"u8.ToArray(), "x"u8.ToArray()]).UnixInfo.Inode);
     }
 
     private static byte[] TwoNodes(uint boundary, bool checksum = true)
@@ -962,6 +1005,9 @@ public class HtreeTest
         using var fs = new ExtFileSystem(raw);
         for (var pass = 0; pass < 2; pass++)
         {
+            raw.Blocks.Clear();
+            Assert.Throws<IOException>(() => fs.GetRawFileInfo([Encoding.ASCII.GetBytes(selected)]));
+            Assert.Equal(11, fs.GetRawFileInfo([Encoding.ASCII.GetBytes(unrelated)]).UnixInfo.Inode);
             raw.Blocks.Clear();
             Assert.Contains("decreasing", Assert.Throws<IOException>(() => fs.FileExists(selected)).Message);
             Assert.Equal(new[] { 0, node }, raw.Blocks);
@@ -1062,6 +1108,7 @@ public class HtreeTest
         using var fs = new ExtFileSystem(raw);
         Assert.Throws<IOException>(() => fs.FileExists("b"));
         Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        Assert.Throws<IOException>(() => fs.GetRawFileInfo(["b"u8.ToArray()]));
         Assert.Throws<IOException>(() => fs.FileExists("b"));
     }
 
@@ -1104,6 +1151,12 @@ public class HtreeTest
         var encoding = Encoding.GetEncoding(28591);
         using var raw = new TraceStream(image, Block);
         using var fs = new ExtFileSystem(raw, new DiscUtils.FileSystemParameters { FileNameEncoding = encoding });
+        using var exact = new TraceStream(image, Block);
+        using var byteFs = new ExtFileSystem(exact);
+        Assert.Equal(11, byteFs.GetRawFileInfo([bytes]).UnixInfo.Inode);
+        Assert.Equal(new[] { 0, 2 }, exact.Blocks);
+        Assert.Contains(byteFs.GetRawDirectoryEntries([]), entry => entry.GetNameBytes().SequenceEqual(bytes));
+        Assert.Equal(11, byteFs.GetRawFileInfo([bytes]).UnixInfo.Inode);
         var name = encoding.GetString(bytes);
         Assert.True(fs.FileExists(name));
         Assert.Contains(name, fs.GetFiles("").Select(Path.GetFileName));
@@ -1162,6 +1215,8 @@ public class HtreeTest
         using var fs = new ExtFileSystem(raw);
         Assert.False(fs.Exists("a_b"));
         Assert.Contains("a_b", fs.GetFiles("").Select(Path.GetFileName));
+        Assert.Contains(fs.GetRawDirectoryEntries([]), entry => entry.GetNameBytes().SequenceEqual("a:b"u8.ToArray()));
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo(["a:b"u8.ToArray()]));
         Assert.False(fs.Exists("a_b"));
         Assert.True(fs.FileExists("b"));
     }
@@ -1177,6 +1232,9 @@ public class HtreeTest
         Assert.False(fs.Exists("b"));
         Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
         Assert.Throws<FileNotFoundException>(() => fs.OpenFile("b", FileMode.Open, FileAccess.Read));
+        raw.Blocks.Clear();
+        Assert.Throws<FileNotFoundException>(() => fs.OpenRawFile(["b"u8.ToArray()]));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
         raw.Blocks.Clear();
         Assert.True(fs.FileExists("c"));
         Assert.True(fs.FileExists("c"));

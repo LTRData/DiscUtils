@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using DiscUtils;
+using DiscUtils.Ext;
+using static LibraryTests.Corpus.CorpusNames;
 using LibraryTests.Dataset;
 using Row = System.Collections.Generic.Dictionary<string, object?>;
 
@@ -14,34 +16,15 @@ namespace LibraryTests.Corpus;
 /// Only a complete listing on both sides can establish absence. Never descend into an unexpected
 /// or unresolved subtree.</summary>
 internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture,
-    HashSet<string> ambiguousReferencePaths, CorpusLimits limits)
+    CorpusNames names, CorpusLimits limits)
 {
     private const int MaxDepth = 64;
-    private readonly Dictionary<string, HashSet<string>> _listings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DirectoryListing> _listings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _directories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
     private readonly HashSet<string> _ambiguousReaderPaths = new(StringComparer.Ordinal);
 
     private static object? Get(Row? row, string key) => row != null && row.TryGetValue(key, out var value) ? value : null;
-
-    // A later reference record can make an earlier path ambiguous, even after
-    // intervening descendants. Discover repeated paths before comparing any entries.
-    internal static HashSet<string> FindAmbiguousPaths(TextReader reader)
-    {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
-        while (reader.ReadLine() is { } line)
-        {
-            var entry = (Row)MiniJson.Parse(line)!;
-            var path = DatasetManifest.Str(entry, "path") ?? throw new InvalidDataException("Missing path");
-            if (!seen.Add(path))
-            {
-                ambiguous.Add(path);
-            }
-        }
-
-        return ambiguous;
-    }
 
     internal void Walk(TextReader reader, string? label, bool mounted)
     {
@@ -67,13 +50,22 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
             report.Entries++;
             var errors = Get(entry, "errors") as Row;
-            Account(entry, path, type, errors);
-            var ambiguousReference = ambiguousReferencePaths.Contains(path);
-            if (!_seen.Add(path) && !ambiguousReference)
+            var parent = Parent(path);
+            var repeated = names.Repeated(path);
+            if (!_seen.Add(path) && !repeated)
             {
                 throw new InvalidDataException($"Reference path changed during comparison: {path}");
             }
 
+            if (!_seen.Contains(parent))
+            {
+                throw new InvalidDataException($"Missing or out-of-order parent for {path}");
+            }
+
+            _listings.TryGetValue(parent, out var listing);
+            var raw = listing?.Components != null;
+            Account(entry, path, type, errors, raw);
+            var ambiguousReference = repeated && !(raw && names.HasUniqueIdentity(path, entry));
             if (ambiguousReference)
             {
                 var rawName = DatasetManifest.Str(entry, "name_raw");
@@ -87,19 +79,15 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 report.Note("unobserved", path, "ambiguous reference path");
             }
 
-            var parent = Parent(path);
-            if (!_seen.Contains(parent))
-            {
-                throw new InvalidDataException($"Missing or out-of-order parent for {path}");
-            }
-
-            if (!mounted || (path != "/" && !_listings.ContainsKey(parent)))
+            if (!mounted || (path != "/" && listing == null))
             {
                 report.Blocked++;
                 report.Note("blocked", path, mounted ? parent : "mount");
                 continue;
             }
 
+            var component = raw ? Component(path, entry) : null;
+            var key = component == null ? path : Hex(component);
             var ambiguousReader = _ambiguousReaderPaths.Contains(path);
             if (ambiguousReference || ambiguousReader)
             {
@@ -108,19 +96,36 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                     report.Note("unobserved", path, "ambiguous reader path");
                 }
 
-                // Account for the listed spelling without assigning it to an
-                // object or asserting the multiplicity of a path.
-                if (path != "/")
-                {
-                    _listings[parent].Remove(path);
-                }
-
+                listing?.Names.Remove(key);
                 continue;
             }
 
-            if (path == "/" || report.CompareAttempt("presence", path, _listings[parent].Remove(path), type, "missing"))
+            var detailText = raw ? $"{type}, bytes {key}" : type;
+            if (path == "/" || report.CompareAttempt("presence", path, listing?.Names.Remove(key) == true, detailText, "missing"))
             {
-                Check(entry, path, type, errors);
+                if (component != null && listing?.Components is { } ancestors && listing.Stored != null)
+                {
+                    var stored = listing.Stored[key];
+                    var inode = stored.Inode;
+                    report.Note("stored-name", path, $"bytes {key}, inode {inode}");
+                    if (Get(entry, "name_raw") is string hex)
+                    {
+                        report.CompareAttempt("name_raw", path, hex == Hex(stored.GetNameBytes()), $"bytes {key}");
+                    }
+
+                    if (Number(Get(entry, "object")) is { } expected && inode != expected)
+                    {
+                        report.Fail("inode", path, $"bytes {key}, listed {inode}, view {expected}");
+                    }
+                    else
+                    {
+                        Check(entry, path, type, errors, [.. ancestors, component], inode);
+                    }
+                }
+                else
+                {
+                    Check(entry, path, type, errors);
+                }
             }
 
             report.FinishEntry(path);
@@ -131,18 +136,23 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             report.Fail("view", "/", "Listed volume has no root");
         }
 
-        foreach (var listing in _listings.Values)
+        foreach (var pair in _listings)
         {
-            foreach (var extra in listing)
+            foreach (var extra in pair.Value.Names)
             {
-                report.Fail("extra", extra, "listed by reader only");
+                if (pair.Value.Components != null)
+                {
+                    report.Fail("extra", pair.Key, $"listed by reader only, bytes {extra}");
+                }
+                else
+                {
+                    report.Fail("extra", extra, "listed by reader only");
+                }
             }
         }
     }
 
-    private static string Parent(string path) => path.Substring(0, Math.Max(1, path.LastIndexOf('/')));
-
-    private void Account(Row entry, string path, string type, Row? errors)
+    private void Account(Row entry, string path, string type, Row? errors, bool raw)
     {
         void Available(string key, string? field = null, bool unsupported = false)
         {
@@ -164,7 +174,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         Available("ctime", unsupported: true);
         Available("target", unsupported: true);
         Available("xattrs", unsupported: true);
-        Available("name_raw", unsupported: true);
+        Available("name_raw", unsupported: !raw);
         if (type == "file")
         {
             Available("size", "length");
@@ -202,10 +212,10 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
-    private void Check(Row entry, string path, string type, Row? errors)
+    private void Check(Row entry, string path, string type, Row? errors, byte[][]? components = null, long? listedInode = null)
     {
         // The public Unix lookup resolves the final link. Its referent cannot establish lstat metadata.
-        if (type == "symlink" || Get(entry, "name_raw") != null || path.IndexOf('\\') >= 0)
+        if (type == "symlink" || (components == null && (Get(entry, "name_raw") != null || path.IndexOf('\\') >= 0)))
         {
             report.Note("unobserved", path, type == "symlink" ? "no lstat" : "raw name");
             return;
@@ -217,26 +227,40 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             return;
         }
 
-        var name = path.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+        var name = components == null ? path.TrimStart('/').Replace('/', Path.DirectorySeparatorChar) : string.Empty;
         var lstat = Get(errors, "lstat") as string;
         var readdir = Get(errors, "readdir") as string;
-        var found = session.Run(path, "lstat", f => Lookup(f, name), out var result, lstat);
-        if (readdir != null) { List(path, name, readdir); }
+        var found = session.Run(path, "lstat", f => Lookup(f, name, components), out var result, lstat);
+        if (readdir != null && !names.Repeated(path))
+        {
+            List(path, name, readdir, components);
+        }
+
         if (!found || !report.Compare("type", path, result.Type == type, $"{result.Type}, view says {type}"))
         {
             return;
         }
 
-        if (result.Info != null) { Metadata(path, entry, result.Info); }
-        Time(path, entry, "mtime", f => f.GetLastWriteTimeUtc(name));
-        Time(path, entry, "atime", f => f.GetLastAccessTimeUtc(name));
-        Time(path, entry, "btime", f => f.GetCreationTimeUtc(name));
+        if (listedInode.HasValue && result.Info?.Inode != listedInode)
+        {
+            report.Fail("inode", path, $"listed {listedInode}, resolved {result.Info?.Inode}");
+            return;
+        }
+
+        if (result.Info != null)
+        {
+            Metadata(path, entry, result.Info);
+        }
+
+        Time(path, entry, "mtime", f => components == null ? f.GetLastWriteTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).LastWriteTimeUtc);
+        Time(path, entry, "atime", f => components == null ? f.GetLastAccessTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).LastAccessTimeUtc);
+        Time(path, entry, "btime", f => components == null ? f.GetCreationTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).CreationTimeUtc);
 
         if (type == "file")
         {
-            FileData(path, name, entry, errors);
+            FileData(path, name, entry, errors, components);
         }
-        else if (type == "dir" && readdir == null)
+        else if (type == "dir" && readdir == null && !names.Repeated(path))
         {
             if (result.Info is { Inode: > 0 } info)
             {
@@ -253,20 +277,45 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 _directories.Add(path, info.Inode);
             }
 
-            List(path, name, null);
+            List(path, name, null, components);
         }
     }
 
     private sealed class DirectoryListing
     {
+        internal byte[][]? Components { get; init; }
+        internal Dictionary<string, ExtDirectoryEntry>? Stored { get; init; }
         internal HashSet<string> Names { get; } = new(StringComparer.Ordinal);
         internal List<(string Kind, string Path, string Detail)> Issues { get; } = [];
     }
 
     // Consume the enumerable into the comparison set directly. Nothing from a
     // partial listing, including duplicate/invalid-name diagnostics, is published.
-    private DirectoryListing? ReadListing(DiscFileSystem fs, string path, string name)
+    private DirectoryListing? ReadListing(DiscFileSystem fs, string path, string name, byte[][]? components)
     {
+        if (fs is ExtFileSystem ext && (components != null || names.NeedsBytes(path)))
+        {
+            var directory = components ?? DirectoryPath(path);
+            var raw = new DirectoryListing { Components = directory, Stored = new(StringComparer.Ordinal) };
+            foreach (var entry in ext.GetRawDirectoryEntries(directory))
+            {
+                if (raw.Names.Count == limits.DirectoryEntries)
+                {
+                    return null;
+                }
+
+                var key = Hex(entry.GetNameBytes());
+                if (!raw.Names.Add(key))
+                {
+                    throw new IOException($"Duplicate stored name {key}");
+                }
+
+                raw.Stored.Add(key, entry);
+            }
+
+            return raw;
+        }
+
         var listing = new DirectoryListing();
         var count = 0;
         foreach (var item in fs.GetFileSystemEntries(name))
@@ -292,9 +341,9 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         return listing;
     }
 
-    private void List(string path, string name, string? errno)
+    private void List(string path, string name, string? errno, byte[][]? components)
     {
-        if (!session.Run(path, "readdir", f => ReadListing(f, path, name), out var listing, errno,
+        if (!session.Run(path, "readdir", f => ReadListing(f, path, name, components), out var listing, errno,
             TimeSpan.FromSeconds(limits.ListingSeconds), static result => result != null))
         {
             return;
@@ -317,17 +366,17 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             report.Fail(kind, child, detail);
         }
 
-        _listings.Add(path, listing.Names);
+        _listings.Add(path, listing);
     }
 
-    private static (string Type, UnixFileSystemInfo? Info) Lookup(DiscFileSystem fs, string name)
+    private static (string Type, UnixFileSystemInfo? Info) Lookup(DiscFileSystem fs, string name, byte[][]? components)
     {
         if (fs is not IUnixFileSystem unix)
         {
             return ((fs.GetAttributes(name) & FileAttributes.Directory) != 0 ? "dir" : "file", null);
         }
 
-        var info = unix.GetUnixFileInfo(name);
+        var info = components == null ? unix.GetUnixFileInfo(name) : ((ExtFileSystem)fs).GetRawFileInfo(components).UnixInfo;
         return (info.FileType switch
         {
             UnixFileType.Regular => "file",
@@ -391,13 +440,13 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         => Get(errors, "seek") != null ||
            Get(errors, "FS_IOC_FIEMAP") is string error && error != "OVER_65536_EXTENTS";
 
-    private void FileData(string path, string name, Row entry, Row? errors)
+    private void FileData(string path, string name, Row entry, Row? errors, byte[][]? components)
     {
         var length = Number(Get(entry, "size"));
         var sameLength = false;
         if (length.HasValue)
         {
-            sameLength = session.Run(path, "length", f => f.GetFileLength(name), out var actual)
+            sameLength = session.Run(path, "length", f => components == null ? f.GetFileLength(name) : ((ExtFileSystem)f).GetRawFileInfo(components).Length, out var actual)
                 && report.Compare("length", path, actual == length, $"{actual}, view says {length}");
         }
 
@@ -405,7 +454,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             session.Run(path, "open", f =>
             {
-                using var stream = f.OpenFile(name, FileMode.Open, FileAccess.Read);
+                using var stream = Open(f, name, components);
                 return true;
             }, out _, open);
             return;
@@ -414,7 +463,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         if (Get(errors, "read") is string read)
         {
             // A failure opening the file cannot satisfy an expected failure during read.
-            if (session.Run(path, "open", f => f.OpenFile(name, FileMode.Open, FileAccess.Read), out var stream))
+            if (session.Run(path, "open", f => Open(f, name, components), out var stream))
             {
                 session.Run(path, "read", _ =>
                 {
@@ -439,10 +488,16 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             {
                 report.Note("unobserved", path, "content: data-range digest unavailable after mapping error");
             }
-            else if (session.Run(path, "content", f => HashDataRanges(f, name, ranges), out var hash))
+            else if (session.Run(path, "content", f => HashDataRanges(f, name, components, ranges), out var hash))
             {
                 report.Compare("content", path, hash == digest, $"SHA-256 {hash}, view says {digest}");
             }
+        }
+
+        if (holes.Count > 0 && components != null)
+        {
+            report.Note("unobserved", path, "raw hole samples require component-aware probes");
+            return;
         }
 
         if (holes.Count > 0)
@@ -521,10 +576,13 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
+    private static Stream Open(DiscFileSystem fs, string name, byte[][]? components)
+        => components == null ? fs.OpenFile(name, FileMode.Open, FileAccess.Read) : ((ExtFileSystem)fs).OpenRawFile(components);
+
     /// <summary>SHA-256 of the recorded data ranges in offset order. Hole bytes are never read.</summary>
-    private static string HashDataRanges(DiscFileSystem fileSystem, string path, IEnumerable<(long Start, long End)> ranges)
+    private static string HashDataRanges(DiscFileSystem fileSystem, string path, byte[][]? components, IEnumerable<(long Start, long End)> ranges)
     {
-        using var stream = fileSystem.OpenFile(path, FileMode.Open, FileAccess.Read);
+        using var stream = Open(fileSystem, path, components);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[64 * 1024];
         foreach (var (start, end) in ranges)

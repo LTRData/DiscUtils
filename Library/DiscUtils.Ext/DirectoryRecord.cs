@@ -45,7 +45,7 @@ internal struct DirectoryRecord : IByteArraySerializable
     // The caller supplies exactly the remainder of one directory block.
     public int ReadFrom(ReadOnlySpan<byte> buffer) => ReadFrom(buffer, false);
 
-    internal int ReadFrom(ReadOnlySpan<byte> buffer, bool fullLinearBlock)
+    internal int ReadFrom(ReadOnlySpan<byte> buffer, bool fullLinearBlock, bool raw = false)
     {
         if (buffer.Length < 12)
         {
@@ -77,7 +77,9 @@ internal struct DirectoryRecord : IByteArraySerializable
                 throw new IOException("Invalid ext directory entry name");
             }
 
-            Name = _nameEncoding.GetString(name).SanitizeFileName();
+            Name = raw
+                ? EncodingUtilities.GetLatin1Encoding().GetString(name)
+                : _nameEncoding.GetString(name).SanitizeFileName();
         }
 
         return Size;

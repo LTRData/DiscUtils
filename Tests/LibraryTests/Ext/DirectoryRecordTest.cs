@@ -699,6 +699,45 @@ public class DirectoryRecordTest
         return image;
     }
 
+    [Fact]
+    public void RawComponentsAreLiteralAndSnapshotTheirAncestry()
+    {
+        var image = TreeImage();
+        Entry(image, Data + 12, 12, 2, "one", 12);
+        Entry(image, Data + 24, 11, 1, @"one\one");
+        Entry(image, 8 * Block, 13, 2, "one");
+        Entry(image, 9 * Block, 11, 1, "file", 12);
+        Entry(image, (9 * Block) + 12, 12, 2, "cycle");
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        byte[][] path = ["one"u8.ToArray(), "one"u8.ToArray()];
+        var children = fs.GetRawDirectoryEntries(path);
+        Assert.Equal(11, fs.GetRawFileInfo(["one\\one"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Equal(13, fs.GetRawFileInfo(path).UnixInfo.Inode);
+        Assert.Equal(11, fs.GetRawFileInfo([.. path, "file"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Contains("cycle", Assert.Throws<IOException>(() => fs.GetRawDirectoryEntries([.. path, "cycle"u8.ToArray()])).Message);
+        path[0][0] = 0;
+        path[1] = [];
+        Assert.Equal(new long[] { 11, 12 }, children.Select(e => e.Inode));
+        Assert.Equal("file"u8.ToArray(), children.First().GetNameBytes());
+    }
+
+    [Fact]
+    public void RawNamesListButNeverTraverseSymbolicLinks()
+    {
+        var image = TreeImage();
+        Link(image, 12, "file");
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("one"));
+        var link = fs.GetRawDirectoryEntries([]).Single(e => e.Inode == 12).GetNameBytes();
+        Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfo([link]));
+        Assert.Throws<NotSupportedException>(() => fs.OpenRawFile([link]));
+        Assert.Throws<NotSupportedException>(() => fs.GetRawDirectoryEntries([link]));
+        Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfo([link, link]));
+        Assert.True(fs.FileExists("one"));
+    }
+
     private static byte[] TreeImage()
     {
         var image = Image(Block);

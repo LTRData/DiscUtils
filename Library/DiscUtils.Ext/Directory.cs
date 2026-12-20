@@ -24,6 +24,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
@@ -35,6 +36,25 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 {
     public Directory(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode) { }
+
+    // The byte view uses reversible ordinal keys. It shares the inode and walker, never
+    // display-name caches or the VFS namespace. Latin-1 maps each byte to its own code unit.
+    private readonly bool raw;
+    private Directory byteView;
+
+    private Directory(Directory source)
+        : this(source.Context, source.InodeNumber, source.Inode)
+    {
+        raw = true;
+    }
+
+    private Directory ByteView => byteView ??= new Directory(this);
+
+    internal IEnumerable<ExtDirectoryEntry> GetRawEntries()
+        => ByteView.AllEntries.Values.Select(static entry => new ExtDirectoryEntry(entry.FileName, entry.Record.Inode));
+
+    internal DirEntry GetRawEntry(byte[] component)
+        => ByteView.Lookup(EncodingUtilities.GetLatin1Encoding().GetString(component), component);
 
     private sealed class Listing
     {
@@ -181,7 +201,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private bool NeedsIdentityCheck(string name)
         => Context.Options.FileNameEncoding != Encoding.UTF8 || name.IndexOf('_') >= 0 || name.IndexOf('\ufffd') >= 0;
 
-    private DirEntry LookupIndexed(string name)
+    private DirEntry LookupIndexed(string name, byte[] bytes)
     {
         if (lastMatch?.FileName == name)
         {
@@ -190,7 +210,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
         // Lossy decoding and sanitization can map several byte strings to a single key.
         // Establish uniqueness over all reached records before trusting such a key.
-        var ambiguous = NeedsIdentityCheck(name);
+        var ambiguous = !raw && NeedsIdentityCheck(name);
         if (ambiguous)
         {
             listing ??= ReadEntries(null);
@@ -206,7 +226,6 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return listing.Entries.TryGetValue(name, out var known) ? known : null;
         }
 
-        byte[] bytes;
         if (ambiguous)
         {
             // A legacy listing may have restarted on a decreasing boundary. Its names
@@ -216,7 +235,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 return null;
             }
         }
-        else
+        else if (!raw)
         {
             if (name.Length > 255 || Encoding.UTF8.GetByteCount(name) > 255)
             {
@@ -464,7 +483,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length, bool fullLinearBlock = false)
     {
         var record = new DirectoryRecord(Context.Options.FileNameEncoding);
-        length = record.ReadFrom(data, fullLinearBlock);
+        length = record.ReadFrom(data, fullLinearBlock, raw);
         if (record.Inode > Context.SuperBlock.InodesCount)
         {
             throw new IOException("Directory entry references an invalid inode");
@@ -484,7 +503,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             if (entry != null)
             {
                 Add(result, entry, recordOffset);
-                if (legacyIndex && NeedsIdentityCheck(entry.FileName))
+                if (legacyIndex && !raw && NeedsIdentityCheck(entry.FileName))
                 {
                     result.OriginalNames ??= new Dictionary<string, byte[]>(StringComparer.Ordinal);
                     result.OriginalNames.Add(entry.FileName, remaining.Slice(8, remaining[6]).ToArray());
@@ -496,8 +515,11 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         }
     }
 
+    private string DiagnosticName(DirEntry entry)
+        => raw ? BitConverter.ToString(EncodingUtilities.GetLatin1Encoding().GetBytes(entry.FileName)) : entry.FileName;
+
     private IOException Duplicate(DirEntry entry, long offset)
-        => new($"Duplicate ext directory name '{entry.FileName}' in inode {InodeNumber} at offset {offset}");
+        => new($"Duplicate ext directory name '{DiagnosticName(entry)}' in inode {InodeNumber} at offset {offset}");
 
     private void Add(Listing result, DirEntry entry, long offset)
     {
@@ -508,7 +530,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         catch (ArgumentException ex) when (result.Entries.TryGetValue(entry.FileName, out var previous))
         {
             throw new IOException(
-                $"Duplicate ext directory name '{entry.FileName}' in inode {InodeNumber} at offset {offset} " +
+                $"Duplicate ext directory name '{DiagnosticName(entry)}' in inode {InodeNumber} at offset {offset} " +
                 $"(inodes {previous.Record.Inode} and {entry.Record.Inode})", ex);
         }
     }
@@ -555,12 +577,14 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     public DirEntry Self => null;
 
-    public DirEntry GetEntryByName(string name)
+    public DirEntry GetEntryByName(string name) => Lookup(name, null);
+
+    private DirEntry Lookup(string name, byte[] bytes)
     {
         if ((Inode.Flags & InodeFlags.IndexedDirectory) != 0
             && (Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) != 0)
         {
-            return LookupIndexed(name);
+            return LookupIndexed(name, bytes);
         }
 
         CheckLookup(name);

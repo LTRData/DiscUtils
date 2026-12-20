@@ -7,7 +7,7 @@ using DiscUtils.Streams;
 
 namespace LibraryTests.Corpus;
 
-/// <summary>Exercise the observer independently of the external corpus and the production Ext reader.</summary>
+/// <summary>Exercise the observer with in-memory controls and synthetic ext images.</summary>
 public class CorpusComparisonTests
 {
     private const string Refused = """{"volume":{"state":"refused"}}""";
@@ -74,6 +74,136 @@ public class CorpusComparisonTests
         Assert.Contains($"result\t/\tdifferences={differences} ", rows);
         Assert.Equal(differences, report.Count);
         return rows;
+    }
+
+    private static CorpusSession.Image RawReader(params byte[][] names)
+    {
+        var stream = new MemoryStream(Ext.RawNameTest.Image(names), writable: false);
+        return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+    }
+
+    [Fact]
+    public void StoredNamesDisambiguateReplacementAndSelectExactContent()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/�","type":"file","name_raw":"ff","object":11,"size":2,"content":{"sha256":"af2b07b1b168c37ee2c44101f232ae23e1d7d8b62e84e8798610ddedbcf63ef8"}}
+            {"path":"/�","type":"file","object":12,"size":2,"content":{"sha256":"df4388d6decb090ca52180602b8c34ac36c9af6db3c878f3462b56ef7afa8e9c"}}
+            {"path":"/�","type":"file","name_raw":"fe","object":13}
+            {"path":"/a\\b","type":"file","object":14}
+            {"path":"/a_b","type":"file","object":15}
+            """, () => RawReader([255], "�"u8.ToArray(), [254], "a\\b"u8.ToArray(), "a_b"u8.ToArray()), 0);
+        Assert.Contains("name_raw available=2 attempted=2 compared=2 matched=2", rows, StringComparison.Ordinal);
+        Assert.Contains("content available=2 attempted=2 compared=2 matched=2", rows, StringComparison.Ordinal);
+        Assert.Contains("bytes 615c62, inode 14", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("duplicate-view", rows, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("f")]
+    [InlineData("FF")]
+    [InlineData("zz")]
+    [InlineData("61")]
+    [InlineData("ff00")]
+    [InlineData("2fff")]
+    public void InvalidRawIdentityCannotPassByDisplay(string hex)
+    {
+        var rows = Compare(Root + "\n" + $$"""
+            {"path":"/�","type":"file","name_raw":"{{hex}}"}
+            """, () => RawReader([255]), 1);
+        Assert.Contains("setup\t/", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("verified\t/�", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WrongBytesWithTheSameDisplayRemainMissingAndExtra()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/�","type":"file","name_raw":"ff"}
+            """, () => RawReader([254]), 2);
+        Assert.Contains("missing\t/�\tfile, bytes ff", rows, StringComparison.Ordinal);
+        Assert.Contains("extra\t/\tlisted by reader only, bytes fe", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("verified\t/�", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RepeatedRawNamesDoNotAuthorizeDescendants()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/�","type":"dir","name_raw":"ff"}
+            {"path":"/�/child","type":"file"}
+            {"path":"/�","type":"dir","name_raw":"ff"}
+            """, () => RawReader([255]), 0);
+        Assert.Contains("duplicate-view\t/�", rows, StringComparison.Ordinal);
+        Assert.Contains("blocked\t/�/child", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("verified\t/�", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DistinctRawDirectoriesWithOneDisplayCannotClaimAChild()
+    {
+        var image = Ext.RawNameTest.Image([255], [254]);
+        for (var i = 10; i <= 11; i++)
+        {
+            image[(4 * 1024) + (i * 128) + 1] = 0x41;
+        }
+
+        var rows = Compare(Root + "\n" + """
+            {"path":"/�","type":"dir","name_raw":"ff"}
+            {"path":"/�/child","type":"file"}
+            {"path":"/�","type":"dir","name_raw":"fe"}
+            """, () => new(new DiscUtils.Ext.ExtFileSystem(new MemoryStream(image, writable: false))), 0);
+        Assert.Contains("blocked\t/�/child", rows, StringComparison.Ordinal);
+        Assert.Contains("name_raw available=2 attempted=2 compared=2 matched=2", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReopenedSessionMustUseTheNewImagesByteNamespace()
+    {
+        using var output = new StringWriter();
+        var report = new CorpusReport(output);
+        var opens = 0;
+        using var session = new CorpusSession(report, () => ++opens == 1 ? RawReader([254]) : RawReader([255]), CorpusLimits.Default);
+        Assert.True(session.Open(false));
+        Assert.False(session.Run("/", "lstat", _ =>
+        {
+            Thread.Sleep(150);
+            return 0;
+        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+        Assert.True(session.Run("/�", "lstat", fs => ((DiscUtils.Ext.ExtFileSystem)fs).GetRawFileInfo([[255]]), out var metadata));
+        Assert.Equal(11, metadata.UnixInfo.Inode);
+        Assert.Equal(2, opens);
+    }
+
+    [Fact]
+    public void ListedIdentityMismatchPreventsMetadataAndContentClaims()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/?","type":"file","object":12,"size":2}
+            """, () => RawReader([63]), 1);
+        Assert.Contains("inode\t/?\tbytes 3f, listed 11, view 12", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("presence,type", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnsupportedReaderCannotClaimRawVerification()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/�","type":"file","name_raw":"ff"}
+            """, () => new(new Reader("�")), 0);
+        Assert.Contains("unsupported\t/\tname_raw", rows, StringComparison.Ordinal);
+        Assert.Contains("name_raw available=1 attempted=0 compared=0 matched=0", rows, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RawListingLimitCannotPublishAPartialResult()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/?","type":"file"}
+            """, () => RawReader([63], [42]), 1, new CorpusLimits(1, 15, 5));
+        Assert.Contains("limit\t/", rows, StringComparison.Ordinal);
+        Assert.Contains("blocked\t/?", rows, StringComparison.Ordinal);
+        Assert.DoesNotContain("extra\t/", rows, StringComparison.Ordinal);
     }
 
     [Fact]

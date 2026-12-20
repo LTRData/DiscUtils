@@ -313,9 +313,10 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
     public override string VolumeLabel => Context.SuperBlock.GetVolumeName(_volumeNameEncoding);
 
-    public UnixFileSystemInfo GetUnixFileInfo(string path)
+    public UnixFileSystemInfo GetUnixFileInfo(string path) => GetUnixInfo(GetFile(path));
+
+    private static UnixFileSystemInfo GetUnixInfo(File file)
     {
-        var file = GetFile(path);
         var inode = file.Inode;
 
         return new UnixFileSystemInfo
@@ -328,6 +329,95 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             LinkCount = inode.LinksCount,
             DeviceId = inode.DeviceId
         };
+    }
+
+    internal IEnumerable<ExtDirectoryEntry> GetRawDirectoryEntries(IReadOnlyList<byte[]> components)
+        => ((Directory)ResolveRaw(components, directoryRequired: true)).GetRawEntries();
+
+    internal ExtFileMetadata GetRawFileInfo(IReadOnlyList<byte[]> components)
+    {
+        var file = ResolveRaw(components, directoryRequired: false);
+        return new ExtFileMetadata(file, GetUnixInfo(file));
+    }
+
+    internal SparseStream OpenRawFile(IReadOnlyList<byte[]> components)
+    {
+        var file = ResolveRaw(components, directoryRequired: false);
+        if (file is Directory)
+        {
+            throw new UnauthorizedAccessException("Cannot open an ext directory as a file");
+        }
+
+        if (file.Inode.FileType != UnixFileType.Regular)
+        {
+            throw new NotSupportedException("Cannot open special ext files");
+        }
+
+        return new BufferStream(file.FileContent, FileAccess.Read);
+    }
+
+    private File ResolveRaw(IReadOnlyList<byte[]> components, bool directoryRequired)
+    {
+        if (components == null)
+        {
+            throw new ArgumentNullException(nameof(components));
+        }
+
+        // Snapshot all components before any lookup, including for enumerable results.
+        var path = new byte[components.Count][];
+        for (var i = 0; i < path.Length; i++)
+        {
+            var name = components[i];
+            if (name == null || name.Length is 0 or > 255)
+            {
+                throw new ArgumentException($"Missing or invalid length for component {i}", nameof(components));
+            }
+
+            var bytes = path[i] = (byte[])name.Clone();
+            if (bytes.AsSpan().IndexOfAny((byte)0, (byte)'/') >= 0
+                || bytes.AsSpan().SequenceEqual("."u8) || bytes.AsSpan().SequenceEqual(".."u8))
+            {
+                throw new ArgumentException($"Invalid ext component {i}", nameof(components));
+            }
+        }
+
+        var directory = RootDirectory;
+        var ancestors = new HashSet<uint> { directory.InodeNumber };
+        for (var i = 0; i < path.Length; i++)
+        {
+            // Always establish reachability before consulting the shared inode cache.
+            var entry = directory.GetRawEntry(path[i]);
+            var needDirectory = directoryRequired || i < path.Length - 1;
+            if (entry == null)
+            {
+                if (needDirectory)
+                {
+                    throw new DirectoryNotFoundException($"Missing ext directory at component {i}");
+                }
+
+                throw new FileNotFoundException($"Missing ext file at component {i}");
+            }
+
+            if (entry.IsSymlink)
+            {
+                throw new NotSupportedException("Raw ext lookup does not follow symbolic links");
+            }
+
+            if (!entry.IsDirectory)
+            {
+                if (needDirectory)
+                {
+                    throw new DirectoryNotFoundException($"Expected an ext directory at component {i}");
+                }
+
+                return GetFile(entry);
+            }
+
+            EnterDirectory(ancestors, entry.Record.Inode);
+            directory = OpenDirectory(entry);
+        }
+
+        return directory;
     }
 
     public IEnumerable<StreamExtent> PathToExtents(string path)

@@ -196,11 +196,14 @@ internal static class CorpusFixture
                 report.Note("resource-budget", "/", limits.Describe());
             }
 
-            // This pass reads only the reference and retains only repeated paths.
-            // Perform it before starting the reader-operation budget.
-            var ambiguousPaths = state == "refused"
-                ? new HashSet<string>(StringComparer.Ordinal)
-                : CorpusComparison.FindAmbiguousPaths(reader);
+            // Discover repeated displays and directories requiring exact byte comparisons
+            // before starting the reader-operation budget.
+            var names = new CorpusNames();
+            if (state != "refused")
+            {
+                names.Scan(reader);
+            }
+
             using var session = new CorpusSession(report, open, limits);
             var mounted = session.Open(state == "refused");
             report.FinishEntry("/");
@@ -220,7 +223,7 @@ internal static class CorpusFixture
                 throw new InvalidDataException("Reference header changed during comparison");
             }
 
-            new CorpusComparison(report, session, extFixture, ambiguousPaths, limits).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
+            new CorpusComparison(report, session, extFixture, names, limits).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
         }
         catch (Exception ex)
         {

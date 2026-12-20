@@ -375,6 +375,40 @@ public class DirectoryChecksumTest
     }
 
     /// <summary>Place c beyond the barrier as a directory containing x or a link to a.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RawDescentRechecksBarrierAfterListingAndAliasAccess(bool listFirst)
+    {
+        var image = TraversalImage(true, false);
+        Map(image, 0, First, 0, First + 1, 0, First + 2, 0);
+        using var raw = new TrackingStream(image);
+        using var fs = new ExtFileSystem(raw);
+        if (!listFirst)
+        {
+            Assert.Equal(12, fs.GetRawFileInfo(["a"u8.ToArray()]).UnixInfo.Inode);
+            Assert.Contains("block 3", Assert.Throws<IOException>(() => fs.GetRawFileInfo(["c"u8.ToArray()])).Message);
+        }
+
+        using (var partial = fs.GetRawDirectoryEntries([]).GetEnumerator())
+        {
+            Assert.True(partial.MoveNext());
+            Assert.True(partial.MoveNext());
+            Assert.Equal("c"u8.ToArray(), partial.Current.GetNameBytes());
+        }
+
+        Assert.Equal(0, raw.ChildBlockReads);
+        var aliases = fs.GetRawDirectoryEntries([]).ToArray();
+        Assert.Equal(aliases[0].Inode, aliases[1].Inode);
+        Assert.Single(fs.GetFiles("a"));
+        Assert.Single(fs.GetRawDirectoryEntries([aliases[0].GetNameBytes()]));
+        var blocked = aliases[1].GetNameBytes();
+        Assert.Contains("block 3", Assert.Throws<IOException>(() => fs.GetRawDirectoryEntries([blocked])).Message);
+        Assert.Throws<IOException>(() => fs.OpenRawFile([blocked, "x"u8.ToArray()]));
+        Assert.Throws<IOException>(() => fs.GetRawFileInfo(["absent"u8.ToArray()]));
+        Assert.Single(fs.GetRawDirectoryEntries(["a"u8.ToArray()]));
+    }
+
     private static byte[] TraversalImage(bool alias, bool symlink)
     {
         var image = Image(directory: true);
@@ -493,6 +527,12 @@ public class DirectoryChecksumTest
 
             Assert.True(fs.FileExists("a"));
             Assert.Contains("block 4", Assert.Throws<IOException>(() => fs.FileExists("absent")).Message);
+            Assert.Equal(11, fs.GetRawFileInfo(["a"u8.ToArray()]).UnixInfo.Inode);
+            Assert.Contains("block 4", Assert.Throws<IOException>(() => fs.GetRawFileInfo(["c"u8.ToArray()])).Message);
+            if (corrupt)
+            {
+                Assert.Contains("checksum", Assert.Throws<IOException>(() => fs.GetRawDirectoryEntries([]).First()).Message);
+            }
         }
     }
 
