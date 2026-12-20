@@ -104,7 +104,7 @@ internal class SuperBlock : IByteArraySerializable
     private uint _userQuotaInode;
     private uint _groupQuotaInode;
     private uint _projectQuotaInode;
-    private uint _orphanFileInode;
+    internal uint OrphanFileInode { get; private set; }
     private byte[] _volumeName = [];
     public ushort WantExtraInodeSize;
     public uint WriteTime;
@@ -115,7 +115,7 @@ internal class SuperBlock : IByteArraySerializable
     /// <summary>Internal files can also occupy ordinary inode numbers on converted volumes.</summary>
     internal bool IsSystemInode(uint number)
         => ((number < FirstInode) && (number != 2)) || number == _userQuotaInode || number == _groupQuotaInode
-            || number == _projectQuotaInode || number == _orphanFileInode;
+            || number == _projectQuotaInode || number == OrphanFileInode;
 
     /// <summary>Check dynamic superblock fields after validating geometry and before reading any group.</summary>
     internal void ValidateStructure(ReadOnlySpan<byte> header)
@@ -357,7 +357,7 @@ internal class SuperBlock : IByteArraySerializable
         _userQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x240..]);
         _groupQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x244..]);
         _projectQuotaInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x26c..]);
-        _orphanFileInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x280..]);
+        OrphanFileInode = EndianUtilities.ToUInt32LittleEndian(buffer[0x280..]);
         HashSeed = new uint[4];
         HashSeed[0] = EndianUtilities.ToUInt32LittleEndian(buffer[236..]);
         HashSeed[1] = EndianUtilities.ToUInt32LittleEndian(buffer[240..]);

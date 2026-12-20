@@ -106,7 +106,21 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         Size = (TotalClusters - overhead) * superblock.BlockSize;
         AvailableSpace = free * superblock.BlockSize;
-        RootDirectory = new Directory(Context, 2, GetInode(2, UnixFileType.Directory));
+        var root = GetInode(2, InodeRole.Root);
+        if ((superblock.CompatibleFeatures & CompatibleFeatures.OrphanFile) != 0)
+        {
+            // Validate stored metadata even when ORPHAN_PRESENT is clear. Neither the
+            // slots nor the legacy s_last_orphan chain are replayed by this reader.
+            var number = superblock.OrphanFileInode;
+            if (number < 2 || number > superblock.InodesCount)
+            {
+                throw new IOException($"Invalid ext orphan inode number {number}");
+            }
+
+            OrphanFile.Validate(Context, GetInode(number, InodeRole.Orphan), number);
+        }
+
+        RootDirectory = new Directory(Context, 2, root);
     }
 
     private static void ValidateGeometry(SuperBlock sb, long length)
@@ -197,7 +211,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             return 0;
         }
 
-        var inode = GetInode(sb.JournalInode, UnixFileType.Regular);
+        var inode = GetInode(sb.JournalInode, InodeRole.Journal);
         if (inode.FileSize <= 0 || inode.FileSize % sb.BlockSize != 0 || inode.FileSize > TotalClusters * sb.BlockSize)
         {
             throw new IOException("Invalid ext internal journal size");
@@ -577,16 +591,25 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return Inode.TypeFromMode(Inode.ReadHeader(data, superBlock, inodeNum).Mode);
     }
 
-    // Only the root and internal journal are opened directly from the superblock.
-    private Inode GetInode(uint inodeNum, UnixFileType? requiredType = null)
+    // Only direct superblock references bypass namespace reservations.
+    private enum InodeRole
+    {
+        Namespace,
+        Root,
+        Journal,
+        Orphan
+    }
+
+    private Inode GetInode(uint inodeNum, InodeRole role = InodeRole.Namespace)
     {
         var superBlock = Context.SuperBlock;
-        Context.RawStream.Position = GetInodeOffset(inodeNum, requiredType.HasValue);
+        Context.RawStream.Position = GetInodeOffset(inodeNum, role != InodeRole.Namespace);
         Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
         Context.RawStream.ReadExactly(inodeData);
 
         var inode = new Inode(inodeData, superBlock, inodeNum);
-        if (requiredType.HasValue && inode.FileType != requiredType.Value)
+        if ((role == InodeRole.Root && inode.FileType != UnixFileType.Directory)
+            || (role == InodeRole.Journal && inode.FileType != UnixFileType.Regular))
         {
             throw new IOException($"Invalid ext type for inode {inodeNum}");
         }

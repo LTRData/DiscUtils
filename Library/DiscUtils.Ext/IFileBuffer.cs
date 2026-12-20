@@ -17,9 +17,10 @@ internal interface IFileBuffer : IBuffer
     /// Walk complete logical filesystem blocks from <paramref name="first"/> to EOF.
     /// Each initialized result fills <paramref name="destination"/> with one block,
     /// valid until the next iteration. Gaps and unwritten allocations report their
-    /// positive length in blocks and leave the destination untouched.
+    /// positive length in blocks and leave the destination untouched. PhysicalBlock
+    /// identifies the first filesystem block of either kind of mapped run and is null for a hole.
     /// </summary>
-    IEnumerable<(LogicalBlockState State, long Count)> ReadLogicalBlocks(long first, Memory<byte> destination);
+    IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination);
 
     IEnumerable<StreamExtent> EnumerateAllocationExtents();
 

@@ -61,5 +61,8 @@ internal enum CompatibleFeatures : uint
     DirectoryIndex = 0x0020,
 
     /// <summary>Backup superblock groups are listed explicitly in the superblock.</summary>
-    SparseSuperblock2 = 0x0200
+    SparseSuperblock2 = 0x0200,
+
+    /// <summary>The superblock identifies a file of orphan inode numbers.</summary>
+    OrphanFile = 0x1000
 }

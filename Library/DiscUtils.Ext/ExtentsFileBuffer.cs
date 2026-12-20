@@ -85,7 +85,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
     }
 
-    public IEnumerable<(LogicalBlockState State, long Count)> ReadLogicalBlocks(long first, Memory<byte> destination)
+    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination)
     {
         var size = GetBlockSize();
         var blocks = _inode.FileSize / size;
@@ -106,30 +106,30 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             if (logical < extent.FirstLogicalBlock)
             {
-                yield return (LogicalBlockState.Unmapped, extent.FirstLogicalBlock - logical);
+                yield return (LogicalBlockState.Unmapped, extent.FirstLogicalBlock - logical, null);
                 logical = extent.FirstLogicalBlock;
             }
 
             var end = Math.Min(blocks, extent.LogicalEnd);
+            var physical = (long)extent.FirstPhysicalBlock + (logical - extent.FirstLogicalBlock);
             if (extent.IsUnwritten)
             {
-                yield return (LogicalBlockState.Unwritten, end - logical);
+                yield return (LogicalBlockState.Unwritten, end - logical, physical);
                 logical = end;
                 continue;
             }
 
-            for (; logical < end; logical++)
+            for (; logical < end; logical++, physical++)
             {
-                var physical = (long)extent.FirstPhysicalBlock + (logical - extent.FirstLogicalBlock);
                 _context.RawStream.Position = checked(physical * size);
                 _context.RawStream.ReadExactly(destination.Span);
-                yield return (LogicalBlockState.Initialized, 1);
+                yield return (LogicalBlockState.Initialized, 1, physical);
             }
         }
 
         if (logical < blocks)
         {
-            yield return (LogicalBlockState.Unmapped, blocks - logical);
+            yield return (LogicalBlockState.Unmapped, blocks - logical, null);
         }
     }
 

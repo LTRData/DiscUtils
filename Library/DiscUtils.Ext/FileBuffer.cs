@@ -96,7 +96,7 @@ internal class FileBuffer : Buffer, IFileBuffer
         throw new IOException("Ext logical block exceeds the legacy block map");
     }
 
-    public IEnumerable<(LogicalBlockState State, long Count)> ReadLogicalBlocks(long first, Memory<byte> destination)
+    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination)
     {
         var size = _context.SuperBlock.BlockSize;
         var blocks = CheckedLength() / size;
@@ -117,13 +117,13 @@ internal class FileBuffer : Buffer, IFileBuffer
             if (offset == 0)
             {
                 count = Math.Min(count, blocks - logical);
-                yield return (LogicalBlockState.Unmapped, count);
+                yield return (LogicalBlockState.Unmapped, count, null);
             }
             else
             {
                 _context.RawStream.Position = offset;
                 _context.RawStream.ReadExactly(destination.Span);
-                yield return (LogicalBlockState.Initialized, 1);
+                yield return (LogicalBlockState.Initialized, 1, offset / size);
             }
 
             logical += count;
