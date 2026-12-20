@@ -352,11 +352,10 @@ public class OrphanFileTest
         Put32(image, Block + 224, 8);
         const int journal = Table + (7 * 256);
         Array.Copy(image, Inode, image, journal, 256);
-        Put32(image, journal + 40, 31);
+        Put32(image, journal + 40, 32);
         image[((Data + 1) * Block) - 8] ^= 1;
-        Reject(image, "Invalid journal magic");
-        BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan(31 * Block), 0xc03b3998);
-        BinaryPrimitives.WriteUInt32BigEndian(image.AsSpan((31 * Block) + 4), 4);
+        Reject(image, "Invalid ext block pointer");
+        Put32(image, journal + 40, 31); // Zero journal contents must not mask required metadata errors.
         Put16(image, Table + 256, 0x81a4);
         Reject(image, "Invalid ext type for inode 2");
         Put16(image, Table + 256, 0x41ed);

@@ -32,6 +32,10 @@ namespace DiscUtils.Ext;
 /// Read-only access to ext file system.
 /// </summary>
 /// <remarks>
+/// The reader exposes the stored filesystem without loading or replaying the journal.
+/// Pending recovery can leave this view stale or inconsistent. Opening checks the internal
+/// journal inode and its first mapping, but does not require readable or valid journal contents.
+/// Successful opening does not establish that recovery is possible.
 /// <see cref="DiscFileSystem.Size"/> excludes filesystem metadata and the internal journal.
 /// <see cref="DiscFileSystem.AvailableSpace"/> includes free blocks reserved for privileged users.
 /// </remarks>

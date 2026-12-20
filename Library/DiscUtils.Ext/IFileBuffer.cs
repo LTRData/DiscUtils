@@ -14,6 +14,12 @@ internal enum LogicalBlockState
 internal interface IFileBuffer : IBuffer
 {
     /// <summary>
+    /// Check whether logical block zero of a nonempty file is mapped and initialized.
+    /// Read only the required mapping metadata, never the block contents.
+    /// </summary>
+    bool HasInitializedFirstBlock();
+
+    /// <summary>
     /// Walk complete logical filesystem blocks from <paramref name="first"/> to EOF.
     /// Each initialized result fills <paramref name="destination"/> with one block,
     /// valid until the next iteration. Gaps and unwritten allocations report their

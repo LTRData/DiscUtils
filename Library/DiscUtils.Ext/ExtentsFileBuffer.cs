@@ -24,6 +24,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
@@ -49,6 +50,9 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     public override bool CanWrite => false;
 
     public override long Capacity => _inode.FileSize;
+
+    public bool HasInitializedFirstBlock()
+        => EnumerateExtents(0, 1).Any(static extent => !extent.IsUnwritten);
 
     private long GetBlockSize()
     {

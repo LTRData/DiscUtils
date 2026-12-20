@@ -97,7 +97,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         var descriptorBlocks = MathUtilities.Ceil(groups * superblock.GroupDescriptorSize, superblock.BlockSize);
         var free = ReadGroups((int)groups, descriptorBlocks);
-        var journalBlocks = ReadJournal();
+        var journalBlocks = GetInternalJournalBlocks();
         var overhead = CalculateOverhead(descriptorBlocks, journalBlocks, free);
         if (overhead > TotalClusters || free > TotalClusters - overhead)
         {
@@ -203,12 +203,17 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return free;
     }
 
-    private long ReadJournal()
+    private long GetInternalJournalBlocks()
     {
         var sb = Context.SuperBlock;
         if ((sb.CompatibleFeatures & CompatibleFeatures.HasJournal) == 0 || sb.JournalInode == 0)
         {
             return 0;
+        }
+
+        if (sb.JournalInode < 2 || sb.JournalInode > sb.InodesCount)
+        {
+            throw new IOException($"Invalid ext journal inode number {sb.JournalInode}");
         }
 
         var inode = GetInode(sb.JournalInode, InodeRole.Journal);
@@ -217,9 +222,12 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             throw new IOException("Invalid ext internal journal size");
         }
 
-        var journal = new JournalSuperBlock();
-        journal.ReadFrom(inode.GetContentBuffer(Context).ReadExactly(0, journal.Size), 0);
-        Context.JournalSuperblock = journal;
+        // Require the first mapping as before, without loading or interpreting JBD2 data.
+        if (inode.GetContentBuffer(Context) is not IFileBuffer file || !file.HasInitializedFirstBlock())
+        {
+            throw new IOException("Invalid ext internal journal mapping");
+        }
+
         // Like Linux with noload, use the complete internal journal inode, including any fast commit area.
         return inode.FileSize / sb.BlockSize;
     }

@@ -22,6 +22,8 @@ dotnet add package LTRData.DiscUtils.Ext
 
 Includes Unix metadata and file-to-cluster/extent mapping. This is a reader, not a journal-replay, repair or formatting tool; support depends on the filesystem features used by the image.
 
+Opening exposes the stored filesystem without loading or replaying the journal, even when recovery is pending. This view may be stale or inconsistent. For an internal journal the reader checks the inode, length and initialized mapping of logical block zero, and accounts for the complete inode length including any fast-commit area. Invalid or unreadable unused journal contents alone no longer prevent opening. A journal file accessible by name still uses ordinary file reads. The reader never opens an external journal device. Successful opening says nothing about journal health or whether recovery or a writable mount would succeed.
+
 `Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
 
 ## Compatibility change

@@ -49,6 +49,9 @@ internal class FileBuffer : Buffer, IFileBuffer
 
     public override long Capacity => _inode.FileSize;
 
+    public bool HasInitializedFirstBlock()
+        => ResolveBlock(0, out _) != 0;
+
     // Legacy maps store 32-bit filesystem block numbers. A zero at any level
     // represents a hole. Validate every other pointer before seeking or publishing it.
     internal static void ValidateBlock(SuperBlock sb, uint block)

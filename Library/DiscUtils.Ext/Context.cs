@@ -35,6 +35,4 @@ internal class Context : VfsContext
     public override Stream RawStream { get; set; }
 
     public SuperBlock SuperBlock { get; set; }
-
-    public JournalSuperBlock JournalSuperblock { get; set; }
 }
