@@ -236,7 +236,9 @@ public class SpaceAccountingTests
     [Theory]
     [InlineData(2, 2, 128)] // One block per cluster
     [InlineData(0, 4, 8192)] // First data block zero, descriptor table in block two
-    [InlineData(0, 20, 8)] // 1 GiB clusters
+    [InlineData(0, 18, 8)] // Linux v7.3 limit of 256 MiB
+    [InlineData(0, 19, 8)]
+    [InlineData(0, 20, 8)] // DiscUtils supports read-only access up to 1 GiB
     public void AcceptsBigAllocRatios(int blockLog, int clusterLog, int clusters)
     {
         var blocks = clusters << (clusterLog - blockLog);
@@ -411,6 +413,7 @@ public class SpaceAccountingTests
         Write32(header, 40, inodesPerGroup);
         Write16(header, 56, 0xEF53);
         Write32(header, 76, 1);
+        Write32(header, 84, 11); // s_first_ino
         Write16(header, 88, 128);
         Write32(header, 336, blocks >> 32);
         return header;

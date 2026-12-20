@@ -345,6 +345,22 @@ public class AllocationBitmapTest
         Assert.False(fs.IsInodeAllocated(17));
     }
 
+    [Fact]
+    public void ReservedPrefixChecksTheRequestedBitEvenInAnUninitializedGroup()
+    {
+        var image = Image(64, MetadataChecksum, false, 0, uninitializedGroup: 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Block + 84), 18);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(Block, Block));
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.IsInodeAllocated(11));
+        Assert.Throws<IOException>(() => fs.IsInodeAllocated(12));
+        Assert.Throws<IOException>(() => fs.IsInodeAllocated(17));
+        Assert.False(fs.IsInodeAllocated(18));
+        Assert.True(fs.IsInodeAllocated(33));
+        Assert.Throws<ArgumentOutOfRangeException>(() => fs.IsInodeAllocated(49));
+    }
+
     private static byte[] Image(int size, int features, bool explicitSeed, uint seed,
         int uninitializedGroup = -1, bool bigalloc = false)
     {
@@ -356,7 +372,6 @@ public class AllocationBitmapTest
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0), Groups * InodesPerGroup);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), 4); // Reserved-space quota, not an allocated location.
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(20), (uint)first);
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(84), 11);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(96), (size == 32 ? 0u : 0x80u) | (explicitSeed ? 0x2000u : 0u) | 0x200u);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(100), (uint)features | 1 | (bigalloc ? 0x200u : 0u));
         BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(206), 1);

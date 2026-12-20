@@ -85,6 +85,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         };
 
         ValidateGeometry(superblock, stream.Length);
+        superblock.ValidateStructure(superblockData);
         superblock.InitializeFileSizeLimits();
         TotalClusters = (long)superblock.TotalBlocks;
 
@@ -112,7 +113,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     {
         if (sb.LogBlockSize > 6 || sb.TotalBlocks <= sb.FirstDataBlock ||
             sb.TotalBlocks > (ulong)(length / sb.BlockSize) || sb.BlocksPerGroup == 0 ||
-            sb.InodeSize < 128 || sb.InodeSize > sb.BlockSize || !MathUtilities.IsPowerOfTwo(sb.InodeSize) ||
+            sb.InodeSize < Inode.LegacySize || sb.InodeSize > sb.BlockSize || !MathUtilities.IsPowerOfTwo(sb.InodeSize) ||
             sb.InodesPerGroup == 0 || sb.InodesPerGroup > sb.BlockSize * 8 ||
             sb.InodesPerGroup % 8 != 0 || sb.InodesPerGroup % (sb.BlockSize / sb.InodeSize) != 0 ||
             sb.ReservedGDTBlocks > sb.BlockSize / 4)
@@ -126,7 +127,8 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             throw new IOException("Invalid ext group descriptor size");
         }
 
-        // Both log fields are relative to 1 KiB. Bound them before deriving the cluster ratio.
+        // Both logs are relative to 1 KiB. Retain read-only support for clusters through 1 GiB
+        // (log 20), including sizes above the Linux v7.3 mount limit of 256 MiB.
         if (sb.LogClusterSize < sb.LogBlockSize || sb.LogClusterSize > 20 ||
             (!sb.HasBigAlloc && sb.LogClusterSize != sb.LogBlockSize) ||
             sb.ClustersPerGroup > sb.BlockSize * 8 || sb.ClustersPerGroup % 8 != 0 ||

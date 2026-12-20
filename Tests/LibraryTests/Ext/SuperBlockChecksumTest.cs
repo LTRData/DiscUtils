@@ -114,10 +114,16 @@ public class SuperBlockChecksumTest
         AssertReadable(image);
     }
 
-    private static void AssertRejected(byte[] image, string message)
+    // Advertise the real device length for geometry checks, but supply only the primary header.
+    private sealed class HeaderOnlyStream(byte[] image) : MemoryStream(image, 0, 2048, writable: false)
+    {
+        public override long Length { get; } = image.Length;
+    }
+
+    internal static void AssertRejected(byte[] image, string message)
     {
         var original = (byte[])image.Clone();
-        using var raw = new MemoryStream(image, writable: false);
+        using var raw = new HeaderOnlyStream(image);
         Assert.Equal(message, Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
         Assert.Equal(2048, raw.Position);
         Assert.True(raw.CanRead);

@@ -16,6 +16,44 @@ public class HtreeTest
     private const uint Seed = 0x12345678;
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReservedIndexedNamesRemainListableRegardlessOfLookupOrder(bool listFirst)
+    {
+        var image = Image();
+        Put32(image, Block + 84, 12);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(Block, Block));
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Equal(new[] { "b", "c" }, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        }
+
+        Assert.False(fs.Exists("a"));
+        Assert.Equal("Invalid ext inode number", Assert.Throws<IOException>(() => fs.FileExists("b")).Message);
+        Assert.Equal("Invalid ext inode number", Assert.Throws<IOException>(() => fs.GetUnixFileInfo("c")).Message);
+        Assert.Equal(new[] { "b", "c" }, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        Assert.Throws<IOException>(() => fs.GetFiles("", "*", SearchOption.AllDirectories).ToArray());
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(5, 2)]
+    public void DirectoryRootSelectsItsOwnHashDespiteDifferentDefault(int version, int flags)
+    {
+        var image = Image();
+        image[Block + 252] = (byte)version;
+        Put32(image, Block + 352, (uint)flags);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(Block, Block));
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        Assert.True(fs.FileExists("c"));
+        Assert.False(fs.Exists("a"));
+    }
+
+    [Theory]
     [InlineData(1024, true, 1024)]
     [InlineData(4096, false, 4096)]
     [InlineData(65536, true, 65535)]

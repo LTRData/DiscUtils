@@ -114,8 +114,48 @@ internal class SuperBlock : IByteArraySerializable
 
     /// <summary>Internal files can also occupy ordinary inode numbers on converted volumes.</summary>
     internal bool IsSystemInode(uint number)
-        => (number < 11 && number != 2) || number == _userQuotaInode || number == _groupQuotaInode
+        => ((number < FirstInode) && (number != 2)) || number == _userQuotaInode || number == _groupQuotaInode
             || number == _projectQuotaInode || number == _orphanFileInode;
+
+    /// <summary>Check dynamic superblock fields after validating geometry and before reading any group.</summary>
+    internal void ValidateStructure(ReadOnlySpan<byte> header)
+    {
+        // Linux stores s_first_ino in a signed int. A prefix covering the entire volume
+        // still permits the root and internal files, so do not cap it at InodesCount.
+        if (FirstInode is < 11 or > int.MaxValue)
+        {
+            throw new IOException("Invalid ext first inode");
+        }
+
+        if ((InodeSize > Inode.LegacySize)
+            && ((ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.ExtraInodeSize) != 0))
+        {
+            // These are independent bounds. Only individual i_extra_isize values require alignment.
+            var capacity = InodeSize - Inode.LegacySize;
+            if (WantExtraInodeSize > capacity)
+            {
+                throw new IOException("Invalid ext wanted extra inode size");
+            }
+
+            if (MinimumExtraInodeSize > capacity)
+            {
+                throw new IOException("Invalid ext minimum extra inode size");
+            }
+        }
+
+        // Versions 0–5 are legal defaults even without DIR_INDEX. Each Htree has its own version.
+        if (DefaultHashVersion > 5)
+        {
+            throw new IOException("Invalid ext default hash version");
+        }
+
+        // Linux copies s_mount_opts into a 64-byte buffer before parsing. Check only
+        // that the terminator fits. The reader does not interpret native mount options.
+        if (header.Slice(0x200, 64).IndexOf((byte)0) < 0)
+        {
+            throw new IOException("Invalid ext stored mount options");
+        }
+    }
 
     internal long MaxExtentBytes { get; private set; }
     internal long MaxIndirectBytes { get; private set; }

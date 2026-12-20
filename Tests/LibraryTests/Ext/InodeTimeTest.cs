@@ -159,6 +159,7 @@ public class InodeTimeTest
         Put(image, Block + 40, 16);
         Put(image, Block + 56, 0xef53);
         Put(image, Block + 76, 1);
+        Put(image, Block + 84, 11); // s_first_ino
         Put(image, Block + 88, inodeSize);
         Put(image, Block + 96, 2);
         Put(image, (2 * Block) + 8, Table / Block);

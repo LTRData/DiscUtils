@@ -151,6 +151,177 @@ public class SuperBlockFeatureTest
         Assert.Throws<DecoderFallbackException>(() => detected.VolumeLabel);
     }
 
+    [Fact]
+    public void DiscoveryNeedsTheWholeSuperblockAndCorrectMagic()
+    {
+        var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
+        DiscUtils.Ext.Formats.Register();
+        using var truncated = new MemoryStream(image, 0, 2047, writable: false);
+        Assert.DoesNotContain(FileSystemManager.DetectFileSystems(truncated), info => info.Name == "ext");
+        Assert.Throws<EndOfStreamException>(() => new ExtFileSystem(truncated));
+
+        // Wrong magic takes precedence over both the stale checksum and invalid first inode.
+        image[SuperBlock + 56] = 0;
+        image[SuperBlock + 84] = 0;
+        using var raw = new MemoryStream(image, writable: false);
+        Assert.DoesNotContain(FileSystemManager.DetectFileSystems(raw), info => info.Name == "ext");
+        Assert.StartsWith("Invalid superblock magic", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        Assert.Equal(2048, raw.Position);
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    [InlineData(5u)]
+    [InlineData(10u)]
+    [InlineData(0x80000000u)]
+    [InlineData(uint.MaxValue)]
+    public void InvalidFirstInodeRejectsBeforeGroupReads(uint first)
+    {
+        var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(SuperBlock + 84), first);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(SuperBlock, 1024));
+        CheckInvalidFirstInode(image);
+    }
+
+    [Theory]
+    [InlineData(128, true, 65535, 65535, null)]
+    [InlineData(256, false, 65535, 65535, null)]
+    [InlineData(256, true, 0, 0, null)]
+    [InlineData(256, true, 127, 128, null)]
+    [InlineData(256, true, 128, 1, null)]
+    [InlineData(256, true, 129, 128, "minimum")]
+    [InlineData(256, true, 128, 129, "wanted")]
+    [InlineData(256, true, 32, 132, "wanted")]
+    [InlineData(512, true, 384, 383, null)]
+    [InlineData(512, true, 385, 384, "minimum")]
+    [InlineData(512, true, 384, 385, "wanted")]
+    [InlineData(512, true, 65535, 0, "minimum")]
+    [InlineData(512, true, 0, 65535, "wanted")]
+    public void ExtraSizeBoundsRequireFeatureAndExtendedInodes(int size, bool feature, int minimum, int wanted, string? invalid)
+    {
+        var image = InodeChecksumTest.CreateImage(size, 0, false, 0);
+        var header = image.AsSpan(SuperBlock, 1024);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[100..], feature ? 0x440u : 0x400u);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[348..], (ushort)minimum);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[350..], (ushort)wanted);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        if (invalid is not null)
+        {
+            SuperBlockChecksumTest.AssertRejected(image, $"Invalid ext {invalid} extra inode size");
+            header.Slice(348, 4).Clear();
+            SuperBlockChecksumTest.UpdateChecksum(header);
+        }
+
+        AssertFileReadable(image);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, true)]
+    [InlineData(4, false)]
+    [InlineData(5, true)]
+    [InlineData(6, false)]
+    [InlineData(6, true)]
+    [InlineData(7, false)]
+    [InlineData(7, true)]
+    [InlineData(255, false)]
+    [InlineData(255, true)]
+    public void DefaultHashIsCheckedEvenWithoutDirectoryIndex(int version, bool indexed)
+    {
+        foreach (var checksum in new[] { false, true })
+        {
+            var image = InodeChecksumTest.CreateImage(256, 32, false, 0, checksum);
+            var header = image.AsSpan(SuperBlock, 1024);
+            header[92] = indexed ? (byte)0x20 : (byte)0;
+            header[252] = (byte)version;
+            SuperBlockChecksumTest.UpdateChecksum(header);
+            if (version > 5)
+            {
+                SuperBlockChecksumTest.AssertRejected(image, "Invalid ext default hash version");
+                header[252] = 1;
+                SuperBlockChecksumTest.UpdateChecksum(header);
+            }
+
+            AssertFileReadable(image);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(63)]
+    [InlineData(64)]
+    public void StoredOptionsRequireOnlyABoundedTerminator(int terminator)
+    {
+        foreach (var checksum in new[] { false, true })
+        {
+            var image = InodeChecksumTest.CreateImage(256, 32, false, 0, checksum);
+            var header = image.AsSpan(SuperBlock, 1024);
+            header.Slice(0x100, 4).Fill(0xff);
+            header.Slice(0x200, 64).Fill(0xff);
+            header[0x200 + terminator] = 0;
+            SuperBlockChecksumTest.UpdateChecksum(header);
+            if (terminator == 64)
+            {
+                SuperBlockChecksumTest.AssertRejected(image, "Invalid ext stored mount options");
+                header[0x23f] = 0;
+                SuperBlockChecksumTest.UpdateChecksum(header);
+            }
+
+            AssertFileReadable(image);
+        }
+    }
+
+    [Fact]
+    public void ChecksumRevisionAndFeatureErrorsPrecedeStructuralChecks()
+    {
+        var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
+        var header = image.AsSpan(SuperBlock, 1024);
+        header[84] = 0;
+        header[76] = 0;
+        header[99] = 0x80;
+        SuperBlockChecksumTest.AssertRejected(image, "Invalid ext superblock checksum");
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        SuperBlockChecksumTest.AssertRejected(image, "Old ext revision - not supported");
+        header[76] = 1;
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        SuperBlockChecksumTest.AssertRejected(image, "Incompatible ext features present: 2147483648");
+        header[99] = 0;
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        CheckInvalidFirstInode(image);
+    }
+
+    [Fact]
+    public void LaterRevisionAndUnknownTerminatedOptionsRemainReadable()
+    {
+        var image = InodeChecksumTest.CreateImage(256, 0, false, 0, creatorOs: 1);
+        var header = image.AsSpan(SuperBlock, 1024);
+        header[76] = 2;
+        header[62] = 1;
+        "unknown-option"u8.CopyTo(header[0x200..]);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        AssertFileReadable(image);
+    }
+
+    private static void CheckInvalidFirstInode(byte[] image)
+    {
+        SuperBlockChecksumTest.AssertRejected(image, "Invalid ext first inode");
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(SuperBlock + 84), 11);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(SuperBlock, 1024));
+        AssertFileReadable(image);
+    }
+
+    private static void AssertFileReadable(byte[] image)
+    {
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw, new FileSystemParameters { FileNameEncoding = new UTF8Encoding(false, true) });
+        Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
+    }
+
     private static byte[] ImageWithLabel(string bytes)
     {
         var image = LoadImage();

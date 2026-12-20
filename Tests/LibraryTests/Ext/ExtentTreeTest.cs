@@ -1293,6 +1293,7 @@ public class ExtentTreeTest
         Write32(image, Block + 40, 16);
         Write16(image, Block + 56, 0xEF53);
         Write32(image, Block + 76, 1);
+        Write32(image, Block + 84, 11); // s_first_ino
         Write16(image, Block + 88, inodeSize);
         Write32(image, Block + 96, 0x42); // FILETYPE | EXTENTS
         Write32(image, 2 * Block + 8, Table / Block);

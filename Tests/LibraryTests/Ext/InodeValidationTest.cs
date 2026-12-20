@@ -135,6 +135,66 @@ public class InodeValidationTest
     }
 
     [Theory]
+    [InlineData(12u)]
+    [InlineData(16u)]
+    [InlineData(17u)]
+    [InlineData(0x7fffffffu)]
+    public void ReservedNamesRemainListedButCannotResolveTheirInodes(uint first)
+    {
+        var image = Image(checksum: true);
+        Put32(image, Block + 84, first);
+        SuperBlockChecksumTest.UpdateChecksum(image.AsSpan(Block, Block));
+        using var raw = new GuardedImage(image, FileOffset);
+        using (var fs = new ExtFileSystem(raw))
+        {
+            var names = fs.GetFileSystemEntries("").Select(Path.GetFileName).ToArray();
+            Assert.Equal(new[] { "file", "alias", "other" }, names);
+            Assert.False(fs.Exists("missing"));
+            if (first == 12)
+            {
+                Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
+            }
+            else
+            {
+                Assert.Throws<IOException>(() => fs.GetUnixFileInfo("other"));
+            }
+
+            Assert.Throws<IOException>(() => fs.FileExists("alias"));
+            Assert.Throws<IOException>(() => fs.GetUnixFileInfo("file"));
+            Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+            Assert.Throws<IOException>(() => fs.GetFileSystemEntries("", "*", SearchOption.AllDirectories).ToArray());
+            Assert.Throws<IOException>(() => fs.OpenFile("alias", FileMode.Open, FileAccess.Read));
+            Assert.Equal(names, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        }
+
+        using var reopened = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => reopened.GetUnixFileInfo("alias"));
+        Assert.Throws<IOException>(() => reopened.FileExists("file"));
+        Assert.Equal(0, raw.Attempts);
+    }
+
+    [Fact]
+    public void ReservedDirectoryCannotBeEnteredOrReachedThroughALink()
+    {
+        var image = Image();
+        Put32(image, Block + 84, 12);
+        Put16(image, FileOffset, 0x41ed);
+        Put32(image, FileOffset + 4, Block);
+        const int link = FileOffset + 128;
+        Put16(image, link, 0xa1ff);
+        Put32(image, link + 4, 4);
+        Put32(image, link + 28, 0);
+        "file"u8.CopyTo(image.AsSpan(link + 40));
+        using var raw = new GuardedImage(image, FileOffset);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(3, fs.GetFileSystemEntries("").Count());
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("file").ToArray());
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("other").ToArray());
+        Assert.Throws<IOException>(() => fs.GetDirectories("", "*", SearchOption.AllDirectories).ToArray());
+        Assert.Equal(0, raw.Attempts);
+    }
+
+    [Theory]
     [InlineData(0x240)]
     [InlineData(0x244)]
     [InlineData(0x26c)]

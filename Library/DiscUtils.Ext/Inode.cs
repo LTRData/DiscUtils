@@ -29,7 +29,7 @@ namespace DiscUtils.Ext;
 
 internal struct Inode
 {
-    private const int LegacySize = 128;
+    internal const int LegacySize = 128;
     internal const int DirectBlockCount = 12;
     internal const int HeaderSize = 36;
 

@@ -881,6 +881,7 @@ public class DirectoryRecordTest
         Write32(image, Block + 40, inodes);
         Write16(image, Block + 56, 0xef53);
         Write32(image, Block + 76, 1);
+        Write32(image, Block + 84, 11); // s_first_ino
         Write16(image, Block + 88, 128);
         Write32(image, Block + 96, 0x42);
         Write32(image, Math.Max(2048, size) + 8, 4);
