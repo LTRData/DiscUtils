@@ -436,7 +436,7 @@ public class DirectoryChecksumTest
     }
 
     /// <summary>Build a three-leaf root with hard links and an optional empty child directory.</summary>
-    private static byte[] Image(int size = Block, bool directory = false)
+    internal static byte[] Image(int size = Block, bool directory = false)
     {
         var image = new byte[16 * size];
         var header = SpaceAccountingTests.Header(size == Block ? 0 : size == 4096 ? 2 : 6, 16, 128, Math.Max(16, size / 128));
@@ -472,7 +472,7 @@ public class DirectoryChecksumTest
         return image;
     }
 
-    private static uint OwnerSeed(uint seed, uint number, uint generation)
+    internal static uint OwnerSeed(uint seed, uint number, uint generation)
     {
         Span<byte> identity = stackalloc byte[8];
         BinaryPrimitives.WriteUInt32LittleEndian(identity, number);

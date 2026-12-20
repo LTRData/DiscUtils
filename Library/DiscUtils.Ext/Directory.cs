@@ -68,10 +68,22 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         var blockData = ArrayPool<byte>.Shared.Rent(blockSize);
         try
         {
+            var indexed = (Inode.Flags & InodeFlags.IndexedDirectory) != 0;
+            if (indexed && TryReadIndexed(entries, blockData, blockSize))
+            {
+                return result;
+            }
+
             for (var pos = result.NextOffset; pos < Inode.FileSize; pos += blockSize)
             {
                 content.ReadExactly(pos, blockData, 0, blockSize);
                 var remaining = blockData.AsSpan(0, blockSize);
+                // A zero rec_len can mean a full 64 KiB record, but a hole is not an unused entry.
+                if (indexed && blockSize == 65536 && BufferUtilities.IsAllZeros(remaining))
+                {
+                    throw new IOException($"Invalid ext directory block in inode {InodeNumber} at block {pos / blockSize}");
+                }
+
                 if (VerifyLeaves)
                 {
                     var block = pos / blockSize;
@@ -96,33 +108,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     remaining = remaining[..^12];
                 }
 
-                var recordOffset = pos;
-                while (!remaining.IsEmpty)
-                {
-                    var record = new DirectoryRecord(Context.Options.FileNameEncoding);
-                    var length = record.ReadFrom(remaining);
-                    if (record.Inode > Context.SuperBlock.InodesCount)
-                    {
-                        throw new IOException("Directory entry references an invalid inode");
-                    }
-
-                    if (record.Inode != 0 && record.Name is not "." and not "..")
-                    {
-                        try
-                        {
-                            entries.Add(new DirEntry(record, Context.ReadInodeType));
-                        }
-                        catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
-                        {
-                            throw new IOException(
-                                $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {recordOffset} " +
-                                $"(inodes {previous.Record.Inode} and {record.Inode})", ex);
-                        }
-                    }
-
-                    recordOffset += length;
-                    remaining = remaining[length..];
-                }
+                ReadRecords(entries, remaining, pos);
 
                 // Finish the matching leaf so a malformed suffix or duplicate cannot be hidden.
                 result.NextOffset = pos + blockSize;
@@ -137,6 +123,81 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         finally
         {
             ArrayPool<byte>.Shared.Return(blockData);
+        }
+    }
+
+    private bool TryReadIndexed(FastDictionary<DirEntry> entries, byte[] buffer, int blockSize)
+    {
+        if ((Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0)
+        {
+            if (Context.SuperBlock.HasMetadataChecksum)
+            {
+                throw new IOException($"Invalid ext directory index flag in inode {InodeNumber} without DIR_INDEX");
+            }
+
+            return false;
+        }
+
+        if (Inode.FileSize == 0)
+        {
+            throw new IOException($"Invalid ext directory index in empty inode {InodeNumber}");
+        }
+
+        var tree = new Htree(Context.SuperBlock, InodeNumber, Inode.FileSize / blockSize, Inode.ChecksumSeed);
+        var content = FileContent;
+        if (!tree.TryRead(content, buffer))
+        {
+            return false;
+        }
+
+        foreach (var block in tree.Leaves)
+        {
+            var offset = (long)block * blockSize;
+            content.ReadExactly(offset, buffer, 0, blockSize);
+            var leaf = buffer.AsSpan(0, blockSize);
+            if (Context.SuperBlock.HasMetadataChecksum)
+            {
+                ValidateLeaf(leaf, block);
+                leaf = leaf[..^12];
+            }
+            else if (BufferUtilities.IsAllZeros(leaf))
+            {
+                throw new IOException($"Invalid ext directory leaf in inode {InodeNumber} at block {block}");
+            }
+
+            ReadRecords(entries, leaf, offset);
+        }
+
+        return true;
+    }
+
+    private void ReadRecords(FastDictionary<DirEntry> entries, ReadOnlySpan<byte> remaining, long recordOffset)
+    {
+        while (!remaining.IsEmpty)
+        {
+            var record = new DirectoryRecord(Context.Options.FileNameEncoding);
+            var length = record.ReadFrom(remaining);
+            if (record.Inode > Context.SuperBlock.InodesCount)
+            {
+                throw new IOException("Directory entry references an invalid inode");
+            }
+
+            if (record.Inode != 0 && record.Name is not "." and not "..")
+            {
+                try
+                {
+                    entries.Add(new DirEntry(record, Context.ReadInodeType));
+                }
+                catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
+                {
+                    throw new IOException(
+                        $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {recordOffset} " +
+                        $"(inodes {previous.Record.Inode} and {record.Inode})", ex);
+                }
+            }
+
+            recordOffset += length;
+            remaining = remaining[length..];
         }
     }
 
@@ -161,9 +222,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private bool IsFormerNode(ReadOnlySpan<byte> data)
     {
         if ((Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0
-            || EndianUtilities.ToUInt32LittleEndian(data) != 0
-            || DirectoryRecord.RecordLength(data) != data.Length
-            || EndianUtilities.ToUInt16LittleEndian(data[6..]) != 0)
+            || !Htree.IsNode(data))
         {
             return false;
         }
@@ -176,11 +235,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return false;
         }
 
-        var checksum = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, Inode.ChecksumSeed, data[..(8 + count * 8)]);
-        Span<byte> tail = stackalloc byte[8];
-        tail.Clear();
-        return Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, checksum, tail)
-            == EndianUtilities.ToUInt32LittleEndian(data[^4..]);
+        return Htree.ChecksumMatches(data, 8 + (count * 8), Inode.ChecksumSeed);
     }
 
     private IOException BarrierError(long block)
