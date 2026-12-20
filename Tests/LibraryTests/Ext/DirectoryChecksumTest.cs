@@ -312,7 +312,7 @@ public class DirectoryChecksumTest
     /// Walk the acyclic fixture using only top-level searches. Resolve types in listing order
     /// and apply the fixture's literal or match-all filter only to emitted paths.
     /// </summary>
-    private static IEnumerable<string> Walk(ExtFileSystem fs, string path, string pattern, bool directories, bool files)
+    internal static IEnumerable<string> Walk(ExtFileSystem fs, string path, string pattern, bool directories, bool files)
     {
         foreach (var child in fs.GetFileSystemEntries(path, "*", SearchOption.TopDirectoryOnly))
         {

@@ -3,6 +3,8 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
 using DiscUtils.Ext;
 
 namespace LibraryTests.Ext;
@@ -32,8 +34,10 @@ public class HtreeTest
         using var raw = new TraceStream(image, size);
         using var fs = new ExtFileSystem(raw);
         Assert.True(fs.FileExists("c"));
-        Assert.Equal(new[] { 0, 3, 1, 2 }, raw.Blocks);
+        Assert.Equal(new[] { 0, 3, 2 }, raw.Blocks);
+        raw.Blocks.Clear();
         Assert.Equal(new[] { "b", "c" }, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        Assert.Equal(new[] { 0, 3, 1, 2 }, raw.Blocks);
         Assert.False(fs.Exists("a"));
         Assert.Single(fs.Root.GetFiles("b"));
         Assert.Equal(4, raw.Blocks.Count);
@@ -61,7 +65,8 @@ public class HtreeTest
         Assert.False(fs.Exists("c"));
         Assert.True(fs.FileExists("b"));
         Assert.Equal("b", Path.GetFileName(Assert.Single(fs.GetFiles("", "*", SearchOption.AllDirectories))));
-        Assert.Equal(new[] { 0, 1 }, raw.Blocks);
+        Assert.DoesNotContain(2, raw.Blocks);
+        Assert.Equal(listFirst ? 2 : 6, raw.Blocks.Count);
     }
 
     [Theory]
@@ -81,8 +86,18 @@ public class HtreeTest
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
         Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").First());
-        Assert.Throws<IOException>(() => fs.FileExists("b"));
-        Assert.Throws<IOException>(() => fs.Exists("missing"));
+        Assert.Throws<IOException>(() => fs.FileExists("c"));
+        if (block == 2)
+        {
+            Assert.True(fs.FileExists("b"));
+            Assert.False(fs.Exists("missing"));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.FileExists("b"));
+            Assert.Throws<IOException>(() => fs.Exists("missing"));
+        }
+
         data[offset] ^= 1;
         Assert.Equal(2, fs.GetFiles("").Count());
     }
@@ -170,6 +185,7 @@ public class HtreeTest
                 Put32(Data(image, 3), 12, 3);
                 break;
             case 18:
+                Slots(root, 32, false, 1, 2, 2);
                 Put32(root, 48, 2);
                 break;
         }
@@ -178,7 +194,7 @@ public class HtreeTest
         using var fs = new ExtFileSystem(raw);
         Assert.Equal(2, fs.GetFiles("").Count());
         Assert.Equal(reason == 16 ? new[] { 0, 3, 0, 1, 2, 3 } : new[] { 0, 0, 1, 2 }, raw.Blocks);
-        Assert.True(fs.FileExists("b"));
+        Assert.Equal(reason != 18, fs.FileExists("b"));
     }
 
     [Theory]
@@ -391,7 +407,10 @@ public class HtreeTest
         }
 
         Data(image, 1).CopyTo(Data(image, 2));
-        Reject(image);
+        using var duplicate = new MemoryStream(image, writable: false);
+        using var reader = new ExtFileSystem(duplicate);
+        Assert.Throws<IOException>(() => reader.GetFileSystemEntries("").First());
+        Assert.True(reader.Exists("b"));
     }
 
     [Theory]
@@ -413,6 +432,7 @@ public class HtreeTest
         Seal(root, 32);
         Reject(image);
         root[30] = 0;
+        Slots(root, 32, true, 1, 2, 2);
         Put32(root, 48, 2);
         Seal(root, 32);
         Reject(image);
@@ -512,6 +532,632 @@ public class HtreeTest
         Assert.Equal(3, fs.GetFileSystemEntries("").Count());
     }
 
+    // Independent libext2fs vectors with zero seed put b below the split and c above it.
+    private static void Split(Span<byte> table, int offset, bool checksum, uint boundary = 0x80000000)
+    {
+        Slots(table, offset, checksum, 1, 2);
+        Put32(table, offset + 8, boundary);
+        if (checksum)
+        {
+            Seal(table, offset);
+        }
+    }
+
+    private static void Name(byte[] image, int block, ReadOnlySpan<byte> bytes, uint inode = 11)
+    {
+        var leaf = Data(image, block);
+        leaf.Clear();
+        Put32(leaf, 0, inode);
+        Put16(leaf, 4, Block - 12);
+        leaf[6] = (byte)bytes.Length;
+        bytes.CopyTo(leaf[8..]);
+        DirectoryChecksumTest.Protect(leaf, Seed, 2, 17);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ListedNameDoesNotAuthorizeLookup(bool listFirst)
+    {
+        var image = Image();
+        Name(image, 1, "a"u8);
+        Name(image, 2, "b"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Single(fs.GetFiles("", "a"));
+        }
+
+        Assert.False(fs.FileExists("a"));
+        Assert.Throws<FileNotFoundException>(() => fs.GetUnixFileInfo("a"));
+        Assert.False(fs.Exists("b"));
+        Assert.Equal("a", Path.GetFileName(Assert.Single(fs.GetFileSystemEntries(""))));
+        var reads = raw.Blocks.Count;
+        Assert.False(fs.Exists("b"));
+        Assert.False(fs.Exists("a"));
+        Assert.Equal(reads, raw.Blocks.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnrelatedLeafDamageDoesNotInvalidatePointLookup(bool enumerateFirst)
+    {
+        var image = Image(node: true);
+        Data(image, 2)[100] ^= 1;
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (enumerateFirst)
+        {
+            Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        }
+
+        raw.Blocks.Clear();
+        Assert.True(fs.FileExists("b"));
+        Assert.DoesNotContain(2, raw.Blocks);
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("c"));
+        Assert.Throws<IOException>(() => fs.GetFiles("").First());
+        Assert.False(fs.Exists("missing"));
+        Assert.True(fs.Exists("b"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DecreasingKeysKeepOriginalLookupSlots(bool listFirst)
+    {
+        var image = Image(checksum: false);
+        var root = Data(image, 0);
+        Slots(root, 32, false, 1, 2, 2);
+        Put32(root, 40, uint.MaxValue);
+        Put32(root, 48, 0x80000000);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Equal(2, fs.GetFiles("").Count());
+        }
+
+        Assert.False(fs.FileExists("c"));
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(2, fs.GetFiles("").Count());
+        Assert.Throws<FileNotFoundException>(() => fs.GetUnixFileInfo("c"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MixedDisplayIdentitiesReuseVerifiedRoutes(bool listFirst)
+    {
+        var image = Image();
+        Name(image, 1, "x"u8);
+        Name(image, 2, "a:b"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Equal(2, fs.GetFiles("").Count());
+        }
+
+        Assert.True(fs.Exists("a_b"));
+        Assert.False(fs.Exists("a:b"));
+        Assert.True(fs.Exists("x"));
+        Assert.False(fs.Exists("not_here"));
+        Assert.True(fs.FileExists("a_b"));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StoredLengthControlsLossyLookup(bool listFirst)
+    {
+        var image = Image();
+        Name(image, 2, Enumerable.Repeat((byte)0xfe, 255).ToArray());
+        var display = new string('\ufffd', 255);
+        Assert.True(Encoding.UTF8.GetByteCount(display) > 255);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Contains(display, fs.GetFiles("").Select(Path.GetFileName));
+        }
+
+        Assert.True(fs.FileExists(display));
+        Assert.False(fs.Exists(display + "x"));
+        Assert.True(fs.Exists(display));
+        Assert.False(fs.Exists(new string('x', 256)));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+    }
+
+    [Theory]
+    [InlineData(0, 1, 1)]
+    [InlineData(1, 1, 2)]
+    [InlineData(2, 1, 1)]
+    [InlineData(0, 2, 2)]
+    [InlineData(1, 2, 1)]
+    [InlineData(2, 2, 2)]
+    [InlineData(1, 3, 1)]
+    [InlineData(1, 0, 2)]
+    public void RootVersionAndSignednessSelectLeaf(int version, int flags, int block)
+    {
+        var image = Image();
+        var header = image.AsSpan(Block, Block);
+        header[252] = (byte)((version + 1) % 3);
+        Put32(header, 352, (uint)flags);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        var root = Data(image, 0);
+        root[28] = (byte)version;
+        Seal(root, 32);
+        Name(image, block, "ä"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("ä"));
+        Assert.Equal(new[] { 0, block }, raw.Blocks);
+        Assert.Contains("ä", fs.GetFiles("").Select(Path.GetFileName));
+        Assert.True(fs.FileExists("ä"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ContinueOnlyAcrossMatchingMajor(bool damaged)
+    {
+        var image = Image();
+        Split(Data(image, 0), 32, true, 0x039c796d);
+        Name(image, 1, "x"u8);
+        Name(image, 2, "b"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (damaged)
+        {
+            Data(image, 2)[90] ^= 1;
+            Assert.Throws<IOException>(() => fs.Exists("b"));
+        }
+        else
+        {
+            Assert.True(fs.Exists("b"));
+            Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+            Assert.Equal(2, fs.GetFiles("").Count());
+            Assert.True(fs.Exists("b"));
+            Assert.False(fs.Exists("x"));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MatchingLeafStopsBeforeDamagedContinuation(bool match)
+    {
+        var image = Image();
+        Split(Data(image, 0), 32, true, 0x039c796d);
+        if (!match)
+        {
+            Name(image, 1, "x"u8);
+        }
+
+        Data(image, 2)[90] ^= 1;
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (match)
+        {
+            Assert.True(fs.Exists("b"));
+            Assert.Equal(new[] { 0, 1 }, raw.Blocks);
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.Exists("b"));
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void IndexedRecursionMatchesSuccessiveParentListings(int scenario)
+    {
+        var image = Image();
+        Name(image, 1, "a"u8, 12);
+        Name(image, 2, "c"u8, 12);
+        var child = image.AsSpan((5 * Block) + (11 * 128), 128);
+        Put32(child, 4, Block);
+        Put32(child, 40, First + 3);
+        InodeChecksumTest.UpdateChecksum(child, 12, Seed);
+        Name(image, 3, "x"u8);
+        DirectoryChecksumTest.Protect(Data(image, 3), Seed, 12, 0);
+        switch (scenario)
+        {
+            case 2:
+                Name(image, 1, "b"u8, 12);
+                Data(image, 3)[99] ^= 1;
+                break;
+            case 3:
+                Name(image, 1, "a_b"u8);
+                Name(image, 2, "a:b"u8, 12);
+                break;
+        }
+
+        foreach (var pattern in new[] { "*", "a", "x", "z" })
+        {
+            foreach (var (directories, files) in new[] { (true, false), (false, true), (true, true) })
+            {
+                using var referenceStream = new MemoryStream(image, writable: false);
+                using var reference = new ExtFileSystem(referenceStream);
+                using var raw = new TraceStream(image, Block);
+                using var fs = new ExtFileSystem(raw);
+                if (scenario == 1)
+                {
+                    Assert.Single(fs.GetFiles("c"));
+                    Assert.Single(reference.GetFiles("c"));
+                }
+
+                var expected = new List<string>();
+                var actual = new List<string>();
+                var refusal = Record.Exception(() => expected.AddRange(
+                    DirectoryChecksumTest.Walk(reference, "", pattern, directories, files)));
+                var error = Record.Exception(() =>
+                {
+                    var results = (directories, files) switch
+                    {
+                        (true, false) => fs.GetDirectories("", pattern, SearchOption.AllDirectories),
+                        (false, true) => fs.GetFiles("", pattern, SearchOption.AllDirectories),
+                        _ => fs.GetFileSystemEntries("", pattern, SearchOption.AllDirectories)
+                    };
+                    actual.AddRange(results);
+                });
+                Assert.Equal(expected, actual);
+                Assert.Equal(refusal?.Message, error?.Message);
+                Assert.Equal(refusal?.GetType(), error?.GetType());
+                if (scenario < 2)
+                {
+                    Assert.IsType<DirectoryNotFoundException>(error);
+                    Assert.False(fs.DirectoryExists("a"));
+                    Assert.Throws<FileNotFoundException>(() => fs.GetUnixFileInfo("a"));
+                    Assert.True(fs.DirectoryExists("c"));
+                }
+                else
+                {
+                    Assert.IsType<IOException>(error);
+                    if (scenario == 3)
+                    {
+                        Assert.Empty(actual);
+                        Assert.Throws<IOException>(() => fs.DirectoryExists("a_b"));
+                        Assert.DoesNotContain(3, raw.Blocks);
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void DisposalBeforeIndexedDescentDoesNotProbeTheChild()
+    {
+        var image = Image();
+        Name(image, 1, "a"u8, 12);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        using (var partial = fs.GetDirectories("", "*", SearchOption.AllDirectories).GetEnumerator())
+        {
+            Assert.True(partial.MoveNext());
+            Assert.Equal("a", Path.GetFileName(partial.Current));
+        }
+
+        Assert.Single(fs.Root.GetDirectories("a"));
+        Assert.False(fs.DirectoryExists("a"));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetFiles("", "z", SearchOption.AllDirectories).ToArray());
+        Assert.True(fs.FileExists("c"));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisplayConflictsIncludeFilteredRecords(bool sameInode)
+    {
+        var image = Image();
+        Name(image, 1, "a:b"u8);
+        Name(image, 2, "a_b"u8, sameInode ? 11u : 12u);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.Exists("a_b"));
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("a_b"));
+    }
+
+    [Theory]
+    [InlineData(0x039c796b, 2)]
+    [InlineData(0x039c796c, 2)]
+    [InlineData(0x039c796d, 1)]
+    [InlineData(0x039c796e, 1)]
+    public void ProbePreservesTheLowBoundaryBit(int boundary, int expected)
+    {
+        var image = Image();
+        Split(Data(image, 0), 32, true, (uint)boundary);
+        if (expected == 2)
+        {
+            Name(image, 1, "x"u8);
+            Name(image, 2, "b"u8);
+        }
+
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(new[] { 0, expected }, raw.Blocks);
+        Assert.Equal(2, fs.GetFiles("").Count());
+        Assert.True(fs.FileExists("b"));
+    }
+
+    private static byte[] TwoNodes(uint boundary, bool checksum = true)
+    {
+        var image = Image(checksum: checksum, node: true);
+        var inode = RootInode(image);
+        Put32(inode, 4, 5 * Block);
+        Put32(inode, 56, First + 4);
+        InodeChecksumTest.UpdateChecksum(inode, 2, Seed);
+        var root = Data(image, 0);
+        Slots(root, 32, checksum, 3, 4);
+        Put32(root, 40, boundary);
+        if (checksum)
+        {
+            Seal(root, 32);
+        }
+
+        Slots(Data(image, 3), 8, checksum, 1);
+        var other = Data(image, 4);
+        Put16(other, 4, Block);
+        Slots(other, 8, checksum, 2);
+        return image;
+    }
+
+    [Theory]
+    [InlineData(3, 0x80000001u, "b", "c")]
+    [InlineData(4, 0x7fffffffu, "c", "b")]
+    public void SelectedNodeMustRespectBothParentBoundaries(int node, uint boundary, string selected, string unrelated)
+    {
+        var image = TwoNodes(0x80000000);
+        Split(Data(image, node), 8, true, boundary);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            raw.Blocks.Clear();
+            Assert.Contains("decreasing", Assert.Throws<IOException>(() => fs.FileExists(selected)).Message);
+            Assert.Equal(new[] { 0, node }, raw.Blocks);
+            raw.Blocks.Clear();
+            Assert.True(fs.FileExists(unrelated));
+            Assert.DoesNotContain(node, raw.Blocks);
+            Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        }
+    }
+
+    [Theory]
+    [InlineData(0x039c796cu, true)]
+    [InlineData(0x039c796du, false)]
+    public void ContinuationInheritsTheUnmaskedParentBoundary(uint boundary, bool decreasing)
+    {
+        var image = TwoNodes(0x039c796d);
+        Name(image, 1, "x"u8);
+        Name(image, 2, "b"u8);
+        var node = Data(image, 4);
+        Slots(node, 8, true, 2, 2);
+        Put32(node, 16, boundary);
+        Seal(node, 8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (decreasing)
+        {
+            Assert.Throws<IOException>(() => fs.FileExists("b"));
+            Assert.Equal(new[] { 0, 3, 1, 4 }, raw.Blocks);
+            Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        }
+        else
+        {
+            Assert.True(fs.FileExists("b"));
+            Assert.Equal(new[] { 0, 3, 1, 4, 2 }, raw.Blocks);
+            Assert.Equal(2, fs.GetFiles("").Count());
+            Assert.True(fs.FileExists("b"));
+        }
+    }
+
+    [Fact]
+    public void LegacyInheritedDecreaseRestartsOnlyEnumeration()
+    {
+        var image = TwoNodes(0x80000000, false);
+        var node = Data(image, 4);
+        Slots(node, 8, false, 2, 1);
+        Put32(node, 16, 0x7fffffff);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.FileExists("c"));
+        Assert.Equal(new[] { 0, 4, 1 }, raw.Blocks);
+        Assert.Equal(2, fs.GetFiles("").Count());
+        raw.Blocks.Clear();
+        Assert.False(fs.FileExists("c"));
+        Assert.Equal(new[] { 0, 4, 1 }, raw.Blocks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CollisionCanCrossAnInteriorBoundary(bool failNext)
+    {
+        var image = TwoNodes(0x039c796d);
+        Name(image, 1, "x"u8);
+        Name(image, 2, "b"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        if (failNext)
+        {
+            raw.FailBlock = 4;
+            Assert.Throws<EndOfStreamException>(() => fs.FileExists("b"));
+            Assert.Equal(new[] { 0, 3, 1, 4 }, raw.Blocks);
+            raw.Blocks.Clear();
+        }
+
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(new[] { 0, 3, 1, 4, 2 }, raw.Blocks);
+        Assert.Equal(2, fs.GetFiles("").Count());
+        Assert.True(fs.FileExists("b"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MatchingCandidateChecksWholeVisitedPrefix(bool sameLeaf)
+    {
+        var image = Image();
+        Split(Data(image, 0), 32, true, 0x039c796d);
+        Name(image, 1, "x"u8);
+        Name(image, 2, "b"u8);
+        var leaf = Data(image, 2);
+        Put16(leaf, 4, 12);
+        Put32(leaf, 12, 11);
+        Put16(leaf, 16, Block - 24);
+        leaf[18] = 1;
+        leaf[20] = (byte)(sameLeaf ? 'b' : 'x');
+        DirectoryChecksumTest.Protect(leaf, Seed, 2, 17);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.FileExists("b"));
+        Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        Assert.Throws<IOException>(() => fs.FileExists("b"));
+    }
+
+    // libext2fs 1.47.2 major keys for the byte sequence 80,81,... with seed 00..0f.
+    // Only the exact even major selects block 2. This also exercises repeated leaf IDs.
+    [Theory]
+    [InlineData(0, 255, 0xc8044ef2u)]
+    [InlineData(1, 31, 0x3499aea0u)]
+    [InlineData(1, 32, 0x982ecac2u)]
+    [InlineData(1, 33, 0x340c0bccu)]
+    [InlineData(2, 15, 0x7e943cceu)]
+    [InlineData(2, 16, 0x6c04c21cu)]
+    [InlineData(2, 17, 0x624c0ea4u)]
+    [InlineData(3, 255, 0x5ced7eb8u)]
+    [InlineData(4, 31, 0xb5b43d64u)]
+    [InlineData(4, 32, 0x380b3718u)]
+    [InlineData(4, 33, 0x5f84e51eu)]
+    [InlineData(5, 15, 0xa73406e4u)]
+    [InlineData(5, 16, 0x0d3671c6u)]
+    [InlineData(5, 17, 0x3c41a2bau)]
+    public void SeededHashUsesStoredBytes(int version, int length, uint major)
+    {
+        var image = Image();
+        var header = image.AsSpan(Block, Block);
+        for (var i = 0; i < 16; i++)
+        {
+            header[236 + i] = (byte)i;
+        }
+
+        Put32(header, 352, version < 3 ? 1u : 2u);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        var root = Data(image, 0);
+        root[28] = (byte)(version % 3);
+        Slots(root, 32, true, 1, 2, 1);
+        Put32(root, 40, major);
+        Put32(root, 48, major + 2);
+        Seal(root, 32);
+        var bytes = Enumerable.Range(0, length).Select(i => (byte)(128 + (i % 100))).ToArray();
+        Name(image, 2, bytes);
+        var encoding = Encoding.GetEncoding(28591);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw, new DiscUtils.FileSystemParameters { FileNameEncoding = encoding });
+        var name = encoding.GetString(bytes);
+        Assert.True(fs.FileExists(name));
+        Assert.Contains(name, fs.GetFiles("").Select(Path.GetFileName));
+        Assert.True(fs.Exists(name));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+    }
+
+    [Fact]
+    public void EmptyBatchKeepsItsLowerBound()
+    {
+        var image = Image();
+        var inode = RootInode(image);
+        Put32(inode, 4, Block * 4);
+        Put32(inode, 52, First + 3);
+        InodeChecksumTest.UpdateChecksum(inode, 2, Seed);
+        var root = Data(image, 0);
+        Slots(root, 32, true, 1, 2, 3);
+        Put32(root, 40, 0x40000000);
+        Put32(root, 48, 0x80000000);
+        Seal(root, 32);
+        Name(image, 2, "c"u8, 0);
+        Name(image, 3, "x"u8);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.Exists("x"));
+        Assert.Equal(new[] { "b", "x" }, fs.GetFiles("").Select(Path.GetFileName));
+        Assert.False(fs.Exists("x"));
+    }
+
+    [Fact]
+    public void DecreasingLegacyListingCannotAuthorizeSanitizedIdentity()
+    {
+        var image = Image(checksum: false);
+        var root = Data(image, 0);
+        Slots(root, 32, false, 1, 2, 2);
+        Put32(root, 40, uint.MaxValue);
+        Put32(root, 48, 0x80000000);
+        Name(image, 2, "a:b"u8);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.Exists("a_b"));
+        Assert.Contains("a_b", fs.GetFiles("").Select(Path.GetFileName));
+        Assert.False(fs.Exists("a_b"));
+        Assert.True(fs.FileExists("b"));
+    }
+
+    [Fact]
+    public void CleanCollisionMissExhaustsOnlyApplicableLeaves()
+    {
+        var image = Image();
+        Split(Data(image, 0), 32, true, 0x039c796d);
+        Name(image, 1, "x"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.Exists("b"));
+        Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+        Assert.Throws<FileNotFoundException>(() => fs.OpenFile("b", FileMode.Open, FileAccess.Read));
+        raw.Blocks.Clear();
+        Assert.True(fs.FileExists("c"));
+        Assert.True(fs.FileExists("c"));
+        Assert.Equal(new[] { 0, 2 }, raw.Blocks);
+    }
+
+    [Fact]
+    public void SelectedPathAvoidsInvalidSiblingPointer()
+    {
+        var image = Image();
+        var root = Data(image, 0);
+        Put32(root, 44, 3);
+        Seal(root, 32);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.Exists("b"));
+        Assert.False(fs.Exists("missing"));
+        Assert.Throws<IOException>(() => fs.Exists("c"));
+        Assert.Throws<IOException>(() => fs.GetFiles("").ToArray());
+        Assert.True(fs.FileExists("b"));
+        Assert.DoesNotContain(3, raw.Blocks);
+    }
+
+    [Fact]
+    public async Task PointOpenRetainsOrdinaryReadSemantics()
+    {
+        var image = Image();
+        Data(image, 2)[100] ^= 1;
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var stream = fs.OpenFile("b", FileMode.Open, FileAccess.Read);
+        var data = new byte[1];
+        Assert.Equal(0, stream.Read(data, 0, 1));
+        Assert.Equal(0, await stream.ReadAsync(data, 0, 1));
+        Assert.Throws<IOException>(() => fs.OpenFile("c", FileMode.Open, FileAccess.Read));
+    }
+
     private static Span<byte> RootInode(byte[] image) => image.AsSpan((5 * Block) + 128, 128);
 
     private static void Reject(byte[] image)
@@ -590,11 +1236,11 @@ public class HtreeTest
             Slots(root, 32, checksum, 3);
             var interior = Data(image, 3, size);
             Put16(interior, 4, size == 65536 ? ushort.MaxValue : size);
-            Slots(interior, 8, checksum, 2, 1, 1);
+            Split(interior, 8, checksum);
         }
         else
         {
-            Slots(root, 32, checksum, 2, 1, 1);
+            Split(root, 32, checksum);
         }
 
         InodeChecksumTest.UpdateChecksum(inode, 2, Seed);

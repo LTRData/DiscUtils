@@ -24,6 +24,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Vfs;
@@ -41,17 +42,22 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         internal HashSet<string> BeforeBarrier;
         internal long BarrierBlock;
         internal long NextOffset;
+        internal bool RoutesVerified;
+        internal Dictionary<string, DirEntry> Exceptions;
+        internal Dictionary<string, byte[]> OriginalNames;
     }
 
     private Listing listing;
     private Listing verifiedPrefix;
+    private Listing legacy;
+    private DirEntry lastMatch;
 
     private bool VerifyLeaves => Context.SuperBlock.HasMetadataChecksum
         && (Inode.Flags & InodeFlags.IndexedDirectory) == 0;
 
     public IReadOnlyDictionary<string, DirEntry> AllEntries => (listing ??= ReadEntries(null)).Entries;
 
-    private Listing ReadEntries(string lookup)
+    private Listing ReadEntries(string lookup, bool linear = false)
     {
         // Detach before extending. A failed read or partially decoded leaf must
         // never become visible to a later lookup or complete enumeration.
@@ -59,17 +65,12 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         verifiedPrefix = null;
         var entries = result.Entries;
         var content = FileContent;
-        var blockSize = (int)Context.SuperBlock.BlockSize;
-        if (blockSize is < 1024 or > 65536 || Inode.FileSize < 0 || (Inode.FileSize % blockSize) != 0)
-        {
-            throw new IOException("Invalid ext directory block or file size");
-        }
-
+        var blockSize = BlockSize();
         var blockData = ArrayPool<byte>.Shared.Rent(blockSize);
         try
         {
             var indexed = (Inode.Flags & InodeFlags.IndexedDirectory) != 0;
-            if (indexed && TryReadIndexed(entries, blockData, blockSize))
+            if (indexed && !linear && TryReadIndexed(result, blockData, blockSize))
             {
                 return result;
             }
@@ -108,7 +109,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     remaining = remaining[..^12];
                 }
 
-                ReadRecords(entries, remaining, pos);
+                ReadRecords(result, remaining, pos, indexed);
 
                 // Finish the matching leaf so a malformed suffix or duplicate cannot be hidden.
                 result.NextOffset = pos + blockSize;
@@ -126,7 +127,186 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         }
     }
 
-    private bool TryReadIndexed(FastDictionary<DirEntry> entries, byte[] buffer, int blockSize)
+    private int BlockSize()
+    {
+        var size = (int)Context.SuperBlock.BlockSize;
+        if (size is < 1024 or > 65536 || Inode.FileSize < 0 || (Inode.FileSize % size) != 0)
+        {
+            throw new IOException("Invalid ext directory block or file size");
+        }
+
+        return size;
+    }
+
+    private Htree ReadRoot(byte[] buffer, int size, bool lookup)
+    {
+        if (Inode.FileSize == 0)
+        {
+            throw new IOException($"Invalid ext directory index in empty inode {InodeNumber}");
+        }
+
+        var tree = new Htree(Context.SuperBlock, InodeNumber, Inode.FileSize / size, Inode.ChecksumSeed);
+        tree.ReadRoot(FileContent, buffer, lookup);
+        return tree;
+    }
+
+    private bool NeedsIdentityCheck(string name)
+        => Context.Options.FileNameEncoding != Encoding.UTF8 || name.IndexOf('_') >= 0 || name.IndexOf('\ufffd') >= 0;
+
+    private DirEntry LookupIndexed(string name)
+    {
+        if (lastMatch?.FileName == name)
+        {
+            return lastMatch;
+        }
+
+        // Lossy decoding and sanitization can map several byte strings to a single key.
+        // Establish uniqueness over all reached records before trusting such a key.
+        var ambiguous = NeedsIdentityCheck(name);
+        if (ambiguous)
+        {
+            listing ??= ReadEntries(null);
+        }
+
+        if (listing?.RoutesVerified == true)
+        {
+            if (listing.Exceptions != null && listing.Exceptions.TryGetValue(name, out var exception))
+            {
+                return exception;
+            }
+
+            return listing.Entries.TryGetValue(name, out var known) ? known : null;
+        }
+
+        byte[] bytes;
+        if (ambiguous)
+        {
+            // A legacy listing may have restarted on a decreasing boundary. Its names
+            // are still subject to the original point probe, using the stored bytes.
+            if (listing.OriginalNames == null || !listing.OriginalNames.TryGetValue(name, out bytes))
+            {
+                return null;
+            }
+        }
+        else
+        {
+            if (name.Length > 255 || Encoding.UTF8.GetByteCount(name) > 255)
+            {
+                return null;
+            }
+
+            bytes = Encoding.UTF8.GetBytes(name);
+            if (Encoding.UTF8.GetString(bytes) != name)
+            {
+                return null;
+            }
+        }
+
+        var size = BlockSize();
+        var buffer = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            var tree = ReadRoot(buffer, size, true);
+            if (tree.RequiresScan)
+            {
+                // A root format restart is independent of the key.
+                listing ??= ReadEntries(null, true);
+                listing.RoutesVerified = true;
+                return listing.Entries.TryGetValue(name, out var item) ? item : null;
+            }
+
+            var visited = new HashSet<uint>();
+            var prefix = new Listing();
+            foreach (var slot in tree.Walk(FileContent, buffer, tree.Hash(bytes)))
+            {
+                if (!visited.Add(slot.Block))
+                {
+                    continue;
+                }
+
+                var data = ReadLeaf(buffer, size, slot.Block);
+                ReadRecords(prefix, data, (long)slot.Block * size);
+                if (prefix.Entries.TryGetValue(name, out var match))
+                {
+                    // Retain one positive result for repeated path components. The
+                    // matching leaf and its entire candidate prefix are now valid.
+                    lastMatch = match;
+                    return match;
+                }
+            }
+
+            if (!tree.RequiresScan)
+            {
+                return null;
+            }
+
+            // Only a structural restart authorizes a linear lookup. A restart during
+            // enumeration alone must never authorize later point queries.
+            var fallback = legacy ??= listing ?? ReadEntries(null, true);
+            return fallback.Entries.TryGetValue(name, out var entry) ? entry : null;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private ReadOnlySpan<byte> ReadLeaf(byte[] buffer, int size, uint block)
+    {
+        FileContent.ReadExactly((long)block * size, buffer, 0, size);
+        var leaf = buffer.AsSpan(0, size);
+        if (Context.SuperBlock.HasMetadataChecksum)
+        {
+            ValidateLeaf(leaf, block);
+            return leaf[..^12];
+        }
+
+        if (BufferUtilities.IsAllZeros(leaf))
+        {
+            throw new IOException($"Invalid ext directory leaf in inode {InodeNumber} at block {block}");
+        }
+
+        return leaf;
+    }
+
+    /// <summary>
+    /// Keep a leaf's slot positions for repeated references. On ordered keys a slot
+    /// accepts majors from its masked lower bound up to the next unmasked boundary.
+    /// </summary>
+    private sealed class Leaf
+    {
+        internal readonly List<int> Positions = new();
+        internal readonly List<(DirEntry Entry, long Offset, uint Hash)> Entries = new();
+        internal uint? MaximumHash;
+        internal uint Floor;
+
+        internal bool Accepts(List<Htree.Slot> slots, uint hash)
+        {
+            var low = 0;
+            var high = Positions.Count - 1;
+            while (low <= high)
+            {
+                var mid = (low + high) / 2;
+                var pos = Positions[mid];
+                if ((slots[pos].Hash & ~1u) > hash)
+                {
+                    high = mid - 1;
+                }
+                else if (pos + 1 < slots.Count && slots[pos + 1].Hash <= hash)
+                {
+                    low = mid + 1;
+                }
+                else
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private bool TryReadIndexed(Listing result, byte[] buffer, int size)
     {
         if ((Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) == 0)
         {
@@ -138,66 +318,174 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return false;
         }
 
-        if (Inode.FileSize == 0)
-        {
-            throw new IOException($"Invalid ext directory index in empty inode {InodeNumber}");
-        }
-
-        var tree = new Htree(Context.SuperBlock, InodeNumber, Inode.FileSize / blockSize, Inode.ChecksumSeed);
-        var content = FileContent;
-        if (!tree.TryRead(content, buffer))
+        var tree = ReadRoot(buffer, size, false);
+        if (tree.RequiresScan)
         {
             return false;
         }
 
-        foreach (var block in tree.Leaves)
+        var slots = new List<Htree.Slot>();
+        var leaves = new SortedDictionary<uint, Leaf>();
+        foreach (var slot in tree.Walk(FileContent, buffer, null))
         {
-            var offset = (long)block * blockSize;
-            content.ReadExactly(offset, buffer, 0, blockSize);
-            var leaf = buffer.AsSpan(0, blockSize);
-            if (Context.SuperBlock.HasMetadataChecksum)
+            if (slots.Count != 0 && slot.Hash < slots[^1].Hash)
             {
-                ValidateLeaf(leaf, block);
-                leaf = leaf[..^12];
-            }
-            else if (BufferUtilities.IsAllZeros(leaf))
-            {
-                throw new IOException($"Invalid ext directory leaf in inode {InodeNumber} at block {block}");
+                if (Context.SuperBlock.HasMetadataChecksum)
+                {
+                    throw new IOException($"Invalid ext directory index in inode {InodeNumber} (decreasing node boundary)");
+                }
+
+                return false;
             }
 
-            ReadRecords(entries, leaf, offset);
+            if (!leaves.TryGetValue(slot.Block, out var leaf))
+            {
+                leaf = new Leaf();
+                leaves.Add(slot.Block, leaf);
+            }
+
+            leaf.Positions.Add(slots.Count);
+            slots.Add(slot);
         }
 
+        if (tree.RequiresScan)
+        {
+            return false;
+        }
+
+        // Keep physical I/O in logical file order. Reading a large fragmented directory
+        // in hash order repeatedly evicts the backing disk's cached blocks.
+        foreach (var pair in leaves)
+        {
+            var data = ReadLeaf(buffer, size, pair.Key);
+            var offset = (long)pair.Key * size;
+            var leaf = pair.Value;
+            while (!data.IsEmpty)
+            {
+                var entry = ReadRecord(data, out var length);
+                if (entry != null)
+                {
+                    var hash = tree.Hash(data.Slice(8, data[6]));
+                    leaf.Entries.Add((entry, offset, hash));
+                    if (!leaf.MaximumHash.HasValue || hash > leaf.MaximumHash.Value)
+                    {
+                        leaf.MaximumHash = hash;
+                    }
+                }
+
+                offset += length;
+                data = data[length..];
+            }
+        }
+
+        // The first batch includes the dot records. An odd boundary continues the
+        // batch, and an empty batch advances without raising its lower bound.
+        var floor = 0u;
+        var populated = true;
+        for (var i = 0; i < slots.Count; i++)
+        {
+            var slot = slots[i];
+            if (i != 0 && populated && (slot.Hash & 1) == 0)
+            {
+                floor = slot.Hash;
+                populated = false;
+            }
+
+            var leaf = leaves[slot.Block];
+            // Floors are monotone. The first occurrence admits every visible name.
+            if (leaf.Positions[0] == i)
+            {
+                leaf.Floor = floor;
+            }
+
+            populated |= leaf.MaximumHash >= floor;
+        }
+
+        // Preserve logical record order. Only store differences between listing and
+        // lookup, including names omitted by a batch but reachable by a point query.
+        var hidden = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var leaf in leaves.Values)
+        {
+            foreach (var (entry, offset, hash) in leaf.Entries)
+            {
+                var visible = hash >= leaf.Floor;
+                if (visible)
+                {
+                    if (hidden.Contains(entry.FileName))
+                    {
+                        throw Duplicate(entry, offset);
+                    }
+
+                    Add(result, entry, offset);
+                }
+                else if (result.Entries.ContainsKey(entry.FileName) || !hidden.Add(entry.FileName))
+                {
+                    throw Duplicate(entry, offset);
+                }
+
+                var reachable = leaf.Accepts(slots, hash);
+                if (visible != reachable)
+                {
+                    result.Exceptions ??= new Dictionary<string, DirEntry>(StringComparer.Ordinal);
+                    result.Exceptions[entry.FileName] = reachable ? entry : null;
+                }
+            }
+
+            leaf.Entries.Clear();
+        }
+
+        result.RoutesVerified = true;
         return true;
     }
 
-    private void ReadRecords(FastDictionary<DirEntry> entries, ReadOnlySpan<byte> remaining, long recordOffset)
+    private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length)
+    {
+        var record = new DirectoryRecord(Context.Options.FileNameEncoding);
+        length = record.ReadFrom(data);
+        if (record.Inode > Context.SuperBlock.InodesCount)
+        {
+            throw new IOException("Directory entry references an invalid inode");
+        }
+
+        return record.Inode != 0 && record.Name is not "." and not ".."
+            ? new DirEntry(record, Context.ReadInodeType)
+            : null;
+    }
+
+    private void ReadRecords(Listing result, ReadOnlySpan<byte> remaining, long recordOffset, bool legacyIndex = false)
     {
         while (!remaining.IsEmpty)
         {
-            var record = new DirectoryRecord(Context.Options.FileNameEncoding);
-            var length = record.ReadFrom(remaining);
-            if (record.Inode > Context.SuperBlock.InodesCount)
+            var entry = ReadRecord(remaining, out var length);
+            if (entry != null)
             {
-                throw new IOException("Directory entry references an invalid inode");
-            }
-
-            if (record.Inode != 0 && record.Name is not "." and not "..")
-            {
-                try
+                Add(result, entry, recordOffset);
+                if (legacyIndex && NeedsIdentityCheck(entry.FileName))
                 {
-                    entries.Add(new DirEntry(record, Context.ReadInodeType));
-                }
-                catch (ArgumentException ex) when (entries.TryGetValue(record.Name, out var previous))
-                {
-                    throw new IOException(
-                        $"Duplicate ext directory name '{record.Name}' in inode {InodeNumber} at offset {recordOffset} " +
-                        $"(inodes {previous.Record.Inode} and {record.Inode})", ex);
+                    result.OriginalNames ??= new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                    result.OriginalNames.Add(entry.FileName, remaining.Slice(8, remaining[6]).ToArray());
                 }
             }
 
             recordOffset += length;
             remaining = remaining[length..];
+        }
+    }
+
+    private IOException Duplicate(DirEntry entry, long offset)
+        => new($"Duplicate ext directory name '{entry.FileName}' in inode {InodeNumber} at offset {offset}");
+
+    private void Add(Listing result, DirEntry entry, long offset)
+    {
+        try
+        {
+            result.Entries.Add(entry);
+        }
+        catch (ArgumentException ex) when (result.Entries.TryGetValue(entry.FileName, out var previous))
+        {
+            throw new IOException(
+                $"Duplicate ext directory name '{entry.FileName}' in inode {InodeNumber} at offset {offset} " +
+                $"(inodes {previous.Record.Inode} and {entry.Record.Inode})", ex);
         }
     }
 
@@ -245,6 +533,12 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     public DirEntry GetEntryByName(string name)
     {
+        if ((Inode.Flags & InodeFlags.IndexedDirectory) != 0
+            && (Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) != 0)
+        {
+            return LookupIndexed(name);
+        }
+
         CheckLookup(name);
         if (listing != null || !VerifyLeaves)
         {
@@ -270,7 +564,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     }
 
     // Recursive searches already have the entry, but descent still requires a reachable name.
-    internal void CheckLookup(string name)
+    private void CheckLookup(string name)
     {
         var known = listing ?? verifiedPrefix;
         if (known?.BeforeBarrier != null && !known.BeforeBarrier.Contains(name))
@@ -283,6 +577,8 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     {
         // Clear cache
         listing = null;
+        legacy = null;
+        lastMatch = null;
         verifiedPrefix = null;
 
         throw new NotImplementedException();

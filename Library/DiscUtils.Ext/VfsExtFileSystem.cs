@@ -509,7 +509,13 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                 if (entry.IsDirectory)
                 {
                     // A listed name may be returned before descent requires pathname access.
-                    current.Parent.CheckLookup(child.FileName);
+                    var resolved = current.Parent.GetEntryByName(child.FileName)
+                        ?? throw new DirectoryNotFoundException($"No such directory: {fullPath}");
+                    if (resolved.Record.Inode != child.Record.Inode)
+                    {
+                        throw new IOException($"Invalid ext directory identity for {fullPath}");
+                    }
+
                     Push(OpenDirectory(entry), fullPath);
                 }
             }

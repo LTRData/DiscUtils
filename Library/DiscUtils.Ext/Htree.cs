@@ -6,45 +6,163 @@ using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
 
-/// <summary>Collects the distinct logical leaves of one indexed directory before any names are decoded.</summary>
+/// <summary>Reads either all index slots or just the candidate path and its continuations.</summary>
 internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockCount, uint seed)
 {
-    private readonly HashSet<uint> nodes = new();
+    internal readonly struct Slot(uint hash, uint block)
+    {
+        internal uint Hash { get; } = hash;
+        internal uint Block { get; } = block;
+    }
 
-    // Preserve logical file order, even when the index references a leaf more than once.
-    internal SortedSet<uint> Leaves { get; } = new();
+    private Slot[] root;
+    private bool interior;
+    private int version;
+
+    // Only explicit legacy format conditions can request a restart. A miss never sets this.
+    internal bool RequiresScan { get; private set; }
+
+    internal uint Hash(ReadOnlySpan<byte> name)
+        => DirectoryHash.Compute(name, version, superBlock.HashSeed).Major;
+
+    internal void ReadRoot(IBuffer content, byte[] buffer, bool lookup)
+    {
+        root = ReadIndex(content, buffer, default, lookup);
+        if (!RequiresScan)
+        {
+            interior = buffer[30] == 1;
+            version = buffer[28] + ((superBlock.Flags & 2) != 0 ? 3 : 0);
+        }
+    }
 
     /// <summary>
-    /// False requests one complete legacy scan. Never convert an I/O or integrity error to a restart.
-    /// LARGEDIR is unsupported, so the root can point through at most one interior level.
+    /// A null key walks the whole index. Each loop advances by slot, including over repeated
+    /// leaves. LARGEDIR is unsupported, so only one interior level is possible.
     /// </summary>
-    internal bool TryRead(IBuffer content, byte[] buffer)
+    internal IEnumerable<Slot> Walk(IBuffer content, byte[] buffer, uint? key)
     {
-        var size = (int)superBlock.BlockSize;
-        content.ReadExactly(0, buffer, 0, size);
-        var data = buffer.AsSpan(0, size);
-        if (!ReadIndex(data, 0))
+        var nodes = new HashSet<uint>();
+        var repeated = new HashSet<uint>();
+        if (interior)
         {
+            foreach (var slot in root)
+            {
+                if (!nodes.Add(slot.Block))
+                {
+                    repeated.Add(slot.Block);
+                }
+            }
+        }
+
+        var first = key.HasValue ? Select(root, key.Value) : 0;
+        for (var i = first; i < root.Length; i++)
+        {
+            var parent = root[i];
+            if (i != first && key.HasValue && (parent.Hash & ~1u) != key.Value)
+            {
+                yield break;
+            }
+
+            if (!ValidChild(0, parent.Block))
+            {
+                yield break;
+            }
+
+            if (!interior)
+            {
+                yield return parent;
+                continue;
+            }
+
+            if (repeated.Contains(parent.Block))
+            {
+                throw Invalid(0, $"repeated node {parent.Block}");
+            }
+
+            var children = ReadIndex(content, buffer, parent, key.HasValue);
+            if (RequiresScan)
+            {
+                yield break;
+            }
+
+            // The next root slot bounds this node even if the probe never enters its
+            // sibling. Legacy enumeration checks the flattened sequence in Directory.
+            if (superBlock.HasMetadataChecksum && i + 1 < root.Length && children[^1].Hash > root[i + 1].Hash)
+            {
+                throw Invalid(parent.Block, "decreasing hash boundary");
+            }
+
+            // After crossing a root boundary, continue at the left edge of the next node.
+            var start = i == first && key.HasValue ? Select(children, key.Value) : 0;
+            for (var j = start; j < children.Length; j++)
+            {
+                var child = children[j];
+                if (j != start && key.HasValue && (child.Hash & ~1u) != key.Value)
+                {
+                    yield break;
+                }
+
+                if (!ValidChild(parent.Block, child.Block))
+                {
+                    yield break;
+                }
+
+                if (nodes.Contains(child.Block))
+                {
+                    throw Invalid(parent.Block, $"node {child.Block} used as leaf");
+                }
+
+                yield return child;
+            }
+        }
+    }
+
+    // Match dx_probe's inclusive endpoints and lower midpoint even on unordered legacy
+    // tables. The low bit participates in selection, but not in continuation comparison.
+    private static int Select(Slot[] slots, uint key)
+    {
+        var low = 1;
+        var high = slots.Length - 1;
+        while (low <= high)
+        {
+            var mid = (low + high) / 2;
+            if (slots[mid].Hash > key)
+            {
+                high = mid - 1;
+            }
+            else
+            {
+                low = mid + 1;
+            }
+        }
+
+        return high;
+    }
+
+    private bool ValidChild(uint block, uint child)
+    {
+        if (child == 0 || child == block)
+        {
+            Restart(block, "cycle");
             return false;
         }
 
-        foreach (var node in nodes)
+        if (child >= blockCount)
         {
-            content.ReadExactly((long)node * size, buffer, 0, size);
-            if (!ReadIndex(data, node))
-            {
-                return false;
-            }
+            throw Invalid(block, $"child {child} outside directory");
         }
 
         return true;
     }
 
-    private bool ReadIndex(ReadOnlySpan<byte> data, uint block)
+    private Slot[] ReadIndex(IBuffer content, byte[] buffer, Slot index, bool lookup)
     {
+        var block = index.Block;
+        var size = (int)superBlock.BlockSize;
+        content.ReadExactly((long)block * size, buffer, 0, size);
+        var data = buffer.AsSpan(0, size);
         var checksum = superBlock.HasMetadataChecksum;
         var offset = 8;
-        var interior = false;
         var shortened = false;
         if (block == 0)
         {
@@ -67,7 +185,6 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             }
 
             offset = 24 + infoLength;
-            interior = data[30] == 1;
         }
         else if (!IsNode(data))
         {
@@ -98,56 +215,34 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             return Restart(block, "hash mode or depth");
         }
 
-        // Slot zero holds limit/count in place of its hash. The low hash bit
-        // marks continuation, so equal boundaries must still visit every child.
-        var previous = 0u;
-        for (var pos = offset; pos < used; pos += 8)
+        var slots = new Slot[count];
+        for (var i = 0; i < count; i++)
         {
-            if (pos != offset)
+            var pos = offset + (i * 8);
+            // Slot zero stores limit/count. Its implicit key includes the parent's
+            // continuation bit and is zero only by default at the root.
+            var hash = i == 0 ? index.Hash : EndianUtilities.ToUInt32LittleEndian(data[pos..]);
+            if (i != 0 && hash < slots[i - 1].Hash && (checksum || !lookup))
             {
-                var hash = EndianUtilities.ToUInt32LittleEndian(data[pos..]);
-                if (hash < previous)
-                {
-                    return Restart(block, "decreasing hash boundary");
-                }
-
-                previous = hash;
+                return Restart(block, "decreasing hash boundary");
             }
 
-            var child = EndianUtilities.ToUInt32LittleEndian(data[(pos + 4)..]) & 0x0fffffff;
-            if (child == 0 || child == block)
-            {
-                return Restart(block, "cycle");
-            }
-
-            if (child >= blockCount)
-            {
-                throw Invalid(block, $"child {child} outside directory");
-            }
-
-            if (interior)
-            {
-                if (!nodes.Add(child))
-                {
-                    throw Invalid(block, $"repeated node {child}");
-                }
-            }
-            else
-            {
-                if (nodes.Contains(child))
-                {
-                    throw Invalid(block, $"node {child} used as leaf");
-                }
-
-                Leaves.Add(child);
-            }
+            slots[i] = new Slot(hash, EndianUtilities.ToUInt32LittleEndian(data[(pos + 4)..]) & 0x0fffffff);
         }
 
-        return true;
+        return slots;
     }
 
-    private bool Restart(uint block, string reason)
-        => superBlock.HasMetadataChecksum ? throw Invalid(block, reason) : false;
+    private Slot[] Restart(uint block, string reason)
+    {
+        if (superBlock.HasMetadataChecksum)
+        {
+            throw Invalid(block, reason);
+        }
+
+        RequiresScan = true;
+        return Array.Empty<Slot>();
+    }
 
     private IOException Invalid(uint block, string reason)
         => new($"Invalid ext directory index in inode {inodeNumber} at block {block} ({(block == 0 ? "root" : "node")}): {reason}");
