@@ -29,6 +29,7 @@ public class SymbolicLinkTest
     {
         var target = new string('x', size);
         var image = LinkImage(target, slow, ea);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Inode + 12), 17);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(Inode + 2), 123);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(Inode + 24), 456);
         BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Inode + 16), 31);
@@ -41,12 +42,18 @@ public class SymbolicLinkTest
             Assert.Equal(14, info.UnixInfo.Inode);
             Assert.Equal(UnixFileType.Link, info.UnixInfo.FileType);
             Assert.Equal(511, (int)info.UnixInfo.Permissions);
+            Assert.Equal(123u, info.RawUserId);
+            Assert.Equal(456u, info.RawGroupId);
+            Assert.Null(info.BirthTimeUtc);
+            Assert.Equal(new DateTime(1970, 1, 1, 0, 0, 17, DateTimeKind.Utc), info.ChangeTimeUtc);
             Assert.Equal(123, info.UnixInfo.UserId);
             Assert.Equal(456, info.UnixInfo.GroupId);
             Assert.Equal(1, info.UnixInfo.LinkCount);
             Assert.Equal(new DateTime(1970, 1, 1, 0, 0, 31, DateTimeKind.Utc), info.LastWriteTimeUtc);
             info.UnixInfo.Inode = 0;
             var exact = fs.GetRawFileInfoNoFollow(path);
+            Assert.Equal(info.ChangeTimeUtc, exact.ChangeTimeUtc);
+            Assert.Equal(info.RawUserId, exact.RawUserId);
             Assert.Equal(14, exact.UnixInfo.Inode);
             Assert.Equal(size, exact.Length);
             fs.ReadRawLink(path)[0] = 0;

@@ -31,6 +31,12 @@ public class InodeChecksumTest
         Assert.Equal((long)FileNumber, fs.GetUnixFileInfo("file").Inode);
         Assert.Equal((long)FileNumber, fs.GetUnixFileInfo("alias").Inode);
         Assert.Equal(2, fs.GetUnixFileInfo("alias").LinkCount);
+        var original = fs.GetFileInfoNoFollow("file");
+        original.UnixInfo.UserId = -1;
+        var alias = fs.GetRawFileInfoNoFollow(["alias"u8.ToArray()]);
+        Assert.Equal(original.RawUserId, alias.RawUserId);
+        Assert.Equal(original.BirthTimeUtc, alias.BirthTimeUtc);
+        Assert.Equal(original.ChangeTimeUtc, alias.ChangeTimeUtc);
         Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
         Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("alias"));
         Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
@@ -55,6 +61,7 @@ public class InodeChecksumTest
         CheckNames(fs);
         AssertChecksumError(() => fs.FileExists("file"), FileNumber);
         AssertChecksumError(() => fs.GetUnixFileInfo("alias"), FileNumber);
+        AssertChecksumError(() => fs.GetFileInfoNoFollow("alias"), FileNumber);
         Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
         AssertChecksumError(() => fs.GetFileLength("file"), FileNumber);
 

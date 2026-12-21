@@ -21,6 +21,7 @@ public class InodeTimeTest
     [InlineData(256, 16)]
     [InlineData(256, 20)]
     [InlineData(256, 24)]
+    [InlineData(256, 32)]
     [InlineData(256, 128)]
     public void EachFieldRequiresItsOwnDeclaredSpace(int inodeSize, int extraSize)
     {
@@ -41,7 +42,11 @@ public class InodeTimeTest
         using var fs = new ExtFileSystem(raw);
         var change = extraSize >= 8 ? Utc(4294967294, 1) : Utc(-2);
         var birth = extraSize >= 24 ? Utc(4294967296, 4) : Epoch;
-        Check(extraSize >= 20 ? birth : change, fs.GetCreationTimeUtc("file"));
+        var metadata = fs.GetFileInfoNoFollow("file");
+        Check(change, metadata.ChangeTimeUtc);
+        Assert.Equal(extraSize >= 20 ? birth : (DateTime?)null, metadata.BirthTimeUtc);
+        Check(extraSize >= 20 ? birth : change, metadata.CreationTimeUtc);
+        Check(metadata.CreationTimeUtc, fs.GetCreationTimeUtc("file"));
         Check(extraSize >= 12 ? Utc(8589934589, 2) : Utc(-3), fs.GetLastWriteTimeUtc("file"));
         Check(extraSize >= 16 ? Utc(12884901887, 3) : Utc(-1), fs.GetLastAccessTimeUtc("file"));
     }
@@ -62,15 +67,20 @@ public class InodeTimeTest
         SetTimes(image, FileOffset, low, epoch);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
+        var metadata = fs.GetRawFileInfo(["file"u8.ToArray()]);
+        Check(Utc(expected), metadata.ChangeTimeUtc);
+        Check(Utc(expected), Assert.IsType<DateTime>(metadata.BirthTimeUtc));
         Check(Utc(expected), fs.GetCreationTimeUtc("file"));
         Check(Utc(expected), fs.GetLastAccessTimeUtc("file"));
         Check(Utc(expected), fs.GetLastWriteTimeUtc("file"));
     }
 
     [Theory]
+    [InlineData(0, 0)]
     [InlineData(1, 0)]
     [InlineData(99, 0)]
     [InlineData(100, 1)]
+    [InlineData(101, 1)]
     [InlineData(199, 1)]
     [InlineData(999999999, 9999999)]
     [InlineData(1000000000, 10000000)]
@@ -81,6 +91,9 @@ public class InodeTimeTest
         SetTimes(image, FileOffset, -1, nanoseconds << 2);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
+        var metadata = fs.GetRawFileInfoNoFollow(["file"u8.ToArray()]);
+        Check(Utc(-1, ticks), metadata.ChangeTimeUtc);
+        Check(Utc(-1, ticks), Assert.IsType<DateTime>(metadata.BirthTimeUtc));
         var file = fs.GetFileInfo("file");
         Check(Utc(-1, ticks), file.CreationTimeUtc);
         Check(Utc(-1, ticks), file.LastWriteTimeUtc);
@@ -105,6 +118,9 @@ public class InodeTimeTest
             image[offset] ^= 1; // Change a permission bit without changing the file type.
             using var raw = new MemoryStream(image, writable: false);
             using var fs = new ExtFileSystem(raw);
+            var metadata = fs.GetFileInfoNoFollow(path);
+            Check(Utc(100 + i + ((long)i << 32), 1), metadata.ChangeTimeUtc);
+            Check(Epoch, Assert.IsType<DateTime>(metadata.BirthTimeUtc));
             Check(Epoch, fs.GetCreationTimeUtc(path));
             Check(Utc(1), fs.GetLastAccessTimeUtc(path));
             Check(Utc(2), fs.GetLastWriteTimeUtc(path));
@@ -122,9 +138,41 @@ public class InodeTimeTest
         Put(image, FileOffset + field, value);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("file"));
         Assert.Throws<IOException>(() => fs.GetCreationTimeUtc("file"));
         Check(Epoch, fs.GetLastAccessTimeUtc("dir"));
         Assert.Throws<IOException>(() => fs.GetLastWriteTimeUtc("file"));
+    }
+
+    [Theory]
+    [InlineData(0u, 65534u)]
+    [InlineData(65535u, 65536u)]
+    [InlineData(0x7fffffffu, 0x80000000u)]
+    [InlineData(0x8000ffffu, 0xffff0000u)]
+    [InlineData(uint.MaxValue, uint.MaxValue)]
+    public void StoredIdsSurviveMutationAndDisposal(uint user, uint group)
+    {
+        var image = Image(256);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(FileOffset + 2), unchecked((ushort)user));
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(FileOffset + 24), unchecked((ushort)group));
+        Put(image, FileOffset + 120, unchecked((int)((user >> 16) | (group & 0xffff0000))));
+        ExtFileMetadata metadata;
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            metadata = fs.GetFileInfoNoFollow("file");
+            Assert.Equal(unchecked((int)user), metadata.UnixInfo.UserId);
+            Assert.Equal(unchecked((int)group), metadata.UnixInfo.GroupId);
+            metadata.UnixInfo.UserId = 1;
+            metadata.UnixInfo.GroupId = 2;
+            Assert.Throws<FileNotFoundException>(() => fs.GetFileInfoNoFollow("missing"));
+            var exact = fs.GetRawFileInfo(["file"u8.ToArray()]);
+            Assert.Equal(user, exact.RawUserId);
+            Assert.Equal(group, exact.RawGroupId);
+        }
+
+        Assert.Equal(user, metadata.RawUserId);
+        Assert.Equal(group, metadata.RawGroupId);
     }
 
     private static DateTime Utc(long seconds, int ticks = 0)
@@ -139,6 +187,8 @@ public class InodeTimeTest
     private static void SetTimes(byte[] image, int offset, int low, int extra)
     {
         Put(image, offset + 128, 24);
+        Put(image, offset + 12, low);
+        Put(image, offset + 132, extra);
         Put(image, offset + 8, low);
         Put(image, offset + 16, low);
         Put(image, offset + 144, low);
@@ -148,7 +198,7 @@ public class InodeTimeTest
     }
 
     // One group with a root directory at block 10 and two named inodes.
-    private static byte[] Image(int inodeSize)
+    internal static byte[] Image(int inodeSize)
     {
         var image = new byte[16 * Block];
         Put(image, Block, 16);

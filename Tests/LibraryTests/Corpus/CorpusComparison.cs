@@ -20,6 +20,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
     CorpusNames names, CorpusLimits limits)
 {
     private const int MaxDepth = 64;
+    private int _absentBirthTimes;
     private readonly Dictionary<string, DirectoryListing> _listings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _directories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
@@ -132,6 +133,11 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             report.FinishEntry(path);
         }
 
+        if (_absentBirthTimes != 0)
+        {
+            report.Note("unobserved", "/", $"btime absent on both sides for {_absentBirthTimes} entries");
+        }
+
         if (report.Entries == 0)
         {
             report.Fail("view", "/", "Listed volume has no root");
@@ -172,7 +178,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         Available("atime");
         Available("mtime");
         Available("btime");
-        Available("ctime", unsupported: true);
+        Available("ctime", unsupported: !session.IsExt);
         Available("target", unsupported: !session.SupportsLinkMetadata);
         if (type == "symlink")
         {
@@ -267,12 +273,15 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
         if (result.Info != null)
         {
-            Metadata(path, entry, result.Info);
+            Metadata(path, entry, result.Info, result.Metadata);
         }
 
         Time(path, entry, "mtime", f => components == null ? f.GetLastWriteTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).LastWriteTimeUtc);
         Time(path, entry, "atime", f => components == null ? f.GetLastAccessTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).LastAccessTimeUtc);
-        Time(path, entry, "btime", f => components == null ? f.GetCreationTimeUtc(name) : ((ExtFileSystem)f).GetRawFileInfo(components).CreationTimeUtc);
+        if (result.Metadata == null)
+        {
+            Time(path, entry, "btime", f => f.GetCreationTimeUtc(name));
+        }
 
         if (type == "file")
         {
@@ -396,15 +405,14 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             return;
         }
 
-        Metadata(path, entry, info);
+        Metadata(path, entry, info, metadata);
         if (Number(Get(entry, "size")) is { } length)
         {
             report.CompareAttempt("link-length", path, length == metadata.Length, $"link size {metadata.Length}, view {length}");
         }
 
-        LinkTime("mtime", metadata.LastWriteTimeUtc);
-        LinkTime("atime", metadata.LastAccessTimeUtc);
-        LinkTime("btime", metadata.CreationTimeUtc);
+        ExtTime(path, "mtime", Get(entry, "mtime"), metadata.LastWriteTimeUtc);
+        ExtTime(path, "atime", Get(entry, "atime"), metadata.LastAccessTimeUtc);
 
         var errno = Get(errors, "readlink") as string;
         var target = Get(entry, "target") as string;
@@ -434,19 +442,6 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             var equal = expected.AsSpan().SequenceEqual(actual);
             report.Compare("target", path, equal, equal ? string.Empty : $"view {Hex(expected)}, read {Hex(actual)}");
-        }
-
-        void LinkTime(string field, DateTime actual)
-        {
-            if (Get(entry, field) is string iso)
-            {
-                // The Linux view has nanoseconds. The inode projection truncates to 100 ns.
-                var dot = iso.IndexOf('.');
-                var ticks = dot >= 0 && iso.Length == dot + 11 && iso[^1] == 'Z' ? iso[..(dot + 8)] + "Z" : iso;
-                var expectedTime = DateTimeOffset.Parse(ticks, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                report.CompareAttempt(field, path, actual == expectedTime.UtcDateTime,
-                    $"{field} view {iso}, read {actual:O}", "time");
-            }
         }
     }
 
@@ -478,7 +473,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }, info, metadata);
     }
 
-    private void Metadata(string path, Row entry, UnixFileSystemInfo info)
+    private void Metadata(string path, Row entry, UnixFileSystemInfo info, ExtFileMetadata? metadata)
     {
         if (Get(entry, "mode_octal") is string text)
         {
@@ -489,8 +484,15 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
         if (Get(entry, "owner") is Row owner && Number(Get(owner, "uid")) is { } uid && Number(Get(owner, "gid")) is { } gid)
         {
-            report.CompareAttempt("owner", path, uid == (uint)info.UserId && gid == (uint)info.GroupId,
-                $"view {uid}:{gid}, read {(uint)info.UserId}:{(uint)info.GroupId}");
+            var user = metadata?.RawUserId ?? unchecked((uint)info.UserId);
+            var group = metadata?.RawGroupId ?? unchecked((uint)info.GroupId);
+            report.CompareAttempt("owner", path, uid == user && gid == group, $"view {uid}:{gid}, read {user}:{group}");
+        }
+
+        if (metadata != null)
+        {
+            ExtTime(path, "ctime", Get(entry, "ctime"), metadata.ChangeTimeUtc);
+            ExtTime(path, "btime", Get(entry, "btime"), metadata.BirthTimeUtc);
         }
 
         if (Number(Get(entry, "nlink")) is { } nlink)
@@ -508,10 +510,133 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
+    private void ExtTime(string path, string field, object? reference, DateTime? actual, bool attempted = false)
+    {
+        if (reference == null)
+        {
+            if (field == "btime")
+            {
+                if (actual.HasValue)
+                {
+                    report.Note("unobserved", path, "btime missing reference");
+                }
+                else
+                {
+                    _absentBirthTimes++;
+                }
+            }
+
+            return;
+        }
+
+        if (reference is not string iso || !TryExtTime(iso, extFixture != null && field == "btime", out var expected, out var carried))
+        {
+            report.Fail("reference", path, $"{field} invalid UTC timestamp {reference}");
+            return;
+        }
+
+        if (carried)
+        {
+            report.Note("normalized", path, $"{field} view {iso}, carried nanoseconds to {expected:O}");
+        }
+
+        if (!attempted)
+        {
+            report.Field(field).Attempted++;
+        }
+
+        var equal = actual == expected;
+        report.Compare(field, path, equal, equal ? string.Empty :
+            $"{field} view {iso}, read {actual?.ToString("O", CultureInfo.InvariantCulture) ?? "unavailable"}", "time");
+    }
+
+    // Work from the signed whole second so sub-tick fractions truncate even before 1970.
+    private static bool TryExtTime(string iso, bool linuxBirth, out DateTime value, out bool carried)
+    {
+        value = default;
+        carried = false;
+        if (iso.Length < 20 || iso[^1] != 'Z' ||
+            !DateTime.TryParseExact(iso[..19], "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out value))
+        {
+            return false;
+        }
+
+        if (iso.Length == 20)
+        {
+            return true;
+        }
+
+        if (iso[19] != '.' || iso.Length == 21)
+        {
+            return false;
+        }
+
+        var digits = iso.Length - 21;
+        var ticks = 0;
+        for (var i = 0; i < digits; i++)
+        {
+            var digit = iso[20 + i] - '0';
+            if (digit is < 0 or > 9)
+            {
+                return false;
+            }
+
+            if (i < 7)
+            {
+                ticks = (ticks * 10) + digit;
+            }
+        }
+
+        for (var i = digits; i < 7; i++)
+        {
+            ticks *= 10;
+        }
+
+        // The Linux ext fixture writer can print an unnormalized 30-bit ns word for crtime.
+        if (linuxBirth && digits == 10 && iso[20] == '1')
+        {
+            var nanos = int.Parse(iso[20..^1], CultureInfo.InvariantCulture);
+            if (nanos <= 0x3fffffff)
+            {
+                ticks = nanos / 100;
+                carried = true;
+            }
+        }
+
+        if (ticks > DateTime.MaxValue.Ticks - value.Ticks)
+        {
+            return false;
+        }
+
+        value = value.AddTicks(ticks);
+        return true;
+    }
+
     private void Time(string path, Row entry, string field, Func<DiscFileSystem, DateTime> read)
     {
-        if (Get(entry, field) is not string iso) { return; }
-        // Keep the original whole-second comparison. Birth time and inode change time are distinct.
+        var reference = Get(entry, field);
+        if (reference == null)
+        {
+            return;
+        }
+
+        if (session.IsExt)
+        {
+            if (session.Run(path, field, read, out var value))
+            {
+                ExtTime(path, field, reference, value, attempted: true);
+            }
+
+            return;
+        }
+
+        // Other filesystems retain the original whole-second comparison.
+        if (reference is not string iso)
+        {
+            return;
+        }
+
         var dot = iso.IndexOf('.');
         var whole = dot < 0 ? iso : iso.Substring(0, dot) + "Z";
         var expected = DateTimeOffset.Parse(whole, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);

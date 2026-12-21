@@ -27,7 +27,9 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
     private Image? _image;
     private bool _stopped;
 
-    internal bool SupportsLinkMetadata { get; private set; }
+    internal bool IsExt { get; private set; }
+
+    internal bool SupportsLinkMetadata => IsExt;
 
     private bool Wait(Task task, string path, string operation, TimeSpan? timeout = null)
     {
@@ -135,7 +137,7 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
             }
 
             _image = task.Result;
-            SupportsLinkMetadata = _image.FileSystem is DiscUtils.Ext.ExtFileSystem;
+            IsExt = _image.FileSystem is DiscUtils.Ext.ExtFileSystem;
             return retry || report.Compare("mount", "/", !refused, "Linux refused, reader opened", "unexpected-open");
         }
         catch (AggregateException e)

@@ -48,7 +48,13 @@ public class RawNameTest
     public async Task DisplayCollisionCannotChooseTheWrongFile(bool rawFirst)
     {
         byte[][] names = ["a_b"u8.ToArray(), "a\\b"u8.ToArray(), "a*b"u8.ToArray(), "a?b"u8.ToArray(), "a:b"u8.ToArray()];
-        using var stream = new MemoryStream(Image(names), writable: false);
+        var image = Image(names);
+        for (var i = 0; i < names.Length; i++)
+        {
+            image[(4 * Block) + ((10 + i) * 128) + 2] = (byte)(11 + i);
+        }
+
+        using var stream = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(stream);
         if (!rawFirst)
         {
@@ -65,6 +71,8 @@ public class RawNameTest
             Assert.Equal(11 + i, entry.Inode);
             var info = fs.GetRawFileInfo([entry.GetNameBytes()]);
             Assert.Equal(entry.Inode, info.UnixInfo.Inode);
+            Assert.Equal((uint)(11 + i), info.RawUserId);
+            Assert.Equal(info.RawUserId, fs.GetRawFileInfoNoFollow([names[i]]).RawUserId);
             Assert.Equal(2, info.Length);
             info.UnixInfo.Inode = 0;
             Assert.Equal(entry.Inode, fs.GetRawFileInfo([names[i]]).UnixInfo.Inode);

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -65,11 +66,11 @@ public class CorpusComparisonTests
         public override int ReadByte() => throw new IOException("read");
     }
 
-    private static string Compare(string text, Func<CorpusSession.Image> open, int differences, CorpusLimits? limits = null)
+    private static string Compare(string text, Func<CorpusSession.Image> open, int differences, CorpusLimits? limits = null, string? extFixture = null)
     {
         using var output = new StringWriter();
         var report = new CorpusReport(output);
-        CorpusFixture.Compare(report, () => new StringReader(text), open, requestedLimits: limits ?? CorpusLimits.Default);
+        CorpusFixture.Compare(report, () => new StringReader(text), open, extFixture, requestedLimits: limits ?? CorpusLimits.Default);
         var rows = output.ToString();
         Assert.Contains($"result\t/\tdifferences={differences} ", rows);
         Assert.Equal(differences, report.Count);
@@ -89,6 +90,110 @@ public class CorpusComparisonTests
     }
 
     private const string LinkRoot = Root + "\n" + """{"path":"/file","type":"file"}""" + "\n";
+
+    [Fact]
+    public void CreationFallbackNeverVerifiesBirthEvenAtEpoch()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","ctime":"1970-01-01T00:00:00Z","btime":"1970-01-01T00:00:00Z"}
+            {"path":"/link","type":"symlink","ctime":"1970-01-01T00:00:00.000000099Z","btime":"1970-01-01T00:00:00Z","target":"gone"}
+            """, () => LinkReader("gone"), 2);
+        Assert.Contains("ctime available=2 attempted=2 compared=2 matched=2", rows);
+        Assert.Contains("btime available=2 attempted=2 compared=2 matched=0", rows);
+        Assert.Contains("time\t/link\tbtime view 1970-01-01T00:00:00Z, read unavailable", rows);
+        Assert.Contains("btime absent on both sides for 1 entries", rows);
+        Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+    }
+
+    private static CorpusSession.Image TimeReader()
+    {
+        var image = Ext.InodeTimeTest.Image(256);
+        var file = image.AsSpan((4 * 1024) + (10 * 256), 256);
+        BinaryPrimitives.WriteInt32LittleEndian(file[12..], -1);
+        BinaryPrimitives.WriteUInt16LittleEndian(file[128..], 24);
+        BinaryPrimitives.WriteUInt32LittleEndian(file[132..], 400);
+        BinaryPrimitives.WriteUInt32LittleEndian(file[148..], 0xfffffffc);
+        BinaryPrimitives.WriteUInt16LittleEndian(file[2..], ushort.MaxValue);
+        BinaryPrimitives.WriteUInt16LittleEndian(file[120..], ushort.MaxValue);
+        var stream = new MemoryStream(image, writable: false);
+        return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+    }
+
+    [Fact]
+    public void OnlyLinuxExtBirthCarriesTheUnnormalizedNanosecondWord()
+    {
+        var view = Root + "\n" + """
+            {"path":"/file","type":"file","owner":{"uid":4294967295,"gid":0},"ctime":"1969-12-31T23:59:59.000000199Z","btime":"1970-01-01T00:00:00.1073741823Z"}
+            {"path":"/dir","type":"dir","atime":"1970-01-01T00:00:00.0Z"}
+            """;
+        var rows = Compare(view, TimeReader, 0, extFixture: "synthetic");
+        Assert.Contains("normalized\t/file\tbtime", rows);
+        Assert.Contains("ctime available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("owner available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("time\t/file\tbtime", Compare(view, TimeReader, 1));
+    }
+
+    [Fact]
+    public void MetadataDifferencesAreCountedIndependently()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","owner":{"uid":65534,"gid":0},"ctime":"1969-12-31T23:59:59.000000099Z","mtime":"1970-01-01T00:00:00.000000100Z"}
+            {"path":"/dir","type":"dir"}
+            """, TimeReader, 3);
+        Assert.Contains("owner\t/file\tview 65534:0, read 4294967295:0", rows);
+        Assert.Contains("ctime available=1 attempted=1 compared=1 matched=0", rows);
+        Assert.Contains("mtime available=1 attempted=1 compared=1 matched=0", rows);
+        Assert.Contains("btime missing reference", rows);
+    }
+
+    [Theory]
+    [InlineData("1970-01-01T00:00:00.Z")]
+    [InlineData("1970-01-01T00:00:00.0000000xZ")]
+    [InlineData("9999-12-31T23:59:59.1000000000Z")]
+    public void MalformedBirthReferenceIsNotAReaderError(string timestamp)
+    {
+        var rows = Compare(LinkRoot + $$"""
+            {"path":"/link","type":"symlink","btime":"{{timestamp}}","target":"gone"}
+            """, () => LinkReader("gone"), 1, extFixture: "synthetic");
+        Assert.Contains("reference\t/link\tbtime invalid", rows);
+        Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+    }
+
+    [Fact]
+    public void InvalidTimeTypeCannotEstablishAbsenceOrBlockTheLink()
+    {
+        var rows = Compare(LinkRoot + """
+            {"path":"/link","type":"symlink","btime":0,"target":"gone"}
+            """, () => LinkReader("gone"), 1);
+        Assert.Contains("reference\t/link\tbtime invalid", rows);
+        Assert.Contains("btime available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+    }
+
+    [Theory]
+    [InlineData("1000000000", true)]
+    [InlineData("1073741824", false)]
+    [InlineData("9999999999", false)]
+    public void NanosecondCarryStaysWithinTheStoredRange(string fraction, bool normalized)
+    {
+        var view = Root + "\n" + $$"""
+            {"path":"/file","type":"file","btime":"1970-01-01T00:00:00.{{fraction}}Z"}
+            {"path":"/dir","type":"dir"}
+            """;
+        var rows = Compare(view, TimeReader, 1, extFixture: "synthetic");
+        Assert.Equal(normalized, rows.Contains("normalized\t/file\tbtime"));
+        Assert.Contains("btime available=1 attempted=1 compared=1 matched=0", rows);
+    }
+
+    [Fact]
+    public void GenericUnixReaderStillReportsChangeTimeAsUnsupported()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","ctime":"1970-01-01T00:00:00Z"}
+            """, () => new(new Reader("file")), 0);
+        Assert.Contains("unsupported\t/\tctime", rows);
+        Assert.Contains("ctime available=1 attempted=0", rows);
+    }
 
     [Fact]
     public void LinkTargetIsIndependentOfTheReferent()
@@ -129,17 +234,19 @@ public class CorpusComparisonTests
         Ext.DirectoryRecordTest.Link(image, 13, "gone");
         var rows = Compare(LinkRoot + """
             {"path":"/�ne","type":"dir","name_raw":"ff6e65","object":12}
-            {"path":"/�ne/sub","type":"symlink","object":13,"target":"gone"}
+            {"path":"/�ne/sub","type":"symlink","object":13,"target":"gone","ctime":"1970-01-01T00:00:00Z"}
             """, () => new(new DiscUtils.Ext.ExtFileSystem(new MemoryStream(image, writable: false))), 0);
         Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("ctime available=1 attempted=1 compared=1 matched=1", rows);
     }
 
     [Fact]
     public void ReadLinkErrorIsNotAnInodeError()
     {
         var rows = Compare(LinkRoot + """
-            {"path":"/link","type":"symlink","object":14,"size":4,"errors":{"readlink":"EIO"}}
+            {"path":"/link","type":"symlink","object":14,"size":4,"ctime":"1970-01-01T00:00:00Z","errors":{"readlink":"EIO"}}
             """, () => LinkReader("file", true), 0);
+        Assert.Contains("ctime available=1 attempted=1 compared=1 matched=1", rows);
         Assert.Contains("error.readlink available=1 attempted=1 compared=1 matched=1", rows);
         Assert.Contains("link-length available=1 attempted=1 compared=1 matched=1", rows);
         Assert.DoesNotContain("error.lstat", rows);
@@ -167,6 +274,7 @@ public class CorpusComparisonTests
             return ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link");
         }, out _, timeout: TimeSpan.FromMilliseconds(10)));
         Assert.True(session.Run("/link", "readlink", fs => ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link"), out var target));
+        Assert.True(session.IsExt);
         Assert.Equal("file", target);
         Assert.Equal(2, opens);
     }
