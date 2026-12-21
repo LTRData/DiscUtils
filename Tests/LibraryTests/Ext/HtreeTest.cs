@@ -968,6 +968,9 @@ public class HtreeTest
         Assert.Equal(12, first.Inode);
         Assert.Throws<DirectoryNotFoundException>(() => fs.GetRawDirectoryEntries([first.GetNameBytes()]));
         Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo([first.GetNameBytes()]));
+        Assert.Throws<FileNotFoundException>(() => fs.ReadRawLink([first.GetNameBytes()]));
+        Assert.Throws<FileNotFoundException>(() => fs.GetFileInfoNoFollow("a"));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetRawFileInfoNoFollow([first.GetNameBytes(), "x"u8.ToArray()]));
         Assert.DoesNotContain(3, raw.Blocks);
         Assert.Equal(11, fs.GetRawFileInfo(["c"u8.ToArray(), "x"u8.ToArray()]).UnixInfo.Inode);
     }

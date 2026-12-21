@@ -33,30 +33,49 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
     public Symlink(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode) { }
 
-    public string TargetPath
+    public string TargetPath => ReadLink().Replace('/', Path.DirectorySeparatorChar);
+
+    // Resident bytes are inode metadata. Checking them must never fetch a slow target.
+    internal void ValidateFastTarget()
     {
-        get
+        if (Inode.FastSymlink is { } data)
         {
-            var data = Inode.FastSymlink ?? FileContent.ReadExactly(0, (int)FileLength);
-            if (Array.IndexOf(data, (byte)0) >= 0)
+            ValidateTarget(data);
+        }
+    }
+
+    private static void ValidateTarget(byte[] data)
+    {
+        if (Array.IndexOf(data, (byte)0) >= 0)
+        {
+            throw new IOException("Invalid null byte in ext symbolic link");
+        }
+    }
+
+    // Inode.IsFastSymlink bounds both representations to 1..block size - 1.
+    // Only the resident representation shares storage with a cached inode.
+    internal byte[] ReadRawLink()
+    {
+        var data = Inode.FastSymlink ?? FileContent.ReadExactly(0, (int)FileLength);
+        ValidateTarget(data);
+        return Inode.FastSymlink == null ? data : (byte[])data.Clone();
+    }
+
+    internal string ReadLink()
+    {
+        try
+        {
+            var target = Context.Options.FileNameEncoding.GetString(ReadRawLink());
+            if (target.Length == 0)
             {
-                throw new IOException("Invalid null byte in ext symbolic link");
+                throw new IOException("Empty ext symbolic link target");
             }
 
-            try
-            {
-                var target = Context.Options.FileNameEncoding.GetString(data);
-                if (target.Length == 0)
-                {
-                    throw new IOException("Empty ext symbolic link target");
-                }
-
-                return target.Replace('/', Path.DirectorySeparatorChar);
-            }
-            catch (DecoderFallbackException ex)
-            {
-                throw new IOException("Invalid ext symbolic link encoding", ex);
-            }
+            return target;
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new IOException("Invalid ext symbolic link encoding", ex);
         }
     }
 }

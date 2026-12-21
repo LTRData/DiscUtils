@@ -356,7 +356,35 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return new BufferStream(file.FileContent, FileAccess.Read);
     }
 
-    private File ResolveRaw(IReadOnlyList<byte[]> components, bool directoryRequired)
+    internal ExtFileMetadata GetFileInfoNoFollow(string path)
+        => GetMetadata(Lookup(path, LookupPolicy.NoFollow).TargetEntry);
+
+    internal ExtFileMetadata GetRawFileInfoNoFollow(IReadOnlyList<byte[]> components)
+        => GetMetadata(Lookup(null, LookupPolicy.NoFollow, Snapshot(components)).TargetEntry);
+
+    private ExtFileMetadata GetMetadata(DirEntry entry)
+    {
+        var file = entry.Record.Inode == RootDirectory.InodeNumber ? RootDirectory : GetFile(entry);
+        if (file is Symlink link)
+        {
+            link.ValidateFastTarget();
+        }
+
+        return new ExtFileMetadata(file, GetUnixInfo(file));
+    }
+
+    internal string ReadLink(string path)
+        => GetLink(Lookup(path, LookupPolicy.NoFollow).TargetEntry).ReadLink();
+
+    internal byte[] ReadRawLink(IReadOnlyList<byte[]> components)
+        => GetLink(Lookup(null, LookupPolicy.NoFollow, Snapshot(components)).TargetEntry).ReadRawLink();
+
+    private Symlink GetLink(DirEntry entry)
+        => entry.IsSymlink && GetFile(entry) is Symlink link
+            ? link
+            : throw new IOException("Expected an ext symbolic link");
+
+    private static byte[][] Snapshot(IReadOnlyList<byte[]> components)
     {
         if (components == null)
         {
@@ -381,6 +409,12 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             }
         }
 
+        return path;
+    }
+
+    private File ResolveRaw(IReadOnlyList<byte[]> components, bool directoryRequired)
+    {
+        var path = Snapshot(components);
         var directory = RootDirectory;
         var ancestors = new HashSet<uint> { directory.InodeNumber };
         for (var i = 0; i < path.Length; i++)
@@ -433,33 +467,63 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     }
 
     /// <inheritdoc/>
-    protected override DirEntry GetDirectoryEntry(string path) => Lookup(path, true).TargetEntry;
+    protected override DirEntry GetDirectoryEntry(string path) => Lookup(path, LookupPolicy.RetainDangling).TargetEntry;
 
     /// <inheritdoc/>
     protected override (DirEntry TargetEntry, string TargetPath) ResolveSymlink(DirEntry entry, string path)
-        => Lookup(path, false);
+        => Lookup(path, LookupPolicy.Resolve);
+
+    private enum LookupPolicy
+    {
+        RetainDangling,
+        Resolve,
+        NoFollow
+    }
 
     // Keep the link budget across every component, including links inside another target.
     // Ordinary lookup retains a dangling final link for the VFS metadata APIs. Explicit
     // resolution instead needs a target and its path relative to the filesystem root.
-    private (DirEntry TargetEntry, string TargetPath) Lookup(string path, bool retainDanglingLink)
+    private (DirEntry TargetEntry, string TargetPath) Lookup(
+        string path, LookupPolicy policy, byte[][] rawPath = null)
     {
-        var pending = new Stack<string>();
+        // Each lookup stays in one namespace, including all target expansions.
+        var pending = new Stack<(string Name, byte[] Bytes)>();
         var parents = new Stack<DirEntry>();
         var ancestors = new HashSet<uint> { RootDirectory.InodeNumber };
         var linksLeft = 40; // Linux MAXSYMLINKS per lookup
         DirEntry dangling = null;
-        PushComponents(path);
+        if (rawPath == null)
+        {
+            if (path == null)
+            {
+                throw new ArgumentNullException(nameof(path));
+            }
+
+            // A trailing separator makes the preceding component intermediate.
+            if (policy == LookupPolicy.NoFollow && path.Length != 0 && path[^1] is '/' or '\\')
+            {
+                pending.Push((".", null));
+            }
+
+            PushComponents(path);
+        }
+        else
+        {
+            for (var i = rawPath.Length - 1; i >= 0; i--)
+            {
+                pending.Push((null, rawPath[i]));
+            }
+        }
 
         while (pending.Count != 0)
         {
-            var name = pending.Pop();
-            if (name == ".")
+            var (name, bytes) = pending.Pop();
+            if (name == "." || (bytes != null && bytes.AsSpan().SequenceEqual("."u8)))
             {
                 continue;
             }
 
-            if (name == "..")
+            if (name == ".." || (bytes != null && bytes.AsSpan().SequenceEqual(".."u8)))
             {
                 if (parents.Count != 0)
                 {
@@ -470,20 +534,37 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             }
 
             var directory = parents.Count == 0 ? RootDirectory : OpenDirectory(parents.Peek());
-            var entry = directory.GetEntryByName(name);
+            if (bytes is { Length: > 255 })
+            {
+                throw new IOException("Invalid ext symbolic link component length");
+            }
+
+            var entry = bytes == null ? directory.GetEntryByName(name) : directory.GetRawEntry(bytes);
             if (entry == null)
             {
+                if (policy == LookupPolicy.NoFollow)
+                {
+                    throw pending.Count == 0
+                        ? new FileNotFoundException("Missing ext file")
+                        : new DirectoryNotFoundException("Missing ext directory");
+                }
+
                 return (dangling, path);
             }
 
             if (entry.IsSymlink)
             {
+                if (policy == LookupPolicy.NoFollow && pending.Count == 0)
+                {
+                    return (entry, path);
+                }
+
                 if (linksLeft-- == 0)
                 {
                     throw new IOException("Too many ext symbolic links");
                 }
 
-                if (retainDanglingLink && pending.Count == 0)
+                if (policy == LookupPolicy.RetainDangling && pending.Count == 0)
                 {
                     dangling ??= entry;
                 }
@@ -493,15 +574,14 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
                     throw new IOException("Invalid ext symbolic link");
                 }
 
-                var target = link.TargetPath;
-                if (target[0] is '/' or '\\')
+                var absolute = bytes == null ? PushComponents(link.TargetPath) : PushRawComponents(link.ReadRawLink());
+                if (absolute)
                 {
                     parents.Clear();
                     ancestors.Clear();
                     ancestors.Add(RootDirectory.InodeNumber);
                 }
 
-                PushComponents(target);
                 continue;
             }
 
@@ -509,6 +589,11 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             {
                 if (pending.Count != 0)
                 {
+                    if (policy == LookupPolicy.NoFollow)
+                    {
+                        throw new DirectoryNotFoundException("Expected an ext directory");
+                    }
+
                     throw new IOException($"{name} is a file, not a directory");
                 }
 
@@ -522,7 +607,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
         if (parents.Count != 0)
         {
-            var resolved = retainDanglingLink
+            var resolved = policy != LookupPolicy.Resolve
                 ? path
                 : string.Join(Utilities.DirectorySeparatorString, parents.Reverse().Select(static item => item.FileName));
             return (parents.Peek(), resolved);
@@ -534,13 +619,35 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             Name = Utilities.DirectorySeparatorString
         }, static _ => UnixFileType.Directory), Utilities.DirectorySeparatorString);
 
-        void PushComponents(string value)
+        bool PushComponents(string value)
         {
             var parts = value.Split(Utilities.PathSeparators, StringSplitOptions.RemoveEmptyEntries);
             for (var i = parts.Length - 1; i >= 0; i--)
             {
-                pending.Push(parts[i]);
+                pending.Push((parts[i], null));
             }
+
+            return value.Length != 0 && value[0] is '/' or '\\';
+        }
+
+        bool PushRawComponents(byte[] target)
+        {
+            // Split backwards to put the target before the still-pending suffix.
+            var end = target.Length;
+            for (var i = end - 1; i >= -1; i--)
+            {
+                if (i < 0 || target[i] == (byte)'/')
+                {
+                    if (end > i + 1)
+                    {
+                        pending.Push((null, target.AsSpan(i + 1, end - i - 1).ToArray()));
+                    }
+
+                    end = i;
+                }
+            }
+
+            return target[0] == (byte)'/';
         }
     }
 

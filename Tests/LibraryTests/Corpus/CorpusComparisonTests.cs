@@ -76,6 +76,101 @@ public class CorpusComparisonTests
         return rows;
     }
 
+    private static CorpusSession.Image LinkReader(string target, bool damaged = false)
+    {
+        var image = Ext.DirectoryRecordTest.LinkImage(target, true, false);
+        if (damaged)
+        {
+            image[8 * 4096] = 0;
+        }
+
+        var stream = new MemoryStream(image, writable: false);
+        return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+    }
+
+    private const string LinkRoot = Root + "\n" + """{"path":"/file","type":"file"}""" + "\n";
+
+    [Fact]
+    public void LinkTargetIsIndependentOfTheReferent()
+    {
+        var rows = Compare(LinkRoot + """
+            {"path":"/link","type":"symlink","object":14,"size":4,"target":"file","nlink":1,"mtime":"1970-01-01T00:00:00.000000099Z"}
+            """, () => LinkReader("file"), 0);
+        Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("link-length available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("no lstat", rows);
+    }
+
+    [Theory]
+    [InlineData("""{"path":"/link","type":"file"}""", "type")]
+    [InlineData("""{"path":"/link","type":"symlink","object":11,"target":"file"}""", "inode")]
+    [InlineData("""{"path":"/link","type":"symlink","target":"gone"}""", "target")]
+    [InlineData("""{"path":"/link","type":"symlink","errors":{"readlink":"EIO"}}""", "unexpected-success")]
+    public void LinkMismatchesRemainVisible(string entry, string kind)
+    {
+        var rows = Compare(LinkRoot + entry, () => LinkReader("file"), 1);
+        Assert.Contains(kind + "\t/link\t", rows);
+    }
+
+    [Fact]
+    public void ExpectedLinkCannotBeSatisfiedByARegularFile()
+    {
+        var rows = Compare(Root + "\n" + """{"path":"/link","type":"symlink","target":"file"}""",
+            () => RawReader("link"u8.ToArray()), 1);
+        Assert.Contains("type\t/link\t", rows);
+        Assert.Contains("target available=1 attempted=0", rows);
+    }
+
+    [Fact]
+    public void RawParentPreservesLinkIdentity()
+    {
+        var image = Ext.DirectoryRecordTest.TreeImage();
+        image[(7 * 1024) + 20] = 0xff;
+        Ext.DirectoryRecordTest.Link(image, 13, "gone");
+        var rows = Compare(LinkRoot + """
+            {"path":"/�ne","type":"dir","name_raw":"ff6e65","object":12}
+            {"path":"/�ne/sub","type":"symlink","object":13,"target":"gone"}
+            """, () => new(new DiscUtils.Ext.ExtFileSystem(new MemoryStream(image, writable: false))), 0);
+        Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
+    }
+
+    [Fact]
+    public void ReadLinkErrorIsNotAnInodeError()
+    {
+        var rows = Compare(LinkRoot + """
+            {"path":"/link","type":"symlink","object":14,"size":4,"errors":{"readlink":"EIO"}}
+            """, () => LinkReader("file", true), 0);
+        Assert.Contains("error.readlink available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("link-length available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.DoesNotContain("error.lstat", rows);
+    }
+
+    [Fact]
+    public void MissingTargetCannotProveReadLink()
+    {
+        var rows = Compare(LinkRoot + """{"path":"/link","type":"symlink"}""", () => LinkReader("gone"), 0);
+        Assert.Contains("missing or ambiguous link target", rows);
+        Assert.DoesNotContain("target available=", rows);
+    }
+
+    [Fact]
+    public void TimedOutReadLinkCannotPublishAfterReopen()
+    {
+        using var output = new StringWriter();
+        var report = new CorpusReport(output);
+        var opens = 0;
+        using var session = new CorpusSession(report, () => LinkReader(++opens == 1 ? "gone" : "file"), CorpusLimits.Default);
+        Assert.True(session.Open(false));
+        Assert.False(session.Run("/link", "readlink", fs =>
+        {
+            Thread.Sleep(150);
+            return ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link");
+        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+        Assert.True(session.Run("/link", "readlink", fs => ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link"), out var target));
+        Assert.Equal("file", target);
+        Assert.Equal(2, opens);
+    }
+
     private static CorpusSession.Image RawReader(params byte[][] names)
     {
         var stream = new MemoryStream(Ext.RawNameTest.Image(names), writable: false);

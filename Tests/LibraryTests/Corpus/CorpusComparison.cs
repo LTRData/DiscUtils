@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
 using DiscUtils;
 using DiscUtils.Ext;
 using static LibraryTests.Corpus.CorpusNames;
@@ -172,7 +173,12 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         Available("mtime");
         Available("btime");
         Available("ctime", unsupported: true);
-        Available("target", unsupported: true);
+        Available("target", unsupported: !session.SupportsLinkMetadata);
+        if (type == "symlink")
+        {
+            Available("size", "link-length", unsupported: !session.SupportsLinkMetadata);
+        }
+
         Available("xattrs", unsupported: true);
         Available("name_raw", unsupported: !raw);
         if (type == "file")
@@ -205,7 +211,8 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 report.Field(field).Available++;
                 report.Unsupported(field);
             }
-            if (error.Key is not ("open" or "read" or "lstat" or "readdir"))
+            if (error.Key is not ("open" or "read" or "lstat" or "readdir")
+                && (error.Key != "readlink" || !session.SupportsLinkMetadata))
             {
                 report.Unsupported("error." + error.Key);
             }
@@ -214,8 +221,8 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
     private void Check(Row entry, string path, string type, Row? errors, byte[][]? components = null, long? listedInode = null)
     {
-        // The public Unix lookup resolves the final link. Its referent cannot establish lstat metadata.
-        if (type == "symlink" || (components == null && (Get(entry, "name_raw") != null || path.IndexOf('\\') >= 0)))
+        // A following Unix lookup cannot establish the link's own metadata.
+        if ((type == "symlink" && !session.SupportsLinkMetadata) || (components == null && (Get(entry, "name_raw") != null || path.IndexOf('\\') >= 0)))
         {
             report.Note("unobserved", path, type == "symlink" ? "no lstat" : "raw name");
             return;
@@ -225,6 +232,11 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             report.Fail("limit", path, $"depth exceeds {MaxDepth}");
             return;
+        }
+
+        if (type == "symlink")
+        {
+            components ??= DirectoryPath(path);
         }
 
         var name = components == null ? path.TrimStart('/').Replace('/', Path.DirectorySeparatorChar) : string.Empty;
@@ -244,6 +256,12 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         if (listedInode.HasValue && result.Info?.Inode != listedInode)
         {
             report.Fail("inode", path, $"listed {listedInode}, resolved {result.Info?.Inode}");
+            return;
+        }
+
+        if (type == "symlink" && result.Metadata != null && components != null)
+        {
+            CheckLink(path, entry, errors, components, result.Metadata);
             return;
         }
 
@@ -369,14 +387,84 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         _listings.Add(path, listing);
     }
 
-    private static (string Type, UnixFileSystemInfo? Info) Lookup(DiscFileSystem fs, string name, byte[][]? components)
+    private void CheckLink(string path, Row entry, Row? errors, byte[][] components, ExtFileMetadata metadata)
+    {
+        var info = metadata.UnixInfo;
+        if (Number(Get(entry, "object")) is { } inode && inode != info.Inode)
+        {
+            report.Fail("inode", path, $"link inode {info.Inode}, view {inode}");
+            return;
+        }
+
+        Metadata(path, entry, info);
+        if (Number(Get(entry, "size")) is { } length)
+        {
+            report.CompareAttempt("link-length", path, length == metadata.Length, $"link size {metadata.Length}, view {length}");
+        }
+
+        LinkTime("mtime", metadata.LastWriteTimeUtc);
+        LinkTime("atime", metadata.LastAccessTimeUtc);
+        LinkTime("btime", metadata.CreationTimeUtc);
+
+        var errno = Get(errors, "readlink") as string;
+        var target = Get(entry, "target") as string;
+        byte[]? expected = null;
+        if (errno == null)
+        {
+            // The schema carries only text. A replacement character could be a lossy projection.
+            if (target == null || target.IndexOf('\ufffd') >= 0)
+            {
+                report.Note("unobserved", path, "missing or ambiguous link target");
+                return;
+            }
+
+            try
+            {
+                expected = new UTF8Encoding(false, true).GetBytes(target);
+            }
+            catch (EncoderFallbackException)
+            {
+                report.Note("unobserved", path, "unrepresentable link target");
+                return;
+            }
+        }
+
+        if (session.Run(path, "readlink", fs => ((ExtFileSystem)fs).ReadRawLink(components), out var actual, errno)
+            && expected != null)
+        {
+            var equal = expected.AsSpan().SequenceEqual(actual);
+            report.Compare("target", path, equal, equal ? string.Empty : $"view {Hex(expected)}, read {Hex(actual)}");
+        }
+
+        void LinkTime(string field, DateTime actual)
+        {
+            if (Get(entry, field) is string iso)
+            {
+                // The Linux view has nanoseconds. The inode projection truncates to 100 ns.
+                var dot = iso.IndexOf('.');
+                var ticks = dot >= 0 && iso.Length == dot + 11 && iso[^1] == 'Z' ? iso[..(dot + 8)] + "Z" : iso;
+                var expectedTime = DateTimeOffset.Parse(ticks, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+                report.CompareAttempt(field, path, actual == expectedTime.UtcDateTime,
+                    $"{field} view {iso}, read {actual:O}", "time");
+            }
+        }
+    }
+
+    private static (string Type, UnixFileSystemInfo? Info, ExtFileMetadata? Metadata) Lookup(DiscFileSystem fs, string name, byte[][]? components)
     {
         if (fs is not IUnixFileSystem unix)
         {
-            return ((fs.GetAttributes(name) & FileAttributes.Directory) != 0 ? "dir" : "file", null);
+            return ((fs.GetAttributes(name) & FileAttributes.Directory) != 0 ? "dir" : "file", null, null);
         }
 
-        var info = components == null ? unix.GetUnixFileInfo(name) : ((ExtFileSystem)fs).GetRawFileInfo(components).UnixInfo;
+        // Use lstat even for expected ordinary files. Following an unexpected link can mask a type mismatch.
+        ExtFileMetadata? metadata = null;
+        if (fs is ExtFileSystem ext)
+        {
+            metadata = components == null ? ext.GetFileInfoNoFollow(name) : ext.GetRawFileInfoNoFollow(components);
+        }
+
+        var info = metadata?.UnixInfo ?? unix.GetUnixFileInfo(name);
         return (info.FileType switch
         {
             UnixFileType.Regular => "file",
@@ -387,7 +475,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             UnixFileType.Fifo => "fifo",
             UnixFileType.Socket => "socket",
             var other => other.ToString()
-        }, info);
+        }, info, metadata);
     }
 
     private void Metadata(string path, Row entry, UnixFileSystemInfo info)

@@ -174,6 +174,56 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     public SparseStream OpenRawFile(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().OpenRawFile(components);
 
+    /// <summary>Gets metadata for the final entry without following a final symbolic link.</summary>
+    /// <param name="path">A filesystem path. Empty denotes the root. A trailing separator requires a directory.</param>
+    /// <returns>Detached metadata for the named inode, including its own length in bytes.</returns>
+    /// <remarks>Follows up to 40 intermediate symbolic links.
+    /// A dangling final link does not require an accessible referent.</remarks>
+    /// <exception cref="ArgumentNullException">The path is null.</exception>
+    /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable, or a traversal limit was exceeded.</exception>
+    public ExtFileMetadata GetFileInfoNoFollow(string path)
+        => GetRealFileSystem<VfsExtFileSystem>().GetFileInfoNoFollow(path);
+
+    /// <summary>Gets metadata for the final entry without following a final symbolic link.</summary>
+    /// <param name="components">Exact root-relative byte components. An empty list denotes the root.</param>
+    /// <returns>Detached metadata for the named inode, including its own length in bytes.</returns>
+    /// <remarks>Follows up to 40 intermediate symbolic links, interpreting only slash as a separator in targets.
+    /// A dangling final link does not require an accessible referent.</remarks>
+    /// <exception cref="ArgumentNullException">The component list is null.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable, or a traversal limit was exceeded.</exception>
+    public ExtFileMetadata GetRawFileInfoNoFollow(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfoNoFollow(components);
+
+    /// <summary>Reads the decoded text of a symbolic link without resolving its target.</summary>
+    /// <param name="path">A filesystem path. Empty denotes the root. A trailing separator requires a directory.</param>
+    /// <returns>The target decoded with the configured filename encoding, preserving stored separators.</returns>
+    /// <remarks>Follows up to 40 intermediate symbolic links.
+    /// Treat the target as untrusted data. Do not resolve it on the host.</remarks>
+    /// <exception cref="ArgumentNullException">The path is null.</exception>
+    /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="IOException">The entry is not a symbolic link, the target is invalid, or required data is unreadable.</exception>
+    public string ReadLink(string path)
+        => GetRealFileSystem<VfsExtFileSystem>().ReadLink(path);
+
+    /// <summary>Reads the exact bytes of a symbolic link without resolving its target.</summary>
+    /// <param name="components">Exact root-relative byte components. An empty list denotes the root.</param>
+    /// <returns>A fresh byte array without a terminating NUL.</returns>
+    /// <remarks>Follows up to 40 intermediate symbolic links, interpreting only slash as a separator in targets.
+    /// Treat the target as untrusted data. Do not resolve it on the host.</remarks>
+    /// <exception cref="ArgumentNullException">The component list is null.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
+    /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="IOException">The entry is not a symbolic link, the target is invalid, or required data is unreadable.</exception>
+    public byte[] ReadRawLink(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().ReadRawLink(components);
+
     internal static bool Detect(Stream stream)
     {
         if (stream.Length < 2048)

@@ -405,6 +405,8 @@ public class DirectoryChecksumTest
         var blocked = aliases[1].GetNameBytes();
         Assert.Contains("block 3", Assert.Throws<IOException>(() => fs.GetRawDirectoryEntries([blocked])).Message);
         Assert.Throws<IOException>(() => fs.OpenRawFile([blocked, "x"u8.ToArray()]));
+        Assert.Contains("block 3", Assert.Throws<IOException>(() => fs.GetRawFileInfoNoFollow([blocked])).Message);
+        Assert.Contains("block 3", Assert.Throws<IOException>(() => fs.ReadLink("c")).Message);
         Assert.Throws<IOException>(() => fs.GetRawFileInfo(["absent"u8.ToArray()]));
         Assert.Single(fs.GetRawDirectoryEntries(["a"u8.ToArray()]));
     }

@@ -27,6 +27,8 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
     private Image? _image;
     private bool _stopped;
 
+    internal bool SupportsLinkMetadata { get; private set; }
+
     private bool Wait(Task task, string path, string operation, TimeSpan? timeout = null)
     {
         var remaining = _budget - _clock.Elapsed;
@@ -133,6 +135,7 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
             }
 
             _image = task.Result;
+            SupportsLinkMetadata = _image.FileSystem is DiscUtils.Ext.ExtFileSystem;
             return retry || report.Compare("mount", "/", !refused, "Linux refused, reader opened", "unexpected-open");
         }
         catch (AggregateException e)
@@ -183,7 +186,12 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         }
         else if (operation != "open")
         {
-            report.Field(operation == "lstat" ? "type" : operation).Attempted++;
+            report.Field(operation switch
+            {
+                "lstat" => "type",
+                "readlink" => "target",
+                _ => operation
+            }).Attempted++;
         }
         var task = Task.Run(() => action(image.FileSystem));
         try

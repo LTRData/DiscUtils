@@ -681,7 +681,7 @@ public class DirectoryRecordTest
     private const int LinkInode = (4 * LinkBlock) + (13 * 128);
 
     // Inode 14 stores the target inline or in block 8. Block 12 accounts for external attributes.
-    private static byte[] LinkImage(string target, bool externalData, bool externalAttributes)
+    internal static byte[] LinkImage(string target, bool externalData, bool externalAttributes)
     {
         var image = Image(LinkBlock);
         Entry(image, LinkDirectory + 12, 14, 7, "link", LinkBlock - 12);
@@ -738,7 +738,7 @@ public class DirectoryRecordTest
         Assert.True(fs.FileExists("one"));
     }
 
-    private static byte[] TreeImage()
+    internal static byte[] TreeImage()
     {
         var image = Image(Block);
         Entry(image, Data + 12, 12, 2, "one");
@@ -756,7 +756,7 @@ public class DirectoryRecordTest
         return image;
     }
 
-    private static void Entry(byte[] image, int offset, int inode, byte type, string name, int length = 0)
+    internal static void Entry(byte[] image, int offset, int inode, byte type, string name, int length = 0)
     {
         Write32(image, offset, inode);
         Write16(image, offset + 4, length == 0 ? Block - (offset % Block) : length);
@@ -765,7 +765,7 @@ public class DirectoryRecordTest
         System.Text.Encoding.ASCII.GetBytes(name, 0, name.Length, image, offset + 8);
     }
 
-    private static void Link(byte[] image, int number, string target)
+    internal static void Link(byte[] image, int number, string target)
     {
         var inode = Root + ((number - 2) * 128);
         Write16(image, inode, 0xa1ff);
