@@ -28,7 +28,7 @@ public class InodeAttributeTest
         return header[4..];
     }
 
-    private static void Entry(Span<byte> entry, byte index, ReadOnlySpan<byte> name, ushort offset, uint size)
+    internal static void Entry(Span<byte> entry, byte index, ReadOnlySpan<byte> name, ushort offset, uint size)
     {
         entry[0] = checked((byte)name.Length);
         entry[1] = index;
@@ -341,6 +341,17 @@ public class InodeAttributeTest
     [InlineData(12)] // Orphan file
     public void RequiredInodesValidateBeforeOpening(int number)
     {
+        var image = RequiredImage(number);
+        var inode = Record(image, number);
+        Body(inode)[0] = 255;
+        InodeChecksumTest.UpdateChecksum(inode, (uint)number, Seed);
+        using var raw = new MemoryStream(image, writable: false);
+        var error = Assert.Throws<IOException>(() => new ExtFileSystem(raw));
+        Assert.Contains($"Invalid ext inode attribute for inode {number}:", error.Message);
+    }
+
+    internal static byte[] RequiredImage(int number)
+    {
         var image = Image();
         var header = image.AsSpan(1024, 1024);
         var inode = Record(image, number);
@@ -352,10 +363,6 @@ public class InodeAttributeTest
             SuperBlockChecksumTest.UpdateChecksum(header);
         }
 
-        Body(inode)[0] = 255;
-        InodeChecksumTest.UpdateChecksum(inode, (uint)number, Seed);
-        using var raw = new MemoryStream(image, writable: false);
-        var error = Assert.Throws<IOException>(() => new ExtFileSystem(raw));
-        Assert.Contains($"Invalid ext inode attribute for inode {number}:", error.Message);
+        return image;
     }
 }

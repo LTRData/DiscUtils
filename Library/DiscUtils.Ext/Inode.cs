@@ -40,6 +40,10 @@ internal struct Inode
     public DateTime ChangeTimeUtc;
     public DateTime? BirthTimeUtc;
     public uint DeletionTime;
+
+    /// <summary>Physical attribute block, or zero when only inode storage is available.</summary>
+    internal long AttributeBlock { get; }
+
     public uint DeviceId { get; }
     public uint[] DirectBlocks;
     public uint DoubleIndirectBlock;
@@ -182,6 +186,17 @@ internal struct Inode
             InodeAttributes.Validate(buffer[fields.Length..], inodeNumber);
         }
 
+        AttributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
+        if (superBlock.Has64Bit)
+        {
+            AttributeBlock |= (long)EndianUtilities.ToUInt16LittleEndian(buffer[118..]) << 32;
+        }
+
+        if (!FileBuffer.IsValidBlock(superBlock, (ulong)AttributeBlock))
+        {
+            throw new IOException($"Invalid ext attribute block pointer for inode {inodeNumber}: {AttributeBlock}");
+        }
+
         AccessTimeUtc = ReadTime(fields, 8, 140);
         ChangeTimeUtc = ReadTime(fields, 12, 132);
         ModificationTimeUtc = ReadTime(fields, 16, 136);
@@ -276,12 +291,6 @@ internal struct Inode
             throw new IOException("Invalid ext symbolic link");
         }
 
-        long attributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
-        if (superBlock.Has64Bit)
-        {
-            attributeBlock |= (long)EndianUtilities.ToUInt16LittleEndian(buffer[118..]) << 32;
-        }
-
         // An external attribute block charges one allocation cluster to i_blocks.
         // Compare in the stored units to avoid overflowing a large block count.
         var hugeFile = (superBlock.ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.HugeFile) != 0;
@@ -292,8 +301,8 @@ internal struct Inode
         }
 
         var unitsPerBlock = hugeFile && (Flags & InodeFlags.HugeFile) != 0 ? 1 : superBlock.BlockSize / 512;
-        var attributeUnits = attributeBlock == 0 ? 0 : superBlock.BlocksPerCluster * unitsPerBlock;
-        if ((ulong)attributeBlock >= superBlock.TotalBlocks || blocks < attributeUnits)
+        var attributeUnits = AttributeBlock == 0 ? 0 : superBlock.BlocksPerCluster * unitsPerBlock;
+        if (blocks < attributeUnits)
         {
             throw new IOException("Invalid ext symbolic link attribute allocation");
         }

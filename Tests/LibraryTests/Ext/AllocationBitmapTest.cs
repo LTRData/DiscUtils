@@ -361,7 +361,7 @@ public class AllocationBitmapTest
         Assert.Throws<ArgumentOutOfRangeException>(() => fs.IsInodeAllocated(49));
     }
 
-    private static byte[] Image(int size, int features, bool explicitSeed, uint seed,
+    internal static byte[] Image(int size, int features, bool explicitSeed, uint seed,
         int uninitializedGroup = -1, bool bigalloc = false)
     {
         var first = bigalloc ? 0 : 1;

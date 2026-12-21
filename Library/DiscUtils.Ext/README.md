@@ -32,11 +32,13 @@ Opening exposes the stored filesystem without loading or replaying the journal, 
 
 `Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
 
-## Inode-body extended attributes
+## Extended attributes
 
 Loading a complete inode checks the structure of its extended attributes, including raw names and local value ranges. Listing a name or checking its type can succeed before a metadata query, file open or directory descent encounters a malformed attribute and throws `IOException`.
 
-The reader accepts nonzero local entry hashes (`e_hash`) without verifying them, consistent with Linux inode loading. The inode checksum still applies where supported. These checks do not interpret stored ACL bytes, validate external attribute blocks or provide a public attribute API.
+Full inode loading also checks that any external attribute pointer is within the filesystem and outside known superblock, descriptor, bitmap and inode table ranges. Ordinary file access does not read the attribute block. The internal attribute reader checks the complete block on demand, including its header, reference count (1–1,024), applicable metadata checksum, key order and value ranges. It preserves raw namespace and name bytes and distinguishes empty values from missing keys.
+
+Entry and block sharing hashes (`e_hash` and `h_hash`) are advisory. Applicable inode and block checksums still cover them. The reader does not reconcile reference counts across inodes, interpret ACL payloads, follow attribute value inodes or expose a public attribute API.
 
 ## Logical sparse ranges
 

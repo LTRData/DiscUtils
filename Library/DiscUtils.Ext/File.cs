@@ -46,6 +46,12 @@ internal class File : IVfsFile
 
     internal uint InodeNumber { get; }
 
+#nullable enable annotations
+    /// <summary>Returns null when the inode has no external attribute block.</summary>
+    internal InodeAttributes? ReadExternalAttributes()
+        => InodeAttributes.ReadExternal(Context, InodeNumber, Inode.AttributeBlock);
+#nullable restore annotations
+
     public DateTime LastAccessTimeUtc
     {
         get => Inode.AccessTimeUtc;

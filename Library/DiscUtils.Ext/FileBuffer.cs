@@ -51,11 +51,13 @@ internal class FileBuffer : Buffer, IFileBuffer
     public bool HasInitializedFirstBlock()
         => ResolveBlock(0, out _) != 0;
 
-    // Legacy maps store 32-bit filesystem block numbers. A zero at any level
-    // represents a hole. Validate every other pointer before seeking or publishing it.
+    // Legacy maps and external attribute pointers both reserve zero for absence.
+    internal static bool IsValidBlock(SuperBlock sb, ulong block)
+        => (block == 0) || ((block > sb.FirstDataBlock) && (block < sb.TotalBlocks));
+
     internal static void ValidateBlock(SuperBlock sb, uint block)
     {
-        if (block != 0 && (block <= sb.FirstDataBlock || block >= sb.TotalBlocks))
+        if (!IsValidBlock(sb, block))
         {
             throw new IOException("Invalid ext block pointer");
         }

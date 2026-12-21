@@ -47,6 +47,7 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
 
     private readonly List<BlockGroup> _blockGroups = [];
     private readonly Encoding _volumeNameEncoding;
+    private StreamExtent[] _reservedMetadata;
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new ExtFileSystemOptions(parameters))
@@ -819,8 +820,38 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
             throw new IOException($"Invalid ext type for inode {inodeNum}");
         }
 
+        if ((inode.AttributeBlock != 0) && IsReservedAttributeBlock(inode.AttributeBlock))
+        {
+            throw new IOException($"Reserved ext attribute block pointer for inode {inodeNum}: {inode.AttributeBlock}");
+        }
+
         inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty);
         return inode;
+    }
+
+    // Many inodes can share a block. Index the static reservations once on first use,
+    // without reading allocation bitmaps or excluding the owner's group.
+    private bool IsReservedAttributeBlock(long block)
+    {
+        if (_reservedMetadata is null)
+        {
+            var sb = Context.SuperBlock;
+            var descriptorBlocks = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
+            var ranges = MetadataExtents(descriptorBlocks, forSpaceAccounting: false)
+                .Where(static extent => extent.Start >= 0)
+                .OrderBy(static extent => extent.Start);
+            _reservedMetadata = StreamExtent.Union(ranges).ToArray();
+        }
+
+        // StreamExtent compares by start. Only the preceding merged range can contain a gap insertion point.
+        var index = Array.BinarySearch(_reservedMetadata, new StreamExtent(block, 1));
+        if (index >= 0)
+        {
+            return true;
+        }
+
+        var previous = ~index - 1;
+        return (previous >= 0) && ((block - _reservedMetadata[previous].Start) < _reservedMetadata[previous].Length);
     }
 
     internal bool IsBlockAllocated(long block)
