@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -lt 3 || $# -gt 4 ]]; then
-    echo "Usage: bash tools/Invoke-IlValidation.sh <net10.0|net11.0> <linux-x64|linux-arm64> <new-results-directory> [--native-aot|--ilverify|--probe]" >&2
+    echo "Usage: bash tools/Invoke-IlValidation.sh <net10.0|net11.0> <linux-x64|linux-arm64> <new-results-directory> [--native-aot|--ilverify|--ilverify-baseline|--ilverify-generate-baseline|--probe]" >&2
     exit 2
 fi
 framework=$1
@@ -22,6 +22,8 @@ if [[ $# -eq 4 ]]; then
     case "$4" in
         --native-aot) mode=native-aot ;;
         --ilverify) mode=ilverify ;;
+        --ilverify-baseline) mode=baseline ;;
+        --ilverify-generate-baseline) mode=generate ;;
         --probe) mode=probe ;;
         *) echo "Unknown option: $4" >&2; exit 2 ;;
     esac
@@ -56,7 +58,8 @@ report() {
     printf '%s\n' "$*" | tee -a "$summary"
 }
 
-report "Revision: $(git rev-parse HEAD)"
+revision=$(git rev-parse HEAD)
+report "Revision: $revision"
 report "Framework: $framework; RID: $rid; ILVerify: $verifier_version; mode: $mode; probe: $probe"
 run_logged "$results/dotnet-info.log" dotnet --info
 common=(-c Release -f "$framework" -r "$rid" --self-contained true
@@ -78,7 +81,7 @@ fi
 printf '%s\n' "${projects[@]}" > "$results/library-projects.txt"
 report "Expected implementation assemblies: ${#projects[@]}"
 
-if [[ "$mode" == both || "$mode" == ilverify ]]; then
+if [[ "$mode" != native-aot && "$mode" != probe ]]; then
     # Use a self-contained, untrimmed managed publish as the implementation assembly
     # and reference set. Reference assemblies cannot validate method bodies.
     if run_logged "$results/managed-publish.log" dotnet publish "$project" "${common[@]}" \
@@ -99,15 +102,35 @@ if [[ "$mode" == both || "$mode" == ilverify ]]; then
                 fi
                 checked=$((checked + 1))
                 # Pass the glob literally: ILVerify expands reference patterns itself.
-                if run_logged "$results/ilverify-$name.log" "$work/tools/ilverify" "$assembly" \
-                        --system-module System.Private.CoreLib --reference "$managed/*.dll"; then
+                # ILVerify exits 2 for findings. Keep the actual status separate
+                # from tee failures and validate it against the complete log below.
+                statuses=(0 0)
+                "$work/tools/ilverify" "$assembly" --system-module System.Private.CoreLib \
+                    --reference "$managed/*.dll" 2>&1 | tee "$results/ilverify-$name.log" \
+                    || statuses=("${PIPESTATUS[@]}")
+                printf '%s\n' "${statuses[0]}" > "$results/ilverify-$name.exit"
+                if [[ ${statuses[1]} != 0 ]]; then
+                    report "ERROR: could not record verifier output for $name"
+                    failed=1
+                elif [[ ${statuses[0]} == 0 ]]; then
                     report "ILVerify $name: passed"
+                elif [[ ${statuses[0]} == 2 && ( "$mode" == baseline || "$mode" == generate ) ]]; then
+                    report "ILVerify $name: findings pending validation"
                 else
                     report "ILVerify $name: findings or tool failure (see log)"
                     failed=1
                 fi
             done
             report "ILVerify attempted: $checked / ${#projects[@]}"
+            if [[ "$mode" == baseline || "$mode" == generate ]]; then
+                sdk=$(dotnet --version)
+                baseline="Tests/NativeAotValidation/Baselines/$framework-$rid.json"
+                if [[ $failed == 0 ]]; then
+                    dotnet run --project tools/Compare-IlVerifyDiagnostics -c Release -- \
+                        "$mode" "$results" "$managed" "$framework" "$rid" "$verifier_version" \
+                        "$sdk" "$revision" "$baseline" 2>&1 | tee -a "$summary" || failed=1
+                fi
+            fi
         else
             report "ERROR: ILVerify installation failed"
             failed=1
@@ -118,7 +141,7 @@ if [[ "$mode" == both || "$mode" == ilverify ]]; then
     fi
 fi
 
-if [[ "$mode" != ilverify ]]; then
+if [[ "$mode" == both || "$mode" == native-aot || "$mode" == probe ]]; then
     # Attempt AOT independently of any managed verification findings.
     # Keep warnings visible, and let resilient ILC continue collecting diagnostics.
     if run_logged "$results/native-publish.log" dotnet publish "$project" "${common[@]}" \

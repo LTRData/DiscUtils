@@ -45,10 +45,79 @@ are not necessarily invalid runtime IL.
 In the default combined mode both stages run even if an earlier stage reports findings. Independent modes execute only the selected stage. Full output, a
 project inventory, per-assembly verifier logs, native diagnostic excerpts and
 a summary are preserved. The temporary published binaries and tool installation
-are removed. The script returns nonzero for tool failures, verification findings,
+are removed. The default and strict modes return nonzero for tool failures, verification findings,
 native warnings with IL diagnostic IDs, and unnumbered ILC messages indicating
 methods that will always throw or invalid IL/CLR metadata, even if publish
 itself succeeds. Existing findings are intentionally not suppressed.
+
+## ILVerify regression checks
+
+Run the same comparison as CI from the repository root with the .NET 11 SDK
+and both runtimes installed. Use fresh result directories.
+
+```sh
+bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/check10 --ilverify-baseline
+bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/check11 --ilverify-baseline
+```
+
+The [reviewed inventories](Baselines) start at 89b69e53409fe1efaf1d9c53e27b8efa928257ff
+with 392 and 431 findings respectively. See [#123](https://github.com/LTRData/DiscUtils/issues/123#issuecomment-7914018506)
+for the additional CAB caller of the shared unmanaged helper. These inventories
+describe observed output, without certifying the validity of any method.
+
+The comparator groups by assembly, diagnostic code, full method signature
+(including generated names) and diagnostic detail. For BadTypeSpec it keeps
+the token owner and drops the numeric row value. Each entry's offsets array
+records every occurrence, including duplicates. Matching offsets cancel first.
+The comparator pairs remaining offsets in sorted order for reporting only.
+Excess current occurrences fail the check. Decreases and offset changes are
+advisory. A replacement within the same identity and count can look like an
+offset change, so review those changes too.
+
+The schema, framework, RID and verifier version must match. SDK changes appear
+in the summary. The check rejects missing baseline assemblies, missing files,
+unexpected exit codes, unknown log formats and inconsistent verifier counts.
+New assemblies are checked even when absent from the baseline. Use strict
+mode on platforms without a reviewed baseline.
+
+Keep the raw logs and exit codes. `diagnostics.json` contains the normalized
+inventory. `new-diagnostics.json`, `resolved-diagnostics.json` and
+`changed-offsets.json` describe the differences. See `summary.md` for the
+comparison and `summary.txt` for the complete run status.
+
+### Reviewing an update
+
+Each successful parse writes `candidate-baseline.json` in the results directory,
+even when new findings fail the comparison. To collect an inventory independently
+of an existing baseline (for example after a verifier upgrade), run:
+
+```sh
+bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/candidate11 --ilverify-generate-baseline
+diff -u Tests/NativeAotValidation/Baselines/net11.0-linux-x64.json TestResults/candidate11/candidate-baseline.json
+```
+
+Generate from a clean, identified source revision. Review the diff, including
+resolved findings, before manually replacing a baseline in a PR. Remove
+resolved entries so a recurrence will fail. Explain any accepted increases
+and link the investigation. For verifier updates, compare both versions on
+the same source and investigate diagnostics exposed by earlier parser failures.
+CI never writes to the checked-in baselines.
+
+### Comparator tests
+
+The following checks require Bash and jq. The second also requires the two
+commits in local Git history, SDK 11.0.101 and a Linux x64 host.
+
+```sh
+bash tools/Test-IlVerifyComparator.sh
+bash tools/Test-IlVerifyHistory.sh TestResults-ILVerifyHistory
+```
+
+The historical check builds 84a068d2 and 89b69e53 in disposable local clones
+using the current validation tooling. It generates an independent baseline
+from the parent, then requires no net10.0 changes and exactly one new net11.0
+BadTypeSpec in the CAB constructor lambda. The expected inner failure is
+checked explicitly. Revisit this control when changing verifier versions.
 
 ## Negative control
 
@@ -77,13 +146,11 @@ compiles it.
 
 - [NativeAOT](../../.github/workflows/native-aot-validation.yml): every PR and
   default-branch push, weekly and manual. Both modern TFMs run on Ubuntu x64.
-  Warnings and invalid-IL diagnostics fail this independent check; it remains
-  non-required until the known iSCSI warnings in #121 are resolved. No
+  Warnings and invalid-IL diagnostics fail this independent check. No
   allowlist or warning suppression is introduced.
 - [ILVerify](../../.github/workflows/il-validation.yml): weekly, manual and
-  PR changes to the harness. A separate non-required check reports all
-  diagnostics and tool failures with a nonzero result. Investigate and
-  classify the baseline in #123 before adopting a regression gate.
+  PR changes to the harness. Runs regression checks and comparator tests.
+  Manual and harness PR runs also exercise the historical #148 comparison.
 - The historical probe is an independent job for harness-changing PRs or
   explicit manual opt-in, not part of ordinary NativeAOT or ILVerify runs.
 
