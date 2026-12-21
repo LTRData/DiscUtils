@@ -51,9 +51,10 @@ roots all library projects and publishes a minimal application on net10.0 and
 net11.0. It runs on PRs, default-branch pushes, weekly and on demand. The
 [ILVerify workflow](.github/workflows/il-validation.yml) separately verifies
 untrimmed implementation assemblies weekly, on demand and for changes to the
-harness. Both preserve diagnostic logs and fail on findings or tool errors;
-neither is a required merge check initially. The known iSCSI trimming
-warnings are tracked in #121 and ILVerify classification in #123. Do not
+harness. Both retain raw logs and fail on tool errors. NativeAOT fails on
+findings. ILVerify CI fails on new or increased findings against the reviewed
+linux-x64 inventories in `Tests/NativeAotValidation/Baselines`. Local
+`--ilverify` remains strict. See #123 for ILVerify classification. Do not
 suppress diagnostics merely to obtain a green check. A historical compiler
 probe is isolated from ordinary publication. See the [validation harness
 README](Tests/NativeAotValidation/README.md) for local commands, scope and
