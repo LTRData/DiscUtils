@@ -32,6 +32,12 @@ Opening exposes the stored filesystem without loading or replaying the journal, 
 
 `Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
 
+## Inode-body extended attributes
+
+Loading a complete inode checks the structure of its extended attributes, including raw names and local value ranges. Listing a name or checking its type can succeed before a metadata query, file open or directory descent encounters a malformed attribute and throws `IOException`.
+
+The reader accepts nonzero local entry hashes (`e_hash`) without verifying them, consistent with Linux inode loading. The inode checksum still applies where supported. These checks do not interpret stored ACL bytes, validate external attribute blocks or provide a public attribute API.
+
 ## Logical sparse ranges
 
 `SparseStream.Extents` and `GetExtentsInRange` report initialized file bytes at logical offsets, clipped to the request and file length. Adjacent mappings may be returned separately. Initialized blocks remain covered even when their contents are all zero. Holes and unwritten allocations read as zeros and are omitted. Use `PathToExtents` or `PathToClusters` for backing allocations, which include unwritten storage.

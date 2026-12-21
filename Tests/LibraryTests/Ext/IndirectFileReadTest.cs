@@ -438,7 +438,7 @@ public class IndirectFileReadTest
         Assert.Equal(original, expanded);
     }
 
-    private sealed class LimitedImage(byte[] image) : MemoryStream(image, writable: false)
+    internal sealed class LimitedImage(byte[] image) : MemoryStream(image, writable: false)
     {
         public int Seeks { get; set; }
 

@@ -177,6 +177,11 @@ internal struct Inode
 
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
         var fields = buffer[..(LegacySize + extraSize)];
+        if (extraSize != 0)
+        {
+            InodeAttributes.Validate(buffer[fields.Length..], inodeNumber);
+        }
+
         AccessTimeUtc = ReadTime(fields, 8, 140);
         ChangeTimeUtc = ReadTime(fields, 12, 132);
         ModificationTimeUtc = ReadTime(fields, 16, 136);

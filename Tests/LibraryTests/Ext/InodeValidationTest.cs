@@ -411,6 +411,11 @@ public class InodeValidationTest
         Put16(image, child, 0x41ed);
         Put16(image, child + 26, header ? 0 : 1);
         Put32(image, child + 40, uint.MaxValue);
+        CheckRecursiveRefusal(image, header, header ? "link count" : "block pointer");
+    }
+
+    internal static void CheckRecursiveRefusal(byte[] image, bool header, string reason)
+    {
         foreach (var pattern in new[] { "*", "other", "absent" })
         {
             foreach (var (dirs, files) in new[] { (true, false), (false, true), (true, true) })
@@ -440,7 +445,7 @@ public class InodeValidationTest
                 var error = Assert.Throws<IOException>(() => actual.AddRange(results));
                 Assert.Equal(expected, actual);
                 Assert.Equal(refusal.Message, error.Message);
-                Assert.Contains(header ? "link count" : "block pointer", error.Message);
+                Assert.Contains(reason, error.Message);
                 Assert.Equal(3, fs.GetFileSystemEntries("").Count());
                 Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
             }
