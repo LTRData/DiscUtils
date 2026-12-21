@@ -22,7 +22,7 @@ internal sealed class InodeAttributes
         Entries = entries;
     }
 
-    /// <summary>Raw entries in storage order, backed by the owned block.</summary>
+    /// <summary>Raw entries in storage order, backed by the owned storage.</summary>
     internal IReadOnlyList<(byte Index, ReadOnlyMemory<byte> Name, ReadOnlyMemory<byte> Value)> Entries { get; }
 
     /// <summary>Returns null for a missing key and an empty slice for a present empty value.</summary>
@@ -72,7 +72,7 @@ internal sealed class InodeAttributes
         }
 
         // h_hash and e_hash guide deduplication. Neither authenticates the stored bytes.
-        return ValidateTable(data, inodeNumber, buffer);
+        return ValidateTable(data, inodeNumber, external: true, buffer);
     }
 
     // Shared and unshared blocks both use the physical address and a zero checksum field.
@@ -90,22 +90,24 @@ internal sealed class InodeAttributes
     }
 
     /// <summary>The caller has already checked the complete inode and its declared extra size.</summary>
-    internal static void Validate(ReadOnlySpan<byte> body, uint inodeNumber)
+    internal static InodeAttributes? Validate(ReadOnlySpan<byte> body, uint inodeNumber, bool capture = false)
     {
         if ((body.Length < 8) || (EndianUtilities.ToUInt32LittleEndian(body) != Magic))
         {
-            return;
+            return null;
         }
 
         // All offsets are relative to the first entry, after the four-byte magic.
-        ValidateTable(body[sizeof(uint)..], inodeNumber, null);
+        var entries = body[sizeof(uint)..];
+        return ValidateTable(entries, inodeNumber, external: false, capture ? entries.ToArray() : null);
     }
 
     // The span starts at the value origin. Only external storage includes a header
-    // in this coordinate system and supplies owned memory for the result.
-    private static InodeAttributes? ValidateTable(ReadOnlySpan<byte> entries, uint inodeNumber, byte[]? block)
+    // in this coordinate system. Ownership is independent of the layout.
+    private static InodeAttributes? ValidateTable(ReadOnlySpan<byte> entries, uint inodeNumber,
+        bool external, byte[]? storage)
     {
-        var first = block is null ? 0 : HeaderSize;
+        var first = external ? HeaderSize : 0;
         var count = 0;
         var end = first;
         while (EndianUtilities.ToUInt32LittleEndian(entries[end..]) != 0)
@@ -129,7 +131,7 @@ internal sealed class InodeAttributes
 
         var tableEnd = end + sizeof(uint);
         var descriptors = count > 1 ? new (byte[] Key, int Offset, int Size)[count] : null;
-        var result = block is null ? null : new (byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)[count];
+        var result = storage is null ? null : new (byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)[count];
         var position = first;
         ReadOnlySpan<byte> previous = default;
         for (var i = 0; i < count; i++)
@@ -153,23 +155,23 @@ internal sealed class InodeAttributes
                 }
             }
 
-            if (result is not null && block is not null)
+            if (result is not null && storage is not null)
             {
-                if ((i != 0) && (CompareKeys(previous, entry) >= 0))
+                if (external && (i != 0) && (CompareKeys(previous, entry) >= 0))
                 {
                     throw Invalid(inodeNumber, "unordered or duplicate external name");
                 }
 
                 previous = entry;
-                result[i] = (entry[1], block.AsMemory(position + EntrySize, entry[0]),
-                    size == 0 ? ReadOnlyMemory<byte>.Empty : block.AsMemory(offset, (int)size));
+                result[i] = (entry[1], storage.AsMemory(position + EntrySize, entry[0]),
+                    size == 0 ? ReadOnlyMemory<byte>.Empty : storage.AsMemory(offset, (int)size));
             }
 
             if (descriptors is not null)
             {
                 // Only unsorted inode bodies need a separate duplicate-key check.
                 byte[] key = [];
-                if (block is null)
+                if (!external)
                 {
                     key = new byte[1 + entry[0]];
                     key[0] = entry[1];
@@ -184,7 +186,7 @@ internal sealed class InodeAttributes
 
         if (descriptors != null)
         {
-            if (block is null)
+            if (!external)
             {
                 CheckDistinctEntries(descriptors, inodeNumber);
             }

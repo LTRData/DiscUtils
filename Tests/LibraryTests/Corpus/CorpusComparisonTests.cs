@@ -105,6 +105,180 @@ public class CorpusComparisonTests
         Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
     }
 
+    private static CorpusSession.Image AttributeReader(bool damaged = false)
+    {
+        var image = Ext.ExternalAttributeTest.CombinedImage();
+        if (damaged)
+        {
+            image[^1] ^= 1;
+        }
+
+        var stream = new MemoryStream(image, writable: false);
+        return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+    }
+
+    private const string AttributeView = Root + "\n" + """
+        {"path":"/alias","type":"file"}
+        {"path":"/other","type":"file","xattrs":{}}
+        """ + "\n";
+
+    private const string DigestA = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
+
+    [Fact]
+    public void ListRefusalDoesNotBlockBodyGetterOrOtherObservations()
+    {
+        var view = AttributeView + $$$"""
+            {"path":"/file","type":"file","size":1,"xattrs":{"user.b":{"bytes":1,"sha256":"{{{DigestA}}}"}} }
+            """;
+        var rows = Compare(view, () => AttributeReader(true), 1);
+        Assert.Contains("xattrs available=2 attempted=2 compared=1 matched=1", rows);
+        Assert.Contains("xattr-value available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("length available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("xattr-get\t/file\t1/62 direct stored=1", rows);
+    }
+
+    [Theory]
+    [InlineData(1, DigestA, 0)]
+    [InlineData(0, DigestA, 1)]
+    [InlineData(1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1)]
+    public void ShadowedKeyAndInvalidAclAreIndependent(int length, string digest, int differences)
+    {
+        var view = AttributeView + $$$"""
+            {"path":"/file","type":"file","xattrs":{"user.b":{"bytes":{{{length}}},"sha256":"{{{digest}}}"},"system.posix_acl_access":null},"errors":{"getxattr:system.posix_acl_access":"EINVAL"}}
+            """;
+        var rows = Compare(view, () => AttributeReader(), differences);
+        Assert.Contains("xattr-shadow\t/file", rows);
+        Assert.Contains("xattr-hidden\t/file", rows);
+        Assert.Contains("xattrs available=2 attempted=2 compared=2 matched=2", rows);
+        Assert.Contains("error.getxattr:system.posix_acl_access available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("errno.getxattr:system.posix_acl_access available=1 attempted=0", rows);
+        if (differences != 0)
+        {
+            Assert.Contains(length == 0 ? "length mismatch" : "digest mismatch", rows);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void ExpectedListFailureRequiresStorageRefusal(bool damaged, int differences)
+    {
+        var rows = Compare(AttributeView + """
+            {"path":"/file","type":"file","xattrs":null,"errors":{"listxattr":"EBADMSG"}}
+            """, () => AttributeReader(damaged), differences);
+        Assert.Contains($"error.listxattr available=1 attempted=1 compared=1 matched={1 - differences}", rows);
+    }
+
+    [Theory]
+    [InlineData("null", 0)]
+    [InlineData("{}", 1)]
+    [InlineData("""{"user.b":null}""", 1)]
+    [InlineData("""{"user.b":{"bytes":-1,"sha256":"bad"}}""", 1)]
+    [InlineData("[]", 1)]
+    public void AbsentEmptyAndMalformedAttributesDiffer(string map, int differences)
+    {
+        var rows = Compare(AttributeView + $$"""
+            {"path":"/file","type":"file","xattrs":{{map}} }
+            """, () => AttributeReader(), differences);
+        if (map != "null" && map != "{}")
+        {
+            Assert.Contains("setup\t/", rows);
+        }
+    }
+
+    [Theory]
+    [InlineData("EPERM")]
+    [InlineData("EACCES")]
+    public void AccessPolicyCannotVerifyOfflineAbsence(string error)
+    {
+        var rows = Compare(AttributeView + $$$"""
+            {"path":"/file","type":"file","xattrs":{"user.b":null,"system.posix_acl_access":null},"errors":{"getxattr:user.b":"{{{error}}}","getxattr:system.posix_acl_access":"EINVAL"}}
+            """, () => AttributeReader(), 0);
+        Assert.Contains("error.getxattr:user.b available=1 attempted=1 compared=0 matched=0", rows);
+        Assert.Contains("VFS policy " + error, rows);
+    }
+
+    [Fact]
+    public void UnrelatedIoCannotSatisfyExpectedListFailure()
+    {
+        var rows = Compare(AttributeView + """
+            {"path":"/file","type":"file","errors":{"listxattr":"EUCLEAN"}}
+            """, () =>
+        {
+            var stream = new Ext.IndirectFileReadTest.LimitedImage(Ext.ExternalAttributeTest.CombinedImage())
+            {
+                StopAt = 31 * 1024
+            };
+            return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+        }, 1);
+        Assert.Contains("error.listxattr available=1 attempted=1 compared=0 matched=0", rows);
+    }
+
+    [Fact]
+    public void TimedOutAttributeCallRetiresOwnerBeforeGet()
+    {
+        using var output = new StringWriter();
+        var report = new CorpusReport(output);
+        var opens = 0;
+        using var session = new CorpusSession(report, () => AttributeReader(++opens == 1), CorpusLimits.Default);
+        Assert.True(session.Open(false));
+        Assert.False(session.Run("/file", "xattrs", fs =>
+        {
+            Thread.Sleep(150);
+            return ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributesNoFollow("file");
+        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+        Assert.True(session.Run("/file", "xattr-value", fs =>
+            ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributeNoFollow("file", 2, []), out var value));
+        Assert.Equal(new byte[] { 98 }, value);
+        Assert.Equal(2, opens);
+        Assert.Equal(0, report.Field("xattrs").Matched);
+    }
+
+    [Theory]
+    [InlineData("unknown.a")]
+    [InlineData("user.\ufffd")]
+    public void UnknownAndLossyReferenceKeysCannotEarnSetCredit(string key)
+    {
+        var rows = Compare(AttributeView + $$$"""
+            {"path":"/file","type":"file","xattrs":{"user.b":{"bytes":1,"sha256":"{{{DigestA}}}"},"system.posix_acl_access":null,"{{{key}}}":{"bytes":1,"sha256":"{{{DigestA}}}"} },"errors":{"getxattr:system.posix_acl_access":"EINVAL"}}
+            """, () => AttributeReader(), 0);
+        Assert.Contains("partial xattr namespace", rows);
+        Assert.Contains("xattrs available=2 attempted=2 compared=1 matched=1", rows);
+        Assert.Contains("xattr-value available=2 attempted=1 compared=1 matched=1", rows);
+    }
+
+    [Fact]
+    public void NonExtReaderKeepsUnavailableXattrEvidence()
+    {
+        var rows = Compare(Root + "\n" + """{"path":"/file","type":"file","xattrs":{}}""",
+            () => new(new Reader("file")), 0);
+        Assert.Contains("unsupported\t/\txattrs", rows);
+        Assert.Contains("xattrs available=1 attempted=0 compared=0 matched=0", rows);
+    }
+
+    [Fact]
+    public void AclProjectionUsesLinuxWidthsAndIdentityMapping()
+    {
+        byte[] disk = [1, 0, 0, 0, 1, 0, 6, 0, 2, 0, 4, 0, 232, 3, 0, 0, 4, 0, 4, 0, 16, 0, 4, 0, 32, 0, 4, 0];
+        var (value, error) = ExtAttributeComparison.ProjectAcl(disk);
+        Assert.Null(error);
+        Assert.Equal(new byte[]
+        {
+            2, 0, 0, 0, 1, 0, 6, 0, 255, 255, 255, 255, 2, 0, 4, 0, 232, 3, 0, 0,
+            4, 0, 4, 0, 255, 255, 255, 255, 16, 0, 4, 0, 255, 255, 255, 255, 32, 0, 4, 0, 255, 255, 255, 255
+        }, value);
+        Assert.Equal("ENODATA", ExtAttributeComparison.ProjectAcl([]).Error);
+        Assert.Equal("ENODATA", ExtAttributeComparison.ProjectAcl(disk.AsSpan(0, 4)).Error);
+        Assert.Equal("EINVAL", ExtAttributeComparison.ProjectAcl(disk.AsSpan(0, 12)).Error);
+        Assert.Equal("EINVAL", ExtAttributeComparison.ProjectAcl(disk.AsSpan(0, 27)).Error);
+        disk[7] = 255;
+        Assert.Equal((byte)255, ExtAttributeComparison.ProjectAcl(disk).Value?[7]);
+        disk[4] = 3;
+        Assert.Equal("EINVAL", ExtAttributeComparison.ProjectAcl(disk).Error);
+        disk[0] = 0;
+        Assert.Equal("EINVAL", ExtAttributeComparison.ProjectAcl(disk.AsSpan(0, 4)).Error);
+    }
+
     private static CorpusSession.Image TimeReader()
     {
         var image = Ext.InodeTimeTest.Image(256);

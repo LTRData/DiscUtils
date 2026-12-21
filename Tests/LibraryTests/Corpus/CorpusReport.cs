@@ -80,7 +80,15 @@ internal sealed class CorpusReport(TextWriter output)
         if (equal)
         {
             field.Matched++;
-            _verified.Add(name);
+            // Reference error keys can contain literal commas. Keep them out of the token list.
+            if (name.IndexOf(',') >= 0)
+            {
+                Note("verified-field", path, name);
+            }
+            else
+            {
+                _verified.Add(name);
+            }
         }
         else
         {

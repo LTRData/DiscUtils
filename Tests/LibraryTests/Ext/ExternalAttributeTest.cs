@@ -48,7 +48,150 @@ public class ExternalAttributeTest
         Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
     }
 
-    // Exercise the file layer without making the future public xattr API part of this test.
+    // The reference map can only express the body result for a shadowed name.
+    internal static byte[] CombinedImage(bool empty = false)
+    {
+        var image = Image();
+        var inode = Record(image);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[160..], 0xea020000);
+        var body = inode[164..];
+        InodeAttributeTest.Entry(body, 255, [0xff, 47, 92, 46], 88, 1);
+        InodeAttributeTest.Entry(body[20..], 1, "b"u8, 88, empty ? 0u : 1u);
+        body[88] = 0x61;
+        InodeChecksumTest.UpdateChecksum(inode, 11, Seed);
+        var block = image.AsSpan(Address * Block);
+        InodeAttributeTest.Entry(block[32..], 1, "b"u8, 1020, 1);
+        InodeAttributeTest.Entry(block[52..], 2, [], 1020, 1);
+        block[1020] = 0x62;
+        Protect(block);
+        return image;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BodyHitSurvivesFailedListingAndReopen(bool empty)
+    {
+        var image = CombinedImage(empty);
+        image[^1] ^= 1;
+        byte[] expected = empty ? [] : [0x61];
+        for (var i = 0; i < 2; i++)
+        {
+            using var raw = new IndirectFileReadTest.LimitedImage(image) { Maximum = 3 };
+            using var fs = new ExtFileSystem(raw);
+            Assert.Equal(11, fs.GetFileInfoNoFollow("alias").UnixInfo.Inode);
+            raw.Seeks = 0;
+            Assert.Equal(expected, fs.GetExtendedAttributeNoFollow("alias", 1, [98]));
+            Assert.Equal(1, raw.Seeks);
+            Assert.Throws<IOException>(() => fs.GetExtendedAttributesNoFollow("file"));
+            Assert.Throws<IOException>(() => fs.GetRawExtendedAttributeNoFollow(["alias"u8.ToArray()], 1, []));
+            Assert.Equal(expected, fs.GetRawExtendedAttributeNoFollow(["file"u8.ToArray()], 1, [98]));
+            Assert.Empty(fs.GetRawExtendedAttributesNoFollow([]));
+            Assert.Null(fs.GetExtendedAttributeNoFollow("other", 1, [98]));
+        }
+    }
+
+    [Fact]
+    public void OrderedSnapshotsOwnBytesAndRetainBothIdentities()
+    {
+        var image = CombinedImage();
+        IReadOnlyList<ExtExtendedAttribute> entries;
+        using (var raw = new IndirectFileReadTest.LimitedImage(image))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            byte[][] path = ["file"u8.ToArray()];
+            byte[] key = [0xff, 47, 92, 46];
+            var value = fs.GetRawExtendedAttributeNoFollow(path, 255, key);
+            Assert.Equal(new byte[] { 97 }, value);
+            value![0] = 0;
+            raw.Seeks = 0;
+            entries = fs.GetRawExtendedAttributesNoFollow(path);
+            Assert.Equal(2, raw.Seeks);
+            Assert.Equal(new byte[] { 98 }, fs.GetExtendedAttributeNoFollow("file", 2, []));
+            Assert.Null(fs.GetRawExtendedAttributeNoFollow(path, 3, []));
+            Assert.Equal(4, fs.GetExtendedAttributesNoFollow("alias").Count);
+            key[0] = 0;
+            path[0][0] = 0;
+        }
+
+        Array.Clear(image, 0, image.Length);
+        Assert.Equal(new byte[] { 255, 1, 1, 2 }, entries.Select(e => e.NameIndex));
+        Assert.Equal(new[] { false, false, true, true }, entries.Select(e => e.IsExternal));
+        Assert.All(entries, e => Assert.Equal(1, e.ValueLength));
+        entries[0].GetNameBytes()[0] = 0;
+        entries[0].GetValueBytes()[0] = 0;
+        Assert.Equal(new byte[] { 255, 47, 92, 46 }, entries[0].GetNameBytes());
+        Assert.Equal(entries[1].GetNameBytes(), entries[2].GetNameBytes());
+        Assert.Equal(new byte[] { 97, 97, 98, 98 }, entries.Select(e => e.GetValueBytes()[0]));
+    }
+
+    [Theory]
+    [InlineData(0x21ff, 0)]
+    [InlineData(0x81a4, 0x10000000)]
+    public void EarlyReturnsCaptureBodyAndEqualExternalValue(ushort mode, uint flags)
+    {
+        var image = CombinedImage();
+        var inode = Record(image);
+        BinaryPrimitives.WriteUInt16LittleEndian(inode, mode);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[32..], flags);
+        inode[252] = 98;
+        InodeChecksumTest.UpdateChecksum(inode, 11, Seed);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var entries = fs.GetExtendedAttributesNoFollow("file");
+        Assert.Equal(4, entries.Count);
+        Assert.Equal(entries[1].GetValueBytes(), entries[2].GetValueBytes());
+        Assert.Equal(new byte[] { 98 }, fs.GetExtendedAttributeNoFollow("file", 1, [98]));
+    }
+
+    [Fact]
+    public void IntermediateLinkRequiresResolutionInBothNamespaces()
+    {
+        var image = DirectoryRecordTest.LinkImage("/", false, false);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Empty(fs.GetExtendedAttributesNoFollow("link/"));
+        Assert.Null(fs.GetExtendedAttributeNoFollow("link/file", 1, []));
+        Assert.Empty(fs.GetRawExtendedAttributesNoFollow(["link"u8.ToArray(), "file"u8.ToArray()]));
+    }
+
+    [Fact]
+    public void InvalidKeysPrecedeIoAndMissingPathsRemainDistinct()
+    {
+        using var raw = new IndirectFileReadTest.LimitedImage(CombinedImage());
+        using var fs = new ExtFileSystem(raw);
+        raw.Seeks = 0;
+        Assert.Throws<ArgumentNullException>(() => fs.GetExtendedAttributeNoFollow("missing", 0, null!));
+        Assert.Throws<ArgumentException>(() => fs.GetRawExtendedAttributeNoFollow([], 0, [1, 0]));
+        Assert.Throws<ArgumentException>(() => fs.GetExtendedAttributeNoFollow("missing", 0, new byte[256]));
+        Assert.Throws<ArgumentException>(() => fs.GetRawExtendedAttributesNoFollow([".."u8.ToArray()]));
+        Assert.Equal(0, raw.Seeks);
+        Assert.Throws<FileNotFoundException>(() => fs.GetExtendedAttributesNoFollow("missing"));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetExtendedAttributeNoFollow("missing/file", 1, []));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetExtendedAttributesNoFollow("file/"));
+        raw.StopAt = (Address * Block) + 32;
+        Assert.Throws<EndOfStreamException>(() => fs.GetExtendedAttributesNoFollow("file"));
+        raw.StopAt = long.MaxValue;
+        Assert.Equal(4, fs.GetExtendedAttributesNoFollow("alias").Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InspectDanglingLinkWithoutReadingTarget(bool slow)
+    {
+        var image = DirectoryRecordTest.LinkImage("gone", slow, true);
+        var block = image.AsSpan(12 * 4096, 4096);
+        Header(block);
+        InodeAttributeTest.Entry(block[32..], 1, "link"u8, 0, 0);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(Assert.Single(fs.GetExtendedAttributesNoFollow("link")).IsExternal);
+        Assert.Equal(Array.Empty<byte>(), fs.GetRawExtendedAttributeNoFollow(["link"u8.ToArray()], 1, "link"u8.ToArray()));
+        Assert.Throws<DirectoryNotFoundException>(() => fs.GetExtendedAttributesNoFollow("link/"));
+    }
+
+    // Exercise internal validation separately from public path resolution.
     private const BindingFlags Internal = BindingFlags.Instance | BindingFlags.NonPublic;
 
     private static Func<object?> Reader(ExtFileSystem fs, string path = "file")
@@ -326,7 +469,10 @@ public class ExternalAttributeTest
         var entries = Entries(read());
         Assert.Equal(37, entries.Count);
         Assert.Equal(name, entries[35].Name.ToArray());
+        Assert.Equal(Array.Empty<byte>(), fs.GetExtendedAttributeNoFollow("file", 1, name));
+        Assert.Equal(37, fs.GetExtendedAttributesNoFollow("file").Count);
         data[1020] = 1;
+        Assert.Throws<IOException>(() => fs.GetExtendedAttributeNoFollow("file", 1, name));
         Assert.Throws<IOException>(() => read());
         data[1020] = 0;
         data[1004] = 1;
@@ -430,7 +576,8 @@ public class ExternalAttributeTest
         using var raw = new FaultImage(image);
         using var fs = new ExtFileSystem(raw);
         var read = Reader(fs);
-        Assert.Equal("Transient xattr seek failure", Assert.Throws<IOException>(() => read()).Message);
+        Assert.Equal("Transient xattr seek failure", Assert.Throws<IOException>(() => fs.GetExtendedAttributesNoFollow("file")).Message);
+        Assert.Empty(fs.GetRawExtendedAttributesNoFollow(["alias"u8.ToArray()]));
         Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
         Assert.Empty(Entries(Reader(fs, "alias")()));
         Assert.Empty(Entries(read()));

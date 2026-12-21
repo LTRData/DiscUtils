@@ -186,7 +186,12 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             Available("size", "link-length", unsupported: !session.SupportsLinkMetadata);
         }
 
-        Available("xattrs", unsupported: true);
+        var extAttributes = session.IsExt || extFixture != null;
+        Available("xattrs", unsupported: !extAttributes);
+        if (extAttributes && (Get(entry, "xattrs") != null || errors != null))
+        {
+            ExtAttributeComparison.Account(report, Get(entry, "xattrs"), errors);
+        }
         Available("name_raw", unsupported: !raw);
         if (type == "file")
         {
@@ -229,7 +234,8 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 report.Unsupported(field);
             }
             if (error.Key is not ("open" or "read" or "lstat" or "readdir")
-                && (error.Key != "readlink" || !session.SupportsLinkMetadata))
+                && (error.Key != "readlink" || !session.SupportsLinkMetadata)
+                && !(extAttributes && ExtAttributeComparison.IsOperation(error.Key)))
             {
                 report.Unsupported("error." + error.Key);
             }
@@ -274,6 +280,23 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         {
             report.Fail("inode", path, $"listed {listedInode}, resolved {result.Info?.Inode}");
             return;
+        }
+
+        if (result.Metadata != null && (Get(entry, "xattrs") != null || Get(errors, "listxattr") != null))
+        {
+            var owner = result.Metadata.UnixInfo.Inode;
+            if (Number(Get(entry, "object")) is { } expected && owner != expected)
+            {
+                if (type != "symlink")
+                {
+                    report.Fail("inode", path, $"attribute owner {owner}, view {expected}");
+                }
+            }
+            else
+            {
+                new ExtAttributeComparison(report, session, path, name, components, owner)
+                    .Check(Get(entry, "xattrs") as Row, errors);
+            }
         }
 
         if (type == "symlink" && result.Metadata != null && components != null)

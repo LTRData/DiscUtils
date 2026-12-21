@@ -159,6 +159,60 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     public ExtFileMetadata GetRawFileInfo(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfo(components);
 
+#nullable enable annotations
+    /// <summary>Lists stored ext attributes without following a final symbolic link.</summary>
+    /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>
+    /// <returns>A read-only snapshot in storage order, inode first. A key present in both stores occurs twice.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    public IReadOnlyList<ExtExtendedAttribute> GetExtendedAttributesNoFollow(string path)
+        => GetRealFileSystem<VfsExtFileSystem>().ListAttributes(path ?? throw new ArgumentNullException(nameof(path)), null);
+
+    /// <summary>Reads a stored ext attribute without following a final symbolic link.</summary>
+    /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>
+    /// <param name="nameIndex">Stored namespace index.</param>
+    /// <param name="name">Literal suffix of 0–255 bytes without a namespace prefix or NUL.</param>
+    /// <returns>A copy of the value, possibly empty, or null for a missing key. An inode entry takes precedence.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid attribute suffix.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    public byte[]? GetExtendedAttributeNoFollow(string path, byte nameIndex, byte[] name)
+        => GetRealFileSystem<VfsExtFileSystem>().GetAttribute(path ?? throw new ArgumentNullException(nameof(path)), null, nameIndex, name);
+
+    /// <summary>Lists stored ext attributes without following a final symbolic link.</summary>
+    /// <param name="components">Literal root-relative filename bytes as in <see cref="GetRawFileInfoNoFollow"/>. Empty denotes root.</param>
+    /// <returns>A read-only snapshot in storage order, inode first. A key present in both stores occurs twice.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid path component.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    public IReadOnlyList<ExtExtendedAttribute> GetRawExtendedAttributesNoFollow(IReadOnlyList<byte[]> components)
+        => GetRealFileSystem<VfsExtFileSystem>().ListAttributes(null, components);
+
+    /// <summary>Reads a stored ext attribute without following a final symbolic link.</summary>
+    /// <param name="components">Literal root-relative filename bytes as in <see cref="GetRawFileInfoNoFollow"/>. Empty denotes root.</param>
+    /// <param name="nameIndex">Stored namespace index.</param>
+    /// <param name="name">Literal suffix of 0–255 bytes without a namespace prefix or NUL.</param>
+    /// <returns>A copy of the value, possibly empty, or null for a missing key. An inode entry takes precedence.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid path component or attribute suffix.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    public byte[]? GetRawExtendedAttributeNoFollow(IReadOnlyList<byte[]> components, byte nameIndex, byte[] name)
+        => GetRealFileSystem<VfsExtFileSystem>().GetAttribute(null, components, nameIndex, name);
+
+#nullable restore annotations
+
     /// <summary>Opens a regular file for reading using exact stored filename bytes.</summary>
     /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
     /// <returns>An independent stream. Dispose it before disposing the filesystem.</returns>

@@ -174,6 +174,14 @@ internal struct Inode
     }
 
     public Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock, uint inodeNumber)
+        : this(buffer, superBlock, inodeNumber, false, out _)
+    {
+    }
+
+#nullable enable annotations
+    internal Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock, uint inodeNumber, bool capture,
+        out InodeAttributes? attributes)
+#nullable restore annotations
     {
         ChecksumSeed = ValidateMetadata(buffer, superBlock, inodeNumber, out var extraSize);
 
@@ -181,10 +189,7 @@ internal struct Inode
 
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
         var fields = buffer[..(LegacySize + extraSize)];
-        if (extraSize != 0)
-        {
-            InodeAttributes.Validate(buffer[fields.Length..], inodeNumber);
-        }
+        attributes = extraSize == 0 ? null : InodeAttributes.Validate(buffer[fields.Length..], inodeNumber, capture);
 
         AttributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
         if (superBlock.Has64Bit)

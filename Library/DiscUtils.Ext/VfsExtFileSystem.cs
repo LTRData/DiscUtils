@@ -357,6 +357,40 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
         return new BufferStream(file.FileContent, FileAccess.Read);
     }
 
+#nullable enable annotations
+    internal IReadOnlyList<ExtExtendedAttribute> ListAttributes(string? path, IReadOnlyList<byte[]>? components)
+    {
+        var file = AttributeOwner(path, components, out var body);
+        return file.ListAttributes(body);
+    }
+
+    internal byte[]? GetAttribute(string? path, IReadOnlyList<byte[]>? components, byte index, byte[] name)
+    {
+        if (name == null)
+        {
+            throw new ArgumentNullException(nameof(name));
+        }
+
+        if (name.Length > byte.MaxValue || Array.IndexOf(name, (byte)0) >= 0)
+        {
+            throw new ArgumentException("Expected at most 255 non-NUL bytes", nameof(name));
+        }
+
+        var key = (byte[])name.Clone();
+        var file = AttributeOwner(path, components, out var body);
+        return file.GetAttribute(body, index, key);
+    }
+
+    // Always resolve the path before reading the owner. Cached files retain no attribute bytes.
+    private File AttributeOwner(string? path, IReadOnlyList<byte[]>? components, out InodeAttributes? body)
+    {
+        var entry = Lookup(path, LookupPolicy.NoFollow, path == null ? Snapshot(components) : null).TargetEntry;
+        var number = entry.Record.Inode;
+        var role = number == RootDirectory.InodeNumber ? InodeRole.Root : InodeRole.Namespace;
+        return new File(Context, number, GetInode(number, role, true, out body));
+    }
+#nullable restore annotations
+
     internal ExtFileMetadata GetFileInfoNoFollow(string path)
         => GetMetadata(Lookup(path, LookupPolicy.NoFollow).TargetEntry);
 
@@ -807,13 +841,18 @@ internal sealed class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, D
     }
 
     private Inode GetInode(uint inodeNum, InodeRole role = InodeRole.Namespace)
+        => GetInode(inodeNum, role, false, out _);
+
+#nullable enable annotations
+    private Inode GetInode(uint inodeNum, InodeRole role, bool capture, out InodeAttributes? body)
+#nullable restore annotations
     {
         var superBlock = Context.SuperBlock;
         Context.RawStream.Position = GetInodeOffset(inodeNum, role != InodeRole.Namespace);
         Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
         Context.RawStream.ReadExactly(inodeData);
 
-        var inode = new Inode(inodeData, superBlock, inodeNum);
+        var inode = new Inode(inodeData, superBlock, inodeNum, capture, out body);
         if ((role == InodeRole.Root && inode.FileType != UnixFileType.Directory)
             || (role == InodeRole.Journal && inode.FileType != UnixFileType.Regular))
         {

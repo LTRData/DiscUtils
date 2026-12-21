@@ -36,9 +36,13 @@ Opening exposes the stored filesystem without loading or replaying the journal, 
 
 Loading a complete inode checks the structure of its extended attributes, including raw names and local value ranges. Listing a name or checking its type can succeed before a metadata query, file open or directory descent encounters a malformed attribute and throws `IOException`.
 
-Full inode loading also checks that any external attribute pointer is within the filesystem and outside known superblock, descriptor, bitmap and inode table ranges. Ordinary file access does not read the attribute block. The internal attribute reader checks the complete block on demand, including its header, reference count (1–1,024), applicable metadata checksum, key order and value ranges. It preserves raw namespace and name bytes and distinguishes empty values from missing keys.
+Full inode loading also checks that any external attribute pointer is within the filesystem and outside known superblock, descriptor, bitmap and inode table ranges. Ordinary file access does not read the attribute block. The attribute reader checks the complete block on demand, including its header, reference count (1–1,024), applicable metadata checksum, key order and value ranges. It preserves raw namespace and name bytes and distinguishes empty values from missing keys.
 
-Entry and block sharing hashes (`e_hash` and `h_hash`) are advisory. Applicable inode and block checksums still cover them. The reader does not reconcile reference counts across inodes, interpret ACL payloads, follow attribute value inodes or expose a public attribute API.
+Entry and block sharing hashes (`e_hash` and `h_hash`) are advisory. Applicable inode and block checksums still cover them. The reader does not reconcile reference counts across inodes, interpret ACL payloads or follow attribute value inodes.
+
+`GetExtendedAttributesNoFollow` returns a snapshot of all stored entries in disk order, inode first. `GetExtendedAttributeNoFollow(path, 1, "key"u8.ToArray())` reads the stored value of `user.key`. A body hit avoids reading the external block, even for an empty value. A clean miss returns null. A list retains both entries if the same key occurs in both stores. Use `IsExternal` to distinguish them. The corresponding `GetRawExtendedAttributesNoFollow` and `GetRawExtendedAttributeNoFollow` methods take literal filename components.
+
+All four methods follow intermediate links and inspect the final link itself. Attribute names always use the stored index byte and literal suffix bytes. Stored values can include privileged data. The reader applies no Linux access checks or namespace filtering.
 
 ## Logical sparse ranges
 
