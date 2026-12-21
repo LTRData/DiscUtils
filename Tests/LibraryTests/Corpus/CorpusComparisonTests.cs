@@ -286,10 +286,82 @@ public class CorpusComparisonTests
     }
 
     [Fact]
+    public void HoleMapRequiresExactOrderedCoverageButAllowsTouchingSegments()
+    {
+        (long Start, long End)[] ranges = [(1, 5), (7, 9)];
+        Assert.Null(CorpusComparison.CompareCoverage(10, ranges, [new(1, 1), new(2, 3), new(7, 2)]));
+        Assert.Null(CorpusComparison.CompareCoverage(10, [], []));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, []));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, [], [new(0, 1)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, 4), new(7, 1)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, 5), new(7, 2)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(7, 2), new(1, 4)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, 4), new(4, 1), new(7, 2)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(-1, 2)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, long.MaxValue)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, -1)]));
+        Assert.NotNull(CorpusComparison.CompareCoverage(10, ranges, [new(1, 0)]));
+    }
+
+    [Fact]
+    public void HoleMapMustReachTheEndOfTheIterator()
+    {
+        static IEnumerable<StreamExtent> Failing()
+        {
+            yield return new StreamExtent(0, 1);
+            throw new IOException("late mapping failure");
+        }
+
+        Assert.Throws<IOException>(() => CorpusComparison.CompareCoverage(1, [(0, 1)], Failing()));
+    }
+
+    [Fact]
+    public void CompleteHoleMapAndZeroSampleRemainSeparate()
+    {
+        var image = Ext.RawNameTest.Image("file"u8.ToArray());
+        var inode = image.AsSpan((4 * 1024) + (10 * 128), 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[40..], 0);
+        var rows = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","size":2,"content":{"holes":[[0,2]]}}
+            """, () => new(new DiscUtils.Ext.ExtFileSystem(new MemoryStream(image, writable: false))), 0);
+        Assert.Contains("hole-map available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=1", rows);
+    }
+
+    [Fact]
+    public void HoleMapRejectsUnexpectedDataAndSkipsUncertainEvidence()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","size":2,"content":{"holes":[[0,2]]}}
+            """, () => RawReader("file"u8.ToArray()), 2);
+        Assert.Contains("hole-map available=1 attempted=1 compared=1 matched=0", rows);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=0", rows);
+        var uncertain = Compare(Root + "\n" + """
+            {"path":"/file","type":"file","size":2,"errors":{"FS_IOC_FIEMAP":"EIO"},"content":{"holes":[[0,2]]}}
+            """, () => RawReader("file"u8.ToArray()), 0);
+        Assert.Contains("hole-map available=1 attempted=0 compared=0 matched=0", uncertain);
+    }
+
+    [Theory]
+    [InlineData("[[0,2],[1,1]]")]
+    [InlineData("[[1,1],[0,1]]")]
+    [InlineData("[[1,2]]")]
+    [InlineData("[[0,0]]")]
+    [InlineData("[[0.5,1]]")]
+    public void InvalidReferenceHolesCannotVerifyCoverage(string holes)
+    {
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/file","type":"file","size":2,"content":{"holes":{{{holes}}}}}
+            """, () => RawReader("file"u8.ToArray()), 1);
+        Assert.Contains("setup\t/", rows);
+        Assert.Contains("hole-map available=1 attempted=0", rows);
+    }
+
+    [Fact]
     public void StoredNamesDisambiguateReplacementAndSelectExactContent()
     {
         var rows = Compare(Root + "\n" + """
-            {"path":"/�","type":"file","name_raw":"ff","object":11,"size":2,"content":{"sha256":"af2b07b1b168c37ee2c44101f232ae23e1d7d8b62e84e8798610ddedbcf63ef8"}}
+            {"path":"/�","type":"file","name_raw":"ff","object":11,"size":2,"content":{"holes":[],"sha256":"af2b07b1b168c37ee2c44101f232ae23e1d7d8b62e84e8798610ddedbcf63ef8"}}
             {"path":"/�","type":"file","object":12,"size":2,"content":{"sha256":"df4388d6decb090ca52180602b8c34ac36c9af6db3c878f3462b56ef7afa8e9c"}}
             {"path":"/�","type":"file","name_raw":"fe","object":13}
             {"path":"/a\\b","type":"file","object":14}
@@ -297,6 +369,7 @@ public class CorpusComparisonTests
             """, () => RawReader([255], "�"u8.ToArray(), [254], "a\\b"u8.ToArray(), "a_b"u8.ToArray()), 0);
         Assert.Contains("name_raw available=2 attempted=2 compared=2 matched=2", rows, StringComparison.Ordinal);
         Assert.Contains("content available=2 attempted=2 compared=2 matched=2", rows, StringComparison.Ordinal);
+        Assert.Contains("hole-map available=1 attempted=1 compared=1 matched=1", rows);
         Assert.Contains("bytes 615c62, inode 14", rows, StringComparison.Ordinal);
         Assert.DoesNotContain("duplicate-view", rows, StringComparison.Ordinal);
     }

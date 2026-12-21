@@ -11,6 +11,30 @@ internal enum LogicalBlockState
     Unwritten
 }
 
+/// <summary>Half-open byte range clipped to the file before rounding to mapping blocks.</summary>
+internal readonly struct LogicalFileRange
+{
+    internal LogicalFileRange(long start, long count, long length)
+    {
+        Start = Math.Max(0, start);
+        // A negative start can safely be added to a positive count. Otherwise
+        // bound the count first so a request through long.MaxValue cannot wrap.
+        End = count <= 0 || start >= length ? Start
+            : start < 0 ? Math.Min(length, start + count)
+            : start + Math.Min(count, length - start);
+    }
+
+    internal long Start { get; }
+    internal long End { get; }
+
+    /// <summary>Clip a validated mapping known to overlap this request.</summary>
+    internal StreamExtent Clip(long offset, long length)
+    {
+        var first = Math.Max(Start, offset);
+        return new StreamExtent(first, Math.Min(End, offset + length) - first);
+    }
+}
+
 internal interface IFileBuffer : IBuffer
 {
     /// <summary>

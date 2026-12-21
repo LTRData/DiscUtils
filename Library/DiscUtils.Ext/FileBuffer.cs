@@ -27,7 +27,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
-using LTRData.Extensions.Buffers;
 using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ext;
@@ -209,7 +208,15 @@ internal class FileBuffer : Buffer, IFileBuffer
     {
         // i_blocks counts sectors including metadata. Only i_size bounds logical lookups.
         var blockSize = _context.SuperBlock.BlockSize;
-        var blocks = MathUtilities.Ceil(CheckedLength(), blockSize);
+        foreach (var block in EnumerateBlocks(0, MathUtilities.Ceil(CheckedLength(), blockSize)))
+        {
+            yield return new StreamExtent(block.Offset, Math.Min(blockSize, Capacity - (block.Logical * blockSize)));
+        }
+    }
+
+    private IEnumerable<(long Logical, long Offset)> EnumerateBlocks(long first, long blocks)
+    {
+        var blockSize = _context.SuperBlock.BlockSize;
         var entries = blockSize / sizeof(uint);
         var doubleSize = (long)entries * entries;
         if (blocks > _inode.DirectBlocks.Length + entries + doubleSize + doubleSize * entries)
@@ -225,25 +232,25 @@ internal class FileBuffer : Buffer, IFileBuffer
                 yield break;
             }
 
-            foreach (var extent in EnumerateBranch(pointer, logical++, 0, 1, blocks))
+            foreach (var extent in EnumerateBranch(pointer, logical++, 0, 1, first, blocks))
             {
                 yield return extent;
             }
         }
 
-        foreach (var extent in EnumerateBranch(_inode.IndirectBlock, logical, 1, entries, blocks))
+        foreach (var extent in EnumerateBranch(_inode.IndirectBlock, logical, 1, entries, first, blocks))
         {
             yield return extent;
         }
 
         logical += entries;
-        foreach (var extent in EnumerateBranch(_inode.DoubleIndirectBlock, logical, 2, doubleSize, blocks))
+        foreach (var extent in EnumerateBranch(_inode.DoubleIndirectBlock, logical, 2, doubleSize, first, blocks))
         {
             yield return extent;
         }
 
         logical += doubleSize;
-        foreach (var extent in EnumerateBranch(_inode.TripleIndirectBlock, logical, 3, doubleSize * entries, blocks))
+        foreach (var extent in EnumerateBranch(_inode.TripleIndirectBlock, logical, 3, doubleSize * entries, first, blocks))
         {
             yield return extent;
         }
@@ -251,9 +258,10 @@ internal class FileBuffer : Buffer, IFileBuffer
 
     // Depth is determined by the inode slot and decreases at each level.
     // Missing pointers skip their entire logical subtree.
-    private IEnumerable<StreamExtent> EnumerateBranch(uint pointer, long logical, int depth, long capacity, long blocks)
+    private IEnumerable<(long Logical, long Offset)> EnumerateBranch(uint pointer, long logical, int depth,
+        long capacity, long first, long blocks)
     {
-        if (pointer == 0 || logical >= blocks)
+        if (pointer == 0 || logical >= blocks || logical + capacity <= first)
         {
             yield break;
         }
@@ -262,17 +270,19 @@ internal class FileBuffer : Buffer, IFileBuffer
         var blockSize = _context.SuperBlock.BlockSize;
         if (depth == 0)
         {
-            yield return new(offset, Math.Min(blockSize, _inode.FileSize - logical * blockSize));
+            yield return (logical, offset);
             yield break;
         }
 
         var entries = blockSize / sizeof(uint);
         var childCapacity = capacity / entries;
-        for (var index = 0; index < entries && logical < blocks; index++, logical += childCapacity)
+        var firstIndex = Math.Max(0, first - logical) / childCapacity;
+        logical += firstIndex * childCapacity;
+        for (var index = firstIndex; index < entries && logical < blocks; index++, logical += childCapacity)
         {
             _context.RawStream.Position = offset + index * sizeof(uint);
             var child = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-            foreach (var extent in EnumerateBranch(child, logical, depth - 1, childCapacity, blocks))
+            foreach (var extent in EnumerateBranch(child, logical, depth - 1, childCapacity, first, blocks))
             {
                 yield return extent;
             }
@@ -375,10 +385,18 @@ internal class FileBuffer : Buffer, IFileBuffer
         throw new NotImplementedException();
     }
 
-    public override IEnumerable<Streams.StreamExtent> GetExtentsInRange(long start, long count)
+    public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
     {
-        return StreamExtent.Intersect(
-            SingleValueEnumerable.Get(new Streams.StreamExtent(0, Capacity)),
-            new Streams.StreamExtent(start, count));
+        var range = new LogicalFileRange(start, count, CheckedLength());
+        if (range.End <= range.Start)
+        {
+            yield break;
+        }
+
+        var blockSize = _context.SuperBlock.BlockSize;
+        foreach (var block in EnumerateBlocks(range.Start / blockSize, MathUtilities.Ceil(range.End, blockSize)))
+        {
+            yield return range.Clip(block.Logical * blockSize, blockSize);
+        }
     }
 }

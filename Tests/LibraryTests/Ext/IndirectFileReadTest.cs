@@ -7,6 +7,7 @@ using System.Threading;
 #endif
 using System.Threading.Tasks;
 using DiscUtils.Ext;
+using DiscUtils.Streams;
 #if NETCOREAPP
 using LibraryTests.Helpers;
 #endif
@@ -85,6 +86,98 @@ public class IndirectFileReadTest
 
         "abc"u8.CopyTo(image.AsSpan(Data));
         return image;
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12)]
+    [InlineData(FirstDouble)]
+    public void LogicalCoverageUsesFileOffsetsAndPartialEof(int logical)
+    {
+        var image = MappedImage(logical);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["tail"u8.ToArray()]);
+        var start = (long)logical * Block;
+        file.Position = 2;
+        raw.StopAt = Data;
+        raw.Maximum = 1;
+        Assert.Empty(file.GetExtentsInRange(0, start));
+        Assert.Equal(new StreamExtent(start, 3), Assert.Single(file.Extents));
+        Assert.Equal(new StreamExtent(start, 1), Assert.Single(file.GetExtentsInRange(start - 1, 2)));
+        Assert.Equal(new StreamExtent(start + 1, 2), Assert.Single(file.GetExtentsInRange(start + 1, long.MaxValue)));
+        Assert.Equal(2, file.Position);
+        Assert.Equal(new StreamExtent(Data, 3), Assert.Single(fs.PathToExtents("tail")));
+    }
+
+    [Fact]
+    public void LogicalQueriesSkipUnselectedPointersAndResumeAfterReads()
+    {
+        var image = MappedImage(12);
+        Put(image, FileInode + 4, (15 * Block) + 1);
+        Put(image, Inner + 4, 8);
+        Put(image, Inner + 8, Blocks);
+        Put(image, Inner + 12, 8);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        raw.Seeks = 0;
+        var sequence = file.Extents;
+        using var first = sequence.GetEnumerator();
+        using var second = file.GetExtentsInRange(13 * Block, Block).GetEnumerator();
+        Assert.Equal(0, raw.Seeks);
+        Assert.True(first.MoveNext());
+        Assert.Equal(new StreamExtent(12 * Block, Block), first.Current);
+        Assert.Equal(1, raw.Seeks);
+        Assert.True(second.MoveNext());
+        Assert.False(second.MoveNext());
+        file.Position = 12 * Block;
+        Assert.Equal(97, file.ReadByte());
+        Assert.True(first.MoveNext());
+        Assert.Equal(new StreamExtent(13 * Block, Block), first.Current);
+        Assert.Throws<IOException>(() => first.MoveNext());
+        Assert.Equal(new StreamExtent(15 * Block, 1), Assert.Single(file.GetExtentsInRange(15 * Block, 1)));
+        Assert.Equal((12 * Block) + 1, file.Position);
+        Put(image, Inner + 8, 0);
+        Assert.Equal(new StreamExtent[] { new(12 * Block, Block), new(13 * Block, Block), new(15 * Block, 1) }, sequence);
+    }
+
+    [Fact]
+    public void FollowedLinkAndSubstreamUseTheResolvedFilesLogicalOffsets()
+    {
+        const int size = 4096;
+        var image = DirectoryRecordTest.LinkImage("file", false, false);
+        const int inode = (4 * size) + (10 * 128);
+        Put(image, inode + 4, size + 3);
+        Put(image, inode + 44, 9);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("link", FileMode.Open, FileAccess.Read);
+        Assert.Equal(new StreamExtent(size, 3), Assert.Single(file.Extents));
+        using (var slice = new SubStream(file, size - 1, 3))
+        {
+            Assert.Equal(new StreamExtent(1, 2), Assert.Single(slice.Extents));
+        }
+
+        Assert.True(file.CanRead);
+        Assert.Equal(0, file.ReadByte());
+    }
+
+    [Fact]
+    public void RepeatedIndirectAddressesBeyondEofAreNeverRead()
+    {
+        var image = MappedImage(0);
+        Put(image, FileInode + 4, 12 * Block);
+        Put(image, FileInode + 96, 9);
+        Put(image, Inner, 9);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        raw.Seeks = 0;
+        raw.StopAt = Inner;
+        Assert.Equal(new StreamExtent(0, Block), Assert.Single(file.Extents));
+        Assert.Empty(file.GetExtentsInRange(Block, long.MaxValue));
+        Assert.Equal(0, raw.Seeks);
     }
 
     private static void Put(byte[] image, int offset, int value)
@@ -274,6 +367,18 @@ public class IndirectFileReadTest
         var actual = new byte[4];
         var position = logical * size - 1;
         Assert.Equal(length, file.Length);
+        raw.Seeks = 0;
+        var tail = file.GetExtentsInRange(logical * size, long.MaxValue);
+        if (missingDepth == 0)
+        {
+            Assert.Equal(new StreamExtent(logical * size, 3), Assert.Single(tail));
+        }
+        else
+        {
+            Assert.Empty(tail);
+        }
+
+        Assert.Equal(missingDepth == 0 ? 3 : missingDepth - 1, raw.Seeks);
         raw.Maximum = 1;
         file.Position = position;
         actual.AsSpan().Fill(0xcc);
@@ -335,6 +440,18 @@ public class IndirectFileReadTest
 
     private sealed class LimitedImage(byte[] image) : MemoryStream(image, writable: false)
     {
+        public int Seeks { get; set; }
+
+        public override long Position
+        {
+            get => base.Position;
+            set
+            {
+                Seeks++;
+                base.Position = value;
+            }
+        }
+
         public int Maximum { get; set; } = int.MaxValue;
         public long StopAt { get; set; } = long.MaxValue;
 
@@ -374,6 +491,7 @@ public class IndirectFileReadTest
         file.Position = FirstDouble * Block;
         var bytes = new byte[] { 0xCC };
         raw.StopAt = stop;
+        Assert.Throws<EndOfStreamException>(() => file.Extents.First());
         Assert.Throws<EndOfStreamException>(() => file.Read(bytes, 0, 1));
         await Assert.ThrowsAsync<EndOfStreamException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
         Assert.Equal(0xCC, bytes[0]);

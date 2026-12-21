@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using DiscUtils;
 using DiscUtils.Ext;
+using DiscUtils.Streams;
 using static LibraryTests.Corpus.CorpusNames;
 using LibraryTests.Dataset;
 using Row = System.Collections.Generic.Dictionary<string, object?>;
@@ -192,10 +193,20 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             Available("size", "length");
             var content = Get(entry, "content") as Row;
             if (Get(content, "sha256") != null) { report.Field("content").Available++; }
+            var ext = extFixture != null || session.IsExt;
+            if (ext && Number(Get(entry, "size")) > 0 && Get(content, "holes") is List<object?>)
+            {
+                report.Field("hole-map").Available++;
+            }
+
             if (Get(content, "holes") is List<object?> { Count: > 0 })
             {
                 report.Field("hole-sample").Available++;
-                report.Unsupported("hole-map");
+                if (!ext)
+                {
+                    report.Unsupported("hole-map");
+                }
+
                 if (HasMappingError(errors))
                 {
                     report.Field(Ext4HoleProbe.ObservationField).Available++;
@@ -689,7 +700,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
 
         if (!sameLength || !length.HasValue || Get(entry, "content") is not Row content) { return; }
-        var holes = Holes(content, length.Value);
+        var holes = Holes(content, length.Value, session.IsExt);
         var ranges = DataRanges(length.Value, holes);
         var mappingError = HasMappingError(errors);
         if (Get(content, "sha256") is string digest)
@@ -704,6 +715,27 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             else if (session.Run(path, "content", f => HashDataRanges(f, name, components, ranges), out var hash))
             {
                 report.Compare("content", path, hash == digest, $"SHA-256 {hash}, view says {digest}");
+            }
+        }
+
+        // Preserve the independent digest and sampling operations even when mapping fails.
+        if (session.IsExt && length.Value > 0 && Get(content, "holes") is List<object?>)
+        {
+            if (mappingError)
+            {
+                report.Note("unobserved", path, "hole-map: reference coverage uncertain after mapping error");
+            }
+            else if (session.Run(path, "hole-map", f =>
+            {
+                using var stream = Open(f, name, components);
+                var position = stream.Position;
+                var difference = CompareCoverage(length.Value, ranges, stream.Extents);
+                return stream.Position != position || stream.Length != length.Value
+                    ? "unexpected stream position or length after mapping"
+                    : difference;
+            }, out var difference))
+            {
+                report.Compare("hole-map", path, difference == null, difference ?? string.Empty);
             }
         }
 
@@ -745,16 +777,52 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
-    /// <summary>The view's holes of a file, as sorted [offset, end) pairs.</summary>
-    private static List<(long Start, long End)> Holes(Row content, long length)
+    /// <summary>Consume each expected interval exactly, allowing adjacent native segments.</summary>
+    internal static string? CompareCoverage(long length, IEnumerable<(long Start, long End)> ranges,
+        IEnumerable<StreamExtent> actual)
     {
-        var holes = new List<(long, long)>();
+        using var expected = ranges.GetEnumerator();
+        var remaining = expected.MoveNext();
+        var next = remaining ? expected.Current.Start : length;
+        foreach (var extent in actual)
+        {
+            if (extent.Length <= 0 || extent.Start < 0 || extent.Start > length - extent.Length)
+            {
+                return $"invalid logical extent {extent} for length {length}";
+            }
+
+            if (!remaining || extent.Start != next || extent.Start + extent.Length > expected.Current.End)
+            {
+                return $"unexpected logical extent {extent} at expected offset {next}";
+            }
+
+            next += extent.Length;
+            if (next == expected.Current.End)
+            {
+                remaining = expected.MoveNext();
+                next = remaining ? expected.Current.Start : length;
+            }
+        }
+
+        return remaining ? $"missing logical coverage at {next}" : null;
+    }
+
+    /// <summary>The view's holes of a file, as sorted [offset, end) pairs.</summary>
+    private static List<(long Start, long End)> Holes(Row content, long length, bool strict)
+    {
+        var holes = new List<(long Start, long End)>();
         if (content.TryGetValue("holes", out var h) && h is List<object?> list)
         {
             foreach (var item in list)
             {
                 if (item is List<object?> { Count: 2 } pair && Number(pair[0]) is { } o && Number(pair[1]) is { } l && o >= 0 && l > 0 && o <= length - l)
                 {
+                    if (strict && (pair[0] is not long || pair[1] is not long ||
+                        (holes.Count > 0 && o < holes[^1].End)))
+                    {
+                        throw new InvalidDataException("Expected ordered, non-overlapping integer hole ranges");
+                    }
+
                     holes.Add((o, o + l));
                 }
                 else
@@ -764,7 +832,11 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             }
         }
 
-        holes.Sort();
+        if (!strict)
+        {
+            holes.Sort();
+        }
+
         return holes;
     }
 
@@ -789,7 +861,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
         }
     }
 
-    private static Stream Open(DiscFileSystem fs, string name, byte[][]? components)
+    private static SparseStream Open(DiscFileSystem fs, string name, byte[][]? components)
         => components == null ? fs.OpenFile(name, FileMode.Open, FileAccess.Read) : ((ExtFileSystem)fs).OpenRawFile(components);
 
     /// <summary>SHA-256 of the recorded data ranges in offset order. Hole bytes are never read.</summary>

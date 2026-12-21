@@ -32,6 +32,12 @@ Opening exposes the stored filesystem without loading or replaying the journal, 
 
 `Size` is the capacity in bytes after filesystem metadata and any internal journal are excluded. `AvailableSpace` counts all free space, including reserved blocks (Linux `statfs` field `f_bfree`). Linux `df` can show less space available to ordinary users. `UsedSpace` is the difference between `Size` and `AvailableSpace`. For the full filesystem span use `TotalSectors * SectorSize`. The cluster mapping API uses filesystem block numbers even on ext4 with clustered allocation.
 
+## Logical sparse ranges
+
+`SparseStream.Extents` and `GetExtentsInRange` report initialized file bytes at logical offsets, clipped to the request and file length. Adjacent mappings may be returned separately. Initialized blocks remain covered even when their contents are all zero. Holes and unwritten allocations read as zeros and are omitted. Use `PathToExtents` or `PathToClusters` for backing allocations, which include unwritten storage.
+
+Earlier versions reported the full file as stored. Enumerating logical ranges now reads the required mapping metadata and can raise an I/O error on a damaged image. A partial enumeration establishes only the ranges already returned.
+
 ## Compatibility change
 
 Opening an image now checks all 32 bits of the ext incompatible feature mask. Earlier versions could open images with unsupported high bits, including `ENCRYPT` and `CASEFOLD`, and return unreliable filenames or file contents. Detection still identifies these images as ext. Opening them throws `IOException` before directory traversal, even if individual files are unencrypted. Unknown compatible and read-only-compatible bits alone do not prevent read-only access.

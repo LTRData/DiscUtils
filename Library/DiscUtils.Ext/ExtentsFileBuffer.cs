@@ -29,7 +29,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
-using LTRData.Extensions.Buffers;
 using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ext;
@@ -314,11 +313,22 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         throw new NotImplementedException();
     }
 
-    public override IEnumerable<Streams.StreamExtent> GetExtentsInRange(long start, long count)
+    public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
     {
-        return StreamExtent.Intersect(
-            SingleValueEnumerable.Get(new Streams.StreamExtent(0, Capacity)),
-            new Streams.StreamExtent(start, count));
+        var range = new LogicalFileRange(start, count, Capacity);
+        if (range.End <= range.Start)
+        {
+            yield break;
+        }
+
+        var blockSize = GetBlockSize();
+        foreach (var extent in EnumerateExtents(range.Start / blockSize, MathUtilities.Ceil(range.End, blockSize)))
+        {
+            if (!extent.IsUnwritten)
+            {
+                yield return range.Clip(extent.FirstLogicalBlock * blockSize, extent.NumBlocks * blockSize);
+            }
+        }
     }
 
     private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry, int expectedDepth, ReadOnlySpan<long> path)

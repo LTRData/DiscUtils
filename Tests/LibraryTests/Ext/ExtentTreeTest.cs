@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Ext;
+using DiscUtils.Streams;
 #if NETCOREAPP
 using LibraryTests.Helpers;
 #endif
@@ -119,6 +120,56 @@ public class ExtentTreeTest
         await CheckReads(fs, 0, 2, [0x31, 0x32]);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void LogicalCoverageClipsInitializedRunsWithoutReadingPayload(int depth)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        Header(image, leaf, 0, 3, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 24, 2, 28);
+        Write16(image, leaf + 28, 0x8001);
+        Leaf(image, leaf + 36, 3, 24);
+        Write32(image, Inode + 4, (3 * Block) + 3);
+        image.AsSpan(Data * Block, Block).Clear();
+        image.AsSpan(28 * Block, Block).Fill(0xee);
+        image[24 * Block] = 0x71;
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        using var exact = fs.OpenRawFile(["tree"u8.ToArray()]);
+        var expected = new StreamExtent[] { new(0, Block), new(3 * Block, 3) };
+        file.Position = 17;
+        raw.Visited.Clear();
+        Assert.Empty(file.GetExtentsInRange(1, 0));
+        Assert.Empty(file.GetExtentsInRange(1, -1));
+        Assert.Empty(file.GetExtentsInRange(file.Length, 1));
+        Assert.Empty(file.GetExtentsInRange(long.MaxValue, long.MaxValue));
+        Assert.Empty(file.GetExtentsInRange(long.MinValue, long.MaxValue));
+        Assert.Empty(raw.Visited);
+        Assert.Equal(expected, file.Extents);
+        Assert.Equal(expected, exact.Extents);
+        Assert.Equal(new StreamExtent(0, 1), Assert.Single(file.GetExtentsInRange(-1, 2)));
+        Assert.Empty(file.GetExtentsInRange(Block, 2 * Block));
+        Assert.Equal(new StreamExtent[] { new(Block - 1, 1), new(3 * Block, 1) },
+            file.GetExtentsInRange(Block - 1, (2 * Block) + 2));
+        Assert.Equal(new StreamExtent((3 * Block) + 1, 2),
+            Assert.Single(exact.GetExtentsInRange((3 * Block) + 1, long.MaxValue)));
+        Assert.Equal(17, file.Position);
+        Assert.DoesNotContain(Data, raw.Visited);
+        Assert.DoesNotContain(24, raw.Visited);
+        Assert.DoesNotContain(28, raw.Visited);
+
+        using var destination = new MemoryStream();
+        var pump = new StreamPump(file, destination, 512);
+        pump.Run();
+        Assert.Equal(Block + 3, pump.BytesRead);
+        var bytes = new byte[file.Length];
+        bytes[3 * Block] = 0x71;
+        Assert.Equal(bytes, destination.ToArray());
+    }
+
     [Fact]
     public async Task ChecksumFailureIsScopedToVisitedSubtrees()
     {
@@ -137,6 +188,14 @@ public class ExtentTreeTest
 
         await CheckReads(fs, 0, 2, [0x31, 0x32]);
         using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var prefix = new StreamExtent(0, Block);
+        Assert.Equal(prefix, Assert.Single(file.GetExtentsInRange(0, Block)));
+        Assert.Equal(prefix, file.Extents.First());
+        using var logical = file.Extents.GetEnumerator();
+        Assert.True(logical.MoveNext());
+        Assert.Equal(prefix, logical.Current);
+        Assert.Equal("Invalid ext extent block checksum", Assert.Throws<IOException>(() => logical.MoveNext()).Message);
+        Assert.Equal(prefix, Assert.Single(file.GetExtentsInRange(0, Block)));
         var bytes = new byte[] { 0xcc, 0xcc };
         file.Position = Block - 1;
         Assert.Equal("Invalid ext extent block checksum", Assert.Throws<IOException>(() => file.Read(bytes, 0, 2)).Message);
@@ -311,6 +370,15 @@ public class ExtentTreeTest
         using var fs = new ExtFileSystem(raw);
         await CheckReads(fs, 0, 2, unwritten ? [0, 0] : [0x31, 0x32]);
         await CheckReads(fs, length - 1, 3, unwritten ? [0] : [0x78]);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        if (unwritten)
+        {
+            Assert.Empty(file.Extents);
+        }
+        else
+        {
+            Assert.Equal(new StreamExtent(0, length), Assert.Single(file.Extents));
+        }
         var range = fs.PathToClusters("tree").First();
         Assert.Equal(Data, range.Offset);
         Assert.Equal(blocks, range.Count);
@@ -366,6 +434,13 @@ public class ExtentTreeTest
         using var fs = new ExtFileSystem(raw);
         await CheckReads(fs, Block - 1, 3, [0, 0, 0]);
         await CheckReads(fs, 3 * Block - 1, 1, [0]);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.Empty(file.Extents);
+        using var destination = new MemoryStream();
+        var pump = new StreamPump(file, destination, 512);
+        pump.Run();
+        Assert.Equal(0, pump.BytesRead);
+        Assert.Equal(new byte[file.Length], destination.ToArray());
         Assert.Equal(Block, Assert.Single(fs.PathToExtents("tree")).Length);
         Assert.Equal(1, fs.PathToClusters("tree").First().Count);
     }
@@ -394,6 +469,8 @@ public class ExtentTreeTest
         var original = (byte[])image.Clone();
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.Equal(new StreamExtent[] { new(Block, Block), new(4 * Block, Block), new(5 * Block, 3) }, file.Extents);
         await CheckReads(fs, Block - 1, 2, [0, 0x31]);
         await CheckReads(fs, 2 * Block, 1, [0]);
         await CheckReads(fs, (2 * Block) + 7, 3, [0, 0, 0]);
@@ -510,6 +587,10 @@ public class ExtentTreeTest
         raw.Position = (Data * size) + length - 1;
         raw.WriteByte(0x76);
         using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.Equal(new StreamExtent(start, length), Assert.Single(file.Extents));
+        Assert.Equal(new StreamExtent(start + length - 1, 1),
+            Assert.Single(file.GetExtentsInRange(start + length - 1, long.MaxValue)));
         await CheckReads(fs, start - 1, 2, [0, 0x42]);
         await CheckReads(fs, start + length - 1, 2, [0x76]);
         var range = Assert.Single(fs.PathToExtents("tree"));
@@ -600,8 +681,14 @@ public class ExtentTreeTest
         Assert.Equal(0, file.Read(bytes, 0, 0));
         file.Position = size;
         Assert.Equal(0, await file.ReadAsync(bytes, 0, 1));
-        if (size != 0)
+        Assert.Empty(file.GetExtentsInRange(size, 1));
+        if (size == 0)
         {
+            Assert.Empty(file.Extents);
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => file.Extents.First());
             file.Position = 0;
             Assert.Equal("Invalid extent tree depth", Assert.Throws<IOException>(() => file.ReadByte()).Message);
             await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1));
@@ -734,6 +821,7 @@ public class ExtentTreeTest
         Assert.Throws<IOException>(() => file.Read(bytes.AsSpan()));
         await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
 #endif
+        Assert.Equal(expected, Assert.Throws<IOException>(() => file.GetExtentsInRange(0, 1).First()).Message);
         Assert.Equal(expected, Assert.Throws<IOException>(() => file.Read(bytes, 0, 1)).Message);
         Assert.Equal(expected, (await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1))).Message);
         Assert.Equal(0xcc, bytes[0]);
@@ -970,6 +1058,8 @@ public class ExtentTreeTest
         Write16(image, Root + 16, 0x8003);
         using var raw = new MemoryStream(image, writable: false);
         using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        Assert.Empty(file.Extents);
         if (expected == 0)
         {
             Assert.Empty(fs.PathToClusters("tree"));
@@ -1065,6 +1155,17 @@ public class ExtentTreeTest
 
         using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
         file.Position = Block - 1;
+        using var logical = file.Extents.GetEnumerator();
+        Assert.True(logical.MoveNext());
+        Assert.Equal(new StreamExtent(0, Block), logical.Current);
+        Assert.Throws<IOException>(() => logical.MoveNext());
+        Assert.Throws<IOException>(() => file.GetExtentsInRange(2 * Block, 1).First());
+        Assert.Equal(Block - 1, file.Position);
+        Assert.DoesNotContain(Child + depth, raw.Visited);
+        raw.Visited.Clear();
+        Assert.Equal(new StreamExtent(3 * Block, 1), Assert.Single(file.GetExtentsInRange(3 * Block, 1)));
+        Assert.DoesNotContain(Child, raw.Visited);
+        raw.Visited.Clear();
         var bytes = Enumerable.Repeat((byte)0xcc, Block + 2).ToArray();
         var expected = (byte[])bytes.Clone();
         expected[0] = 0x44;
@@ -1177,6 +1278,8 @@ public class ExtentTreeTest
         {
             Assert.Empty(fs.PathToClusters("tree"));
             Assert.Equal(0, fs.GetAllocatedClustersCount("tree"));
+            using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+            Assert.Empty(file.Extents);
         }
 
         Header(image, Root, 0, 1, 4);
@@ -1185,6 +1288,9 @@ public class ExtentTreeTest
         using (var raw = new MemoryStream(image, writable: false))
         using (var fs = new ExtFileSystem(raw))
         {
+            using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+            Assert.Equal(new StreamExtent(size - Block, Block), Assert.Single(file.Extents));
+            Assert.Empty(file.GetExtentsInRange(0, size - Block));
             Assert.Equal(Blocks - 1, Assert.Single(fs.PathToClusters("tree")).Offset);
             Assert.Equal(1, fs.GetAllocatedClustersCount("tree"));
         }
@@ -1253,6 +1359,7 @@ public class ExtentTreeTest
 #endif
             Assert.Equal(0, file.Position);
             Assert.Equal(0xCC, bytes[0]);
+            Assert.Throws<IOException>(() => file.Extents.First());
             Assert.Throws<IOException>(() => fs.PathToExtents("tree").First());
             Assert.Throws<IOException>(() => fs.PathToClusters("tree").First());
             using var sibling = fs.OpenFile("ok", FileMode.Open, FileAccess.Read);
