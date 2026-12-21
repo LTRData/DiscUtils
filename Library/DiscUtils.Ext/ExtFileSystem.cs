@@ -160,6 +160,54 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
         => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfo(components);
 
 #nullable enable annotations
+    private bool _disposed;
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        _disposed = true;
+        base.Dispose(disposing);
+    }
+
+    private VfsExtFileSystem AttributeFileSystem
+        => _disposed ? throw new ObjectDisposedException(nameof(ExtFileSystem)) : GetRealFileSystem<VfsExtFileSystem>();
+
+    /// <summary>Reads one exact stored occurrence without resolving its path or following duplicate keys.</summary>
+    /// <param name="attribute">A descriptor returned by <see cref="GetExtendedAttributeNamesNoFollow"/>
+    /// or <see cref="GetRawExtendedAttributeNamesNoFollow"/> on this instance.</param>
+    /// <returns>A copy of the stored bytes, including any untranslated ACL, possibly empty.</returns>
+    /// <exception cref="ArgumentNullException">The descriptor is null.</exception>
+    /// <exception cref="ArgumentException">The descriptor belongs to another instance.</exception>
+    /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
+    /// <exception cref="IOException">The selected value is invalid or unreadable.</exception>
+    public byte[] GetExtendedAttribute(ExtExtendedAttributeInfo attribute)
+        => AttributeFileSystem.GetAttribute(attribute);
+
+    /// <summary>Lists stored ext attribute names without reading value inodes or following a final symbolic link.</summary>
+    /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>
+    /// <returns>A read-only snapshot in storage order, inode first. Retrieve each occurrence with <see cref="GetExtendedAttribute"/>.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
+    public IReadOnlyList<ExtExtendedAttributeInfo> GetExtendedAttributeNamesNoFollow(string path)
+        => AttributeFileSystem.ListAttributeNames(path ?? throw new ArgumentNullException(nameof(path)), null);
+
+    /// <summary>Lists stored ext attribute names without reading value inodes or following a final symbolic link.</summary>
+    /// <param name="components">Literal root-relative filename bytes as in <see cref="GetRawFileInfoNoFollow"/>. Empty denotes root.</param>
+    /// <returns>A read-only snapshot in storage order, inode first. Retrieve each occurrence with <see cref="GetExtendedAttribute"/>.</returns>
+    /// <remarks>Intermediate links are followed. Includes privileged data without permission checks or ACL translation.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid path component.</exception>
+    /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
+    /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
+    /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
+    public IReadOnlyList<ExtExtendedAttributeInfo> GetRawExtendedAttributeNamesNoFollow(IReadOnlyList<byte[]> components)
+        => AttributeFileSystem.ListAttributeNames(null, components);
+
     /// <summary>Lists stored ext attributes without following a final symbolic link.</summary>
     /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>
     /// <returns>A read-only snapshot in storage order, inode first. A key present in both stores occurs twice.</returns>
@@ -168,6 +216,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
     /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
     /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    /// <exception cref="NotSupportedException">Distinct value inodes exceed 16 MiB in total.
+    /// Enumerate names and call <see cref="GetExtendedAttribute"/> on each descriptor to retrieve every occurrence.</exception>
     public IReadOnlyList<ExtExtendedAttribute> GetExtendedAttributesNoFollow(string path)
         => GetRealFileSystem<VfsExtFileSystem>().ListAttributes(path ?? throw new ArgumentNullException(nameof(path)), null);
 
@@ -194,6 +244,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="DirectoryNotFoundException">A parent directory could not be resolved.</exception>
     /// <exception cref="FileNotFoundException">The final entry is missing.</exception>
     /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
+    /// <exception cref="NotSupportedException">Distinct value inodes exceed 16 MiB in total.
+    /// Enumerate names and call <see cref="GetExtendedAttribute"/> on each descriptor to retrieve every occurrence.</exception>
     public IReadOnlyList<ExtExtendedAttribute> GetRawExtendedAttributesNoFollow(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().ListAttributes(null, components);
 

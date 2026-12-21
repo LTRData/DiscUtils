@@ -120,6 +120,11 @@ internal class SuperBlock : IByteArraySerializable
     /// <summary>Check dynamic superblock fields after validating geometry and before reading any group.</summary>
     internal void ValidateStructure(ReadOnlySpan<byte> header)
     {
+        if (HasEaInode && CreatorOS == 1)
+        {
+            throw new IOException("Invalid ext EA_INODE feature for Hurd");
+        }
+
         // Linux stores s_first_ino in a signed int. A prefix covering the entire volume
         // still permits the root and internal files, so do not cap it at InodesCount.
         if (FirstInode is < 11 or > int.MaxValue)
@@ -197,6 +202,11 @@ internal class SuperBlock : IByteArraySerializable
         || (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.GdtChecksum) != 0;
 
     // The low inode checksum occupies Linux-specific OS-dependent fields.
+    public bool HasEaInode => (IncompatibleFeatures & IncompatibleFeatures.EaInode) != 0;
+
+    internal bool IsAttributeInodeNumber(uint number)
+        => (number >= FirstInode) && (number <= InodesCount) && (number != JournalInode) && !IsSystemInode(number);
+
     public bool HasInodeChecksum => HasMetadataChecksum && CreatorOS == 0;
 
     public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) != 0;
@@ -308,7 +318,7 @@ internal class SuperBlock : IByteArraySerializable
         {
             ChecksumSeed = EndianUtilities.ToUInt32LittleEndian(buffer[0x270..]);
         }
-        else if (HasMetadataChecksum)
+        else if (HasMetadataChecksum || HasEaInode)
         {
             ChecksumSeed = Crc32LittleEndian.ComputeRaw(Crc32Algorithm.Castagnoli, uint.MaxValue, buffer.Slice(104, 16));
         }

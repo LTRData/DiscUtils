@@ -145,11 +145,17 @@ internal sealed class ExtAttributeComparison(CorpusReport report, CorpusSession 
             var error = item.Value == null ? (string?)errors?[GetPrefix + item.Key] : null;
             var field = error == null ? ValueField : "error." + GetPrefix + item.Key;
             var identity = $"{key.Index}/{Hex(key.Suffix)}";
-            if (session.Run(path, field, fs => components == null
-                    ? ((ExtFileSystem)fs).GetExtendedAttributeNoFollow(name, key.Index, key.Suffix)
-                    : ((ExtFileSystem)fs).GetRawExtendedAttributeNoFollow(components, key.Index, key.Suffix), out var stored))
+            if (session.Run(path, field, fs => Get((ExtFileSystem)fs, key.Index, key.Suffix, error), out var result))
             {
-                CompareValue(field, identity, key.Index, stored, item.Value as Row, error);
+                if (error is "EUCLEAN" or "EBADMSG")
+                {
+                    report.Compare(field, path, result.Error != null, $"{identity} expected invalid attribute value");
+                    report.Note("xattr-get", path, $"{identity} {result.Error ?? "returned without error"}");
+                }
+                else
+                {
+                    CompareValue(field, identity, key.Index, result.Value, item.Value as Row, error);
+                }
             }
             else
             {
@@ -158,14 +164,28 @@ internal sealed class ExtAttributeComparison(CorpusReport report, CorpusSession 
         }
     }
 
-    // Only the requested owner's attribute validation can satisfy a reference list refusal.
-    // Generic I/O exceptions, missing components and timeouts remain session failures.
-    private (IReadOnlyList<ExtExtendedAttribute> Entries, string? Error) List(ExtFileSystem fs, string? refusal)
+    private (byte[]? Value, string? Error) Get(ExtFileSystem fs, byte index, byte[] suffix, string? error)
     {
         try
         {
-            return (components == null ? fs.GetExtendedAttributesNoFollow(name)
-                : fs.GetRawExtendedAttributesNoFollow(components), null);
+            return (components == null ? fs.GetExtendedAttributeNoFollow(name, index, suffix)
+                : fs.GetRawExtendedAttributeNoFollow(components, index, suffix), null);
+        }
+        catch (IOException ex) when ((error is "EUCLEAN" or "EBADMSG")
+            && ex.Message.StartsWith($"Invalid ext attribute value for inode {owner}, target ", StringComparison.Ordinal))
+        {
+            return (null, ex.Message);
+        }
+    }
+
+    // Only the requested owner's attribute validation can satisfy a reference list refusal.
+    // Generic I/O exceptions, missing components and timeouts remain session failures.
+    private (IReadOnlyList<ExtExtendedAttributeInfo> Entries, string? Error) List(ExtFileSystem fs, string? refusal)
+    {
+        try
+        {
+            return (components == null ? fs.GetExtendedAttributeNamesNoFollow(name)
+                : fs.GetRawExtendedAttributeNamesNoFollow(components), null);
         }
         catch (IOException ex) when ((refusal is "EUCLEAN" or "EBADMSG")
             && ex.Message.StartsWith($"Invalid ext inode attribute for inode {owner}: ", StringComparison.Ordinal))
@@ -174,7 +194,7 @@ internal sealed class ExtAttributeComparison(CorpusReport report, CorpusSession 
         }
     }
 
-    private void CompareNames(Row map, IReadOnlyList<ExtExtendedAttribute> entries)
+    private void CompareNames(Row map, IReadOnlyList<ExtExtendedAttributeInfo> entries)
     {
         // The views establish ordinary user names. Omitted privileged keys have no visibility oracle.
         var partial = map.Keys.Any(static key => Key(key) == null);

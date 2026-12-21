@@ -89,7 +89,7 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
                     "Invalid zero-length extent" or "Extent index points outside the filesystem data blocks" or
                     "Truncated extent header" or "Cyclic extent index" or "Extent index exceeds its parent range" or
                     "Empty indexed extent leaf" or "Invalid allocation extent range" or "Invalid extent file size" or
-                    "Truncated ext inode" or "Unexpected ext attribute value inode" or "Incomplete ext directory record" or
+                    "Truncated ext inode" or "Incomplete ext directory record" or
                     "Directory entry references an invalid inode" or "Ext logical block exceeds the legacy block map" or
                     "Ext file size exceeds the legacy block map"))
             {

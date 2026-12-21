@@ -47,30 +47,6 @@ internal class File : IVfsFile
     internal uint InodeNumber { get; }
 
 #nullable enable annotations
-    internal IReadOnlyList<ExtExtendedAttribute> ListAttributes(InodeAttributes? body)
-    {
-        var external = ReadExternalAttributes();
-        var result = new List<ExtExtendedAttribute>();
-        Add(body, false);
-        Add(external, true);
-        return result.AsReadOnly();
-
-        void Add(InodeAttributes? attributes, bool isExternal)
-        {
-            if (attributes != null)
-            {
-                foreach (var entry in attributes.Entries)
-                {
-                    result.Add(new ExtExtendedAttribute(entry.Index, entry.Name, entry.Value, isExternal));
-                }
-            }
-        }
-    }
-
-    // A present empty value also shadows the external block.
-    internal byte[]? GetAttribute(InodeAttributes? body, byte index, byte[] name)
-        => (body?.Find(index, name) ?? ReadExternalAttributes()?.Find(index, name))?.ToArray();
-
     /// <summary>Returns null when the inode has no external attribute block.</summary>
     internal InodeAttributes? ReadExternalAttributes()
         => InodeAttributes.ReadExternal(Context, InodeNumber, Inode.AttributeBlock);

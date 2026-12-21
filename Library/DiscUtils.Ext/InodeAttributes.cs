@@ -4,6 +4,7 @@ using DiscUtils.Streams.Compatibility;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using AttributeEntry = (byte Index, System.ReadOnlyMemory<byte> Name, System.ReadOnlyMemory<byte> Value, uint Target, int Size, uint Hash);
 
 #nullable enable
 
@@ -12,27 +13,28 @@ namespace DiscUtils.Ext;
 /// <summary>Validates inode-body attributes and reads a complete external attribute block.</summary>
 internal sealed class InodeAttributes
 {
+    internal const int MaximumValueSize = 1 << 24;
     private const int EntrySize = 16;
     private const int Alignment = 4;
     private const uint Magic = 0xea020000;
     private const int HeaderSize = 32;
 
-    private InodeAttributes((byte Index, ReadOnlyMemory<byte> Name, ReadOnlyMemory<byte> Value)[] entries)
+    private InodeAttributes(AttributeEntry[] entries)
     {
         Entries = entries;
     }
 
     /// <summary>Raw entries in storage order, backed by the owned storage.</summary>
-    internal IReadOnlyList<(byte Index, ReadOnlyMemory<byte> Name, ReadOnlyMemory<byte> Value)> Entries { get; }
+    internal IReadOnlyList<AttributeEntry> Entries { get; }
 
-    /// <summary>Returns null for a missing key and an empty slice for a present empty value.</summary>
-    internal ReadOnlyMemory<byte>? Find(byte index, ReadOnlySpan<byte> name)
+    /// <summary>Returns the exact entry, including an empty value, or null on a clean miss.</summary>
+    internal AttributeEntry? Find(byte index, ReadOnlySpan<byte> name)
     {
         foreach (var entry in Entries)
         {
             if ((entry.Index == index) && entry.Name.Span.SequenceEqual(name))
             {
-                return entry.Value;
+                return entry;
             }
         }
 
@@ -71,8 +73,8 @@ internal sealed class InodeAttributes
             throw Invalid(inodeNumber, $"invalid reference count or reserved fields in block {block}");
         }
 
-        // h_hash and e_hash guide deduplication. Neither authenticates the stored bytes.
-        return ValidateTable(data, inodeNumber, external: true, buffer);
+        // Only references to value inodes require e_hash verification, on retrieval.
+        return ValidateTable(data, inodeNumber, sb, external: true, buffer);
     }
 
     // Shared and unshared blocks both use the physical address and a zero checksum field.
@@ -89,23 +91,26 @@ internal sealed class InodeAttributes
         return EndianUtilities.ToUInt32LittleEndian(data[16..]) == crc;
     }
 
+    internal static bool HasMagic(ReadOnlySpan<byte> body)
+        => body.Length >= sizeof(uint) && EndianUtilities.ToUInt32LittleEndian(body) == Magic;
+
     /// <summary>The caller has already checked the complete inode and its declared extra size.</summary>
-    internal static InodeAttributes? Validate(ReadOnlySpan<byte> body, uint inodeNumber, bool capture = false)
+    internal static InodeAttributes? Validate(ReadOnlySpan<byte> body, uint inodeNumber, SuperBlock sb, bool capture)
     {
-        if ((body.Length < 8) || (EndianUtilities.ToUInt32LittleEndian(body) != Magic))
+        if ((body.Length < 8) || !HasMagic(body))
         {
             return null;
         }
 
         // All offsets are relative to the first entry, after the four-byte magic.
         var entries = body[sizeof(uint)..];
-        return ValidateTable(entries, inodeNumber, external: false, capture ? entries.ToArray() : null);
+        return ValidateTable(entries, inodeNumber, sb, external: false, capture ? entries.ToArray() : null);
     }
 
     // The span starts at the value origin. Only external storage includes a header
     // in this coordinate system. Ownership is independent of the layout.
     private static InodeAttributes? ValidateTable(ReadOnlySpan<byte> entries, uint inodeNumber,
-        bool external, byte[]? storage)
+        SuperBlock sb, bool external, byte[]? storage)
     {
         var first = external ? HeaderSize : 0;
         var count = 0;
@@ -131,21 +136,29 @@ internal sealed class InodeAttributes
 
         var tableEnd = end + sizeof(uint);
         var descriptors = count > 1 ? new (byte[] Key, int Offset, int Size)[count] : null;
-        var result = storage is null ? null : new (byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)[count];
+        var result = storage is null ? null : new AttributeEntry[count];
         var position = first;
         ReadOnlySpan<byte> previous = default;
         for (var i = 0; i < count; i++)
         {
             var entry = entries[position..];
-            // EA_INODE volumes are not admitted.
-            if (EndianUtilities.ToUInt32LittleEndian(entry[4..]) != 0)
-            {
-                throw Invalid(inodeNumber, "unexpected value inode");
-            }
-
+            var target = EndianUtilities.ToUInt32LittleEndian(entry[4..]);
             var offset = EndianUtilities.ToUInt16LittleEndian(entry[2..]);
             var size = EndianUtilities.ToUInt32LittleEndian(entry[8..]);
-            if (size != 0)
+            if (target != 0)
+            {
+                // A reference has no local range. Linux ignores even nonzero offsets.
+                if (!sb.HasEaInode)
+                {
+                    throw Invalid(inodeNumber, "unexpected value inode");
+                }
+
+                if (!sb.IsAttributeInodeNumber(target) || size is 0 or > MaximumValueSize)
+                {
+                    throw Invalid(inodeNumber, "invalid value inode reference");
+                }
+            }
+            else if (size != 0)
             {
                 // Both the record end and a valid offset are aligned, so bounding the
                 // exact length also bounds the padded value. Never round an untrusted uint.
@@ -164,7 +177,8 @@ internal sealed class InodeAttributes
 
                 previous = entry;
                 result[i] = (entry[1], storage.AsMemory(position + EntrySize, entry[0]),
-                    size == 0 ? ReadOnlyMemory<byte>.Empty : storage.AsMemory(offset, (int)size));
+                    (target != 0) || (size == 0) ? ReadOnlyMemory<byte>.Empty : storage.AsMemory(offset, (int)size),
+                    target, (int)size, EndianUtilities.ToUInt32LittleEndian(entry[12..]));
             }
 
             if (descriptors is not null)
@@ -178,7 +192,7 @@ internal sealed class InodeAttributes
                     entry.Slice(EntrySize, entry[0]).CopyTo(key.AsSpan(1));
                 }
 
-                descriptors[i] = (key, offset, (int)size);
+                descriptors[i] = (key, offset, target == 0 ? (int)size : 0);
             }
 
             position += RecordLength(entry[0]);
@@ -247,6 +261,9 @@ internal sealed class InodeAttributes
             end = offset + size;
         }
     }
+
+    internal static IOException InvalidValue(uint owner, uint target, string reason)
+        => new($"Invalid ext attribute value for inode {owner}, target {target}: {reason}");
 
     private static IOException Invalid(uint inodeNumber, string reason)
         => new($"Invalid ext inode attribute for inode {inodeNumber}: {reason}");

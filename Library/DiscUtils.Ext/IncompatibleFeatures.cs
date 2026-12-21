@@ -70,6 +70,9 @@ internal enum IncompatibleFeatures : uint
     /// </summary>
     FlexBlockGroups = 0x0200,
 
+    /// <summary>Attribute values can reside in dedicated inodes.</summary>
+    EaInode = 0x0400,
+
     /// <summary>
     /// Metadata checksum seed stored in super block
     /// </summary>

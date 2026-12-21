@@ -45,12 +45,14 @@ internal interface IFileBuffer : IBuffer
 
     /// <summary>
     /// Walk complete logical filesystem blocks from <paramref name="first"/> to EOF.
+    /// With <paramref name="includePartial"/>, also fill the last partial block including slack.
     /// Each initialized result fills <paramref name="destination"/> with one block,
     /// valid until the next iteration. Gaps and unwritten allocations report their
     /// positive length in blocks and leave the destination untouched. PhysicalBlock
     /// identifies the first filesystem block of either kind of mapped run and is null for a hole.
     /// </summary>
-    IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination);
+    IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination,
+        bool includePartial = false);
 
     IEnumerable<StreamExtent> EnumerateAllocationExtents();
 

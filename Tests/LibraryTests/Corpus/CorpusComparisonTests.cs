@@ -198,6 +198,34 @@ public class CorpusComparisonTests
         Assert.Contains("VFS policy " + error, rows);
     }
 
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 2)]
+    public void OnlySelectedValueIntegrityCanSatisfyGetRefusal(bool corrupt, int differences)
+    {
+        var rows = Compare(AttributeView + """
+            {"path":"/file","type":"file","xattrs":{"user.a":null,"user.b":null},"errors":{"getxattr:user.a":"EUCLEAN","getxattr:user.b":"EUCLEAN"}}
+            """, () =>
+        {
+            var image = Ext.AttributeValueInodeTest.Image();
+            if (corrupt)
+            {
+                image[27 * 1024] ^= 1;
+            }
+
+            var stream = new Ext.IndirectFileReadTest.LimitedImage(image)
+            {
+                StopAt = corrupt ? image.Length : 27 * 1024
+            };
+            return new CorpusSession.Image(new DiscUtils.Ext.ExtFileSystem(stream), stream);
+        }, differences);
+        Assert.Contains("xattrs available=2 attempted=2 compared=2 matched=2", rows);
+        var count = corrupt ? 1 : 0;
+        Assert.Contains($"error.getxattr:user.a available=1 attempted=1 compared={count} matched={count}", rows);
+        Assert.Contains($"error.getxattr:user.b available=1 attempted=1 compared={count} matched={count}", rows);
+        Assert.Contains("errno.getxattr:user.a available=1 attempted=0", rows);
+    }
+
     [Fact]
     public void UnrelatedIoCannotSatisfyExpectedListFailure()
     {

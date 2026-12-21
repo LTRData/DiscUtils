@@ -36,6 +36,8 @@ internal struct Inode
     /// <summary>CRC-32C state derived from the filesystem metadata seed, inode number and generation.</summary>
     public uint ChecksumSeed { get; }
 
+    internal uint AttributeHash { get; }
+
     public DateTime AccessTimeUtc;
     public DateTime ChangeTimeUtc;
     public DateTime? BirthTimeUtc;
@@ -74,7 +76,7 @@ internal struct Inode
 
     /// <summary>Check the same fixed fields for lazy classification and full inode reads.</summary>
     internal static (ushort Mode, ushort Links, InodeFlags Flags) ReadHeader(ReadOnlySpan<byte> buffer,
-        SuperBlock superBlock, uint inodeNumber)
+        SuperBlock superBlock, uint inodeNumber, uint attributeOwner = 0)
     {
         var mode = EndianUtilities.ToUInt16LittleEndian(buffer);
         var type = TypeFromMode(mode);
@@ -91,10 +93,15 @@ internal struct Inode
             throw new IOException($"Invalid ext link count for inode {inodeNumber}");
         }
 
-        if ((flags & InodeFlags.EaInode) != 0)
+        if ((attributeOwner != 0) && ((flags & InodeFlags.EaInode) == 0))
+        {
+            throw InodeAttributes.InvalidValue(attributeOwner, inodeNumber, "missing EA_INODE flag");
+        }
+
+        if ((attributeOwner == 0) && ((flags & InodeFlags.EaInode) != 0))
         {
             // EA value inodes repurpose the three legacy timestamps for attribute metadata.
-            throw new IOException("Unexpected ext attribute value inode");
+            throw new IOException($"Invalid ext attribute value inode role for inode {inodeNumber}");
         }
 
         if (((flags & InodeFlags.InlineData) != 0 && (flags & InodeFlags.ExtentsUsed) != 0)
@@ -180,16 +187,16 @@ internal struct Inode
 
 #nullable enable annotations
     internal Inode(ReadOnlySpan<byte> buffer, SuperBlock superBlock, uint inodeNumber, bool capture,
-        out InodeAttributes? attributes)
+        out InodeAttributes? attributes, uint attributeOwner = 0)
 #nullable restore annotations
     {
         ChecksumSeed = ValidateMetadata(buffer, superBlock, inodeNumber, out var extraSize);
 
-        (Mode, LinksCount, Flags) = ReadHeader(buffer, superBlock, inodeNumber);
+        (Mode, LinksCount, Flags) = ReadHeader(buffer, superBlock, inodeNumber, attributeOwner);
 
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
         var fields = buffer[..(LegacySize + extraSize)];
-        attributes = extraSize == 0 ? null : InodeAttributes.Validate(buffer[fields.Length..], inodeNumber, capture);
+        attributes = null;
 
         AttributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
         if (superBlock.Has64Bit)
@@ -202,15 +209,42 @@ internal struct Inode
             throw new IOException($"Invalid ext attribute block pointer for inode {inodeNumber}: {AttributeBlock}");
         }
 
-        AccessTimeUtc = ReadTime(fields, 8, 140);
-        ChangeTimeUtc = ReadTime(fields, 12, 132);
-        ModificationTimeUtc = ReadTime(fields, 16, 136);
-        BirthTimeUtc = fields.Length >= 148 ? ReadTime(fields, 144, 148) : null;
+        if (attributeOwner != 0)
+        {
+            // EA_INODE stores a checksum in atime and a 64-bit reference count in
+            // ctime and osd1. Neither word is a timestamp or a generation number.
+            var references = ((ulong)EndianUtilities.ToUInt32LittleEndian(buffer[12..]) << 32)
+                | EndianUtilities.ToUInt32LittleEndian(buffer[36..]);
+            if (!superBlock.HasEaInode || (FileType != UnixFileType.Regular) || (LinksCount != 1)
+                || (references == 0) || ((Flags & InodeFlags.InlineData) != 0) || (AttributeBlock != 0)
+                || ((extraSize != 0) && InodeAttributes.HasMagic(buffer[fields.Length..])))
+            {
+                throw InodeAttributes.InvalidValue(attributeOwner, inodeNumber, "invalid value inode");
+            }
 
-        UserIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[2..]);
+            AttributeHash = EndianUtilities.ToUInt32LittleEndian(buffer[8..]);
+        }
+        else
+        {
+            if (extraSize != 0)
+            {
+                attributes = InodeAttributes.Validate(buffer[fields.Length..], inodeNumber, superBlock, capture);
+            }
+
+            AccessTimeUtc = ReadTime(fields, 8, 140);
+            ChangeTimeUtc = ReadTime(fields, 12, 132);
+            ModificationTimeUtc = ReadTime(fields, 16, 136);
+            BirthTimeUtc = fields.Length >= 148 ? ReadTime(fields, 144, 148) : null;
+
+            UserIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[2..]);
+            DeletionTime = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
+            GroupIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[24..]);
+            UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
+            GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
+        }
+
         FileSize = EndianUtilities.ToUInt32LittleEndian(buffer[4..]);
-        DeletionTime = EndianUtilities.ToUInt32LittleEndian(buffer[20..]);
-        GroupIdLow = EndianUtilities.ToUInt16LittleEndian(buffer[24..]);
+
         // LARGE_DIR is unsupported. Only regular files use the high word on admitted volumes.
         if (FileType == UnixFileType.Regular)
         {
@@ -227,8 +261,6 @@ internal struct Inode
         FragAddress = EndianUtilities.ToUInt32LittleEndian(buffer[112..]);
         Fragment = buffer[116];
         FragmentSize = buffer[117];
-        UserIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[120..]);
-        GroupIdHigh = EndianUtilities.ToUInt16LittleEndian(buffer[122..]);
 
         // Special files never have a block map, even with EXTENTS_FL or a nonzero size.
         if (IsSpecial)
@@ -296,6 +328,12 @@ internal struct Inode
             throw new IOException("Invalid ext symbolic link");
         }
 
+        // EA value allocations can also contribute to i_blocks.
+        if (superBlock.HasEaInode)
+        {
+            return FileSize < 60;
+        }
+
         // An external attribute block charges one allocation cluster to i_blocks.
         // Compare in the stored units to avoid overflowing a large block count.
         var hugeFile = (superBlock.ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.HugeFile) != 0;
@@ -314,6 +352,11 @@ internal struct Inode
 
         return blocks == attributeUnits;
     }
+
+    internal IFileBuffer GetMappedBuffer(Context context, Action<long> validateBlock = null)
+        => (Flags & InodeFlags.ExtentsUsed) != 0
+            ? new ExtentsFileBuffer(context, this, validateBlock)
+            : new FileBuffer(context, this, validateBlock);
 
     public IBuffer GetContentBuffer(Context context)
     {
@@ -337,11 +380,6 @@ internal struct Inode
             return new StreamBuffer(new MemoryStream(FastSymlink, false), Ownership.Dispose);
         }
 
-        if ((Flags & InodeFlags.ExtentsUsed) != 0)
-        {
-            return new ExtentsFileBuffer(context, this);
-        }
-
-        return new FileBuffer(context, this);
+        return GetMappedBuffer(context);
     }
 }

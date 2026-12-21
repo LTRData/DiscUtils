@@ -38,10 +38,13 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     private readonly Context _context;
     private readonly Inode _inode;
 
-    public ExtentsFileBuffer(Context context, Inode inode)
+    private readonly Action<long> _validateBlock;
+
+    public ExtentsFileBuffer(Context context, Inode inode, Action<long> validateBlock = null)
     {
         _context = context;
         _inode = inode;
+        _validateBlock = validateBlock;
     }
 
     public override bool CanRead => true;
@@ -88,10 +91,12 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
     }
 
-    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination)
+    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination,
+        bool includePartial = false)
     {
         var size = GetBlockSize();
-        var blocks = _inode.FileSize / size;
+        var length = _inode.FileSize;
+        var blocks = includePartial ? MathUtilities.Ceil(length, size) : length / size;
         if (first < 0 || first > blocks)
         {
             throw new ArgumentOutOfRangeException(nameof(first));
@@ -124,6 +129,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
             for (; logical < end; logical++, physical++)
             {
+                _validateBlock?.Invoke(physical);
                 _context.RawStream.Position = checked(physical * size);
                 _context.RawStream.ReadExactly(destination.Span);
                 yield return (LogicalBlockState.Initialized, 1, physical);
@@ -336,6 +342,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         var blockSize = _context.SuperBlock.BlockSize;
 
         // ValidateEntries bounded the 48-bit address by TotalBlocks, which fits the mounted stream.
+        _validateBlock?.Invoke(idxEntry.LeafPhysicalBlock);
         _context.RawStream.Position = checked(idxEntry.LeafPhysicalBlock * blockSize);
 
         byte[] allocated = null;

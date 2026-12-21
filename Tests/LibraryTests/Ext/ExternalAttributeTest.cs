@@ -205,7 +205,7 @@ public class ExternalAttributeTest
         return (Func<object?>)read.CreateDelegate(typeof(Func<object?>), file);
     }
 
-    private delegate ReadOnlyMemory<byte>? Lookup(byte index, ReadOnlySpan<byte> name);
+    private delegate (byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte> Value, uint, int, uint)? Lookup(byte index, ReadOnlySpan<byte> name);
 
     private static Lookup BindLookup(object attributes)
     {
@@ -213,10 +213,10 @@ public class ExternalAttributeTest
         return (Lookup)find.CreateDelegate(typeof(Lookup), attributes);
     }
 
-    private static IReadOnlyList<(byte Index, ReadOnlyMemory<byte> Name, ReadOnlyMemory<byte> Value)> Entries(object? attributes)
+    private static IReadOnlyList<(byte Index, ReadOnlyMemory<byte> Name, ReadOnlyMemory<byte> Value, uint, int, uint)> Entries(object? attributes)
     {
         Assert.NotNull(attributes);
-        return Assert.IsAssignableFrom<IReadOnlyList<(byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)>>(
+        return Assert.IsAssignableFrom<IReadOnlyList<(byte, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>, uint, int, uint)>>(
             attributes.GetType().GetProperty("Entries", Internal)?.GetValue(attributes));
     }
 
@@ -367,10 +367,10 @@ public class ExternalAttributeTest
         var find = BindLookup(attributes);
         Assert.Null(find(1, "a"u8));
         Assert.Null(find(2, "aa"u8));
-        Assert.Equal(0, find(1, "z"u8)?.Length);
-        Assert.Equal(new byte[] { 0, 255, 0, 0 }, find(0, "z"u8)?.ToArray());
-        Assert.Equal(new byte[] { 0, 255, 0, 0 }, find(1, [0xff])?.ToArray());
-        Assert.Equal(new byte[] { 128, 0, 0 }, find(2, [])?.ToArray());
+        Assert.Equal(0, find(1, "z"u8)?.Value.Length);
+        Assert.Equal(new byte[] { 0, 255, 0, 0 }, find(0, "z"u8)?.Value.ToArray());
+        Assert.Equal(new byte[] { 0, 255, 0, 0 }, find(1, [0xff])?.Value.ToArray());
+        Assert.Equal(new byte[] { 128, 0, 0 }, find(2, [])?.Value.ToArray());
         data[1016] = 0;
         Assert.Equal(128, entries[4].Value.Span[0]);
     }

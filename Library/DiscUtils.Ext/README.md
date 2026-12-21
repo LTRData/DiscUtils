@@ -38,11 +38,13 @@ Loading a complete inode checks the structure of its extended attributes, includ
 
 Full inode loading also checks that any external attribute pointer is within the filesystem and outside known superblock, descriptor, bitmap and inode table ranges. Ordinary file access does not read the attribute block. The attribute reader checks the complete block on demand, including its header, reference count (1–1,024), applicable metadata checksum, key order and value ranges. It preserves raw namespace and name bytes and distinguishes empty values from missing keys.
 
-Entry and block sharing hashes (`e_hash` and `h_hash`) are advisory. Applicable inode and block checksums still cover them. The reader does not reconcile reference counts across inodes, interpret ACL payloads or follow attribute value inodes.
+Local entry and block sharing hashes are advisory. For EA_INODE values the reader checks the referenced inode, initialized mappings, value checksum and entry hash on retrieval. It accepts the historical signed name hash but requires verifiable hashes even for legacy Lustre backpointers. It does not reconcile global reference counts or interpret ACL payloads.
 
 `GetExtendedAttributesNoFollow` returns a snapshot of all stored entries in disk order, inode first. `GetExtendedAttributeNoFollow(path, 1, "key"u8.ToArray())` reads the stored value of `user.key`. A body hit avoids reading the external block, even for an empty value. A clean miss returns null. A list retains both entries if the same key occurs in both stores. Use `IsExternal` to distinguish them. The corresponding `GetRawExtendedAttributesNoFollow` and `GetRawExtendedAttributeNoFollow` methods take literal filename components.
 
-All four methods follow intermediate links and inspect the final link itself. Attribute names always use the stored index byte and literal suffix bytes. Stored values can include privileged data. The reader applies no Linux access checks or namespace filtering.
+The two snapshot lists accept up to 16 MiB of distinct value inode data in total. For larger sets, duplicate keys or damaged sibling values, use `GetExtendedAttributeNamesNoFollow` or `GetRawExtendedAttributeNamesNoFollow`. Each descriptor identifies one stored occurrence. Its metadata remains available after disposal. Call `GetExtendedAttribute(descriptor)` on the same open filesystem to read exactly that entry without resolving the path again. A listed value inode number is unverified until retrieval.
+
+All path-based attribute methods follow intermediate links and inspect the final link itself. Attribute names always use the stored index byte and literal suffix bytes. Stored values can include privileged data. The reader applies no Linux access checks or namespace filtering.
 
 ## Logical sparse ranges
 

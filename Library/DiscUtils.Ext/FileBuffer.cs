@@ -36,10 +36,13 @@ internal class FileBuffer : Buffer, IFileBuffer
     private readonly Context _context;
     private readonly Inode _inode;
 
-    public FileBuffer(Context context, Inode inode)
+    private readonly Action<long> _validateBlock;
+
+    public FileBuffer(Context context, Inode inode, Action<long> validateBlock = null)
     {
         _context = context;
         _inode = inode;
+        _validateBlock = validateBlock;
     }
 
     public override bool CanRead => true;
@@ -66,6 +69,11 @@ internal class FileBuffer : Buffer, IFileBuffer
     private long BlockOffset(uint block)
     {
         ValidateBlock(_context.SuperBlock, block);
+        if (block != 0)
+        {
+            _validateBlock?.Invoke(block);
+        }
+
         return (long)block * _context.SuperBlock.BlockSize;
     }
 
@@ -100,10 +108,12 @@ internal class FileBuffer : Buffer, IFileBuffer
         throw new IOException("Ext logical block exceeds the legacy block map");
     }
 
-    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination)
+    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination,
+        bool includePartial = false)
     {
         var size = _context.SuperBlock.BlockSize;
-        var blocks = CheckedLength() / size;
+        var length = CheckedLength();
+        var blocks = includePartial ? MathUtilities.Ceil(length, size) : length / size;
         if (first < 0 || first > blocks)
         {
             throw new ArgumentOutOfRangeException(nameof(first));
