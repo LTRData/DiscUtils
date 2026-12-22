@@ -39,6 +39,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
 
     internal const IncompatibleFeatures SupportedIncompatibleFeatures =
         IncompatibleFeatures.FileType
+        | IncompatibleFeatures.MetaBlockGroup
         | IncompatibleFeatures.FlexBlockGroups
         | IncompatibleFeatures.Extents
         | IncompatibleFeatures.NeedsRecovery
@@ -48,6 +49,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         | IncompatibleFeatures.InlineData;
 
     private readonly List<BlockGroup> _blockGroups = [];
+    private readonly GroupDescriptorLayout _layout;
     private readonly Encoding _volumeNameEncoding;
     private StreamExtent[] _reservedMetadata;
 
@@ -98,10 +100,10 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             throw new IOException("Invalid ext block group count");
         }
 
-        var descriptorBlocks = MathUtilities.Ceil(groups * superblock.GroupDescriptorSize, superblock.BlockSize);
-        var free = ReadGroups((int)groups, descriptorBlocks);
+        _layout = new GroupDescriptorLayout(superblock, (int)groups);
+        var free = ReadGroups((int)groups);
         var journalBlocks = GetInternalJournalBlocks();
-        var overhead = CalculateOverhead(descriptorBlocks, journalBlocks, free);
+        var overhead = CalculateOverhead(journalBlocks, free);
         if (overhead > TotalClusters || free > TotalClusters - overhead)
         {
             throw new IOException("Inconsistent ext metadata and free space counts");
@@ -160,38 +162,38 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
     }
 
-    private long ReadGroups(int count, long descriptorBlocks)
+    private long ReadGroups(int count)
     {
         var sb = Context.SuperBlock;
         var stream = Context.RawStream;
         var blocksPerCluster = sb.BlocksPerCluster;
         var inodeBlocks = sb.InodeTableBlocks;
 
-        // The primary superblock is at byte 1024, even on 1 KiB bigalloc volumes with first_data_block = 0.
-        var start = 1024 / sb.BlockSize + 1;
-        if (start + descriptorBlocks > TotalClusters)
-        {
-            throw new IOException("Ext group descriptor table exceeds the filesystem");
-        }
-
-        stream.Position = start * sb.BlockSize;
+        var nextBlock = -1L;
         var buffer = new byte[sb.BlockSize];
         var descriptorSize = sb.GroupDescriptorSize;
-        var descriptorsPerBlock = buffer.Length / descriptorSize;
+        var descriptorsPerBlock = _layout.DescriptorsPerBlock;
         long free = 0;
         for (var i = 0; i < count; i++)
         {
             var offset = i % descriptorsPerBlock * descriptorSize;
             if (offset == 0)
             {
+                var block = _layout.PrimaryBlock(i / descriptorsPerBlock);
+                if (block != nextBlock)
+                {
+                    stream.Position = block * sb.BlockSize;
+                }
+
                 stream.ReadExactly(buffer, 0, buffer.Length);
+                nextBlock = block + 1;
             }
 
             var descriptor = buffer.AsSpan(offset, descriptorSize);
             BlockGroup.ValidateChecksum(sb, i, descriptor);
             var group = sb.Has64Bit ? new BlockGroup64(descriptorSize) : new BlockGroup();
             group.ReadFrom(descriptor);
-            var groupStart = sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
+            var groupStart = _layout.GroupStart(i);
             var groupBlocks = Math.Min(sb.BlocksPerGroup, TotalClusters - groupStart);
             var freeBlocks = group.FreeBlocksCount * blocksPerCluster;
             if (freeBlocks > groupBlocks || group.InodeTableBlock <= 0 || group.InodeTableBlock > TotalClusters - inodeBlocks)
@@ -235,7 +237,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         return inode.FileSize / sb.BlockSize;
     }
 
-    private long CalculateOverhead(long descriptorBlocks, long journalBlocks, long freeBlocks)
+    private long CalculateOverhead(long journalBlocks, long freeBlocks)
     {
         var sb = Context.SuperBlock;
         // Linux ext4_calculate_overhead counts two bitmaps and one inode table per group.
@@ -246,25 +248,21 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             // that cannot cover even the primary metadata or conflict with the free count.
             var blocksPerCluster = sb.BlocksPerCluster;
             var cached = sb.OverheadClusters * blocksPerCluster;
-            if (cached >= overhead + 1 + descriptorBlocks && cached <= TotalClusters - freeBlocks)
+            if (cached >= overhead + 1 + _layout.BlockCount && cached <= TotalClusters - freeBlocks)
             {
                 return cached;
             }
 
             // Flex groups can place several groups' metadata in one allocation cluster.
-            var metadata = MetadataExtents(descriptorBlocks, forSpaceAccounting: true).OrderBy(static extent => extent.Start);
+            var metadata = MetadataExtents(forSpaceAccounting: true).OrderBy(static extent => extent.Start);
             var clusters = StreamExtent.BlockCount(StreamExtent.Union(metadata), blocksPerCluster);
             return (clusters + MathUtilities.Ceil(journalBlocks, blocksPerCluster)) * blocksPerCluster;
         }
 
         // Recompute ordinary ext overhead even when the cached value is nonzero, as Linux does.
-        // META_BG is unsupported, so each superblock copy has a complete descriptor table.
         for (var i = 0; i < _blockGroups.Count; i++)
         {
-            if (sb.HasSuperblock(i))
-            {
-                overhead += 1 + descriptorBlocks + sb.ReservedGDTBlocks;
-            }
+            overhead += _layout.PrefixLength(i, forSpaceAccounting: true);
         }
 
         return overhead;
@@ -275,7 +273,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     /// fallback uses group-relative overhead and excludes reserved descriptor table blocks.
     /// Allocation queries use the actual metadata reservations, including reserved descriptors.
     /// </summary>
-    private IEnumerable<StreamExtent> MetadataExtents(long descriptorBlocks, bool forSpaceAccounting,
+    private IEnumerable<StreamExtent> MetadataExtents(bool forSpaceAccounting,
         int excludedBitmapGroup = -1)
     {
         var sb = Context.SuperBlock;
@@ -289,14 +287,10 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
                 throw new IOException($"Invalid ext bitmap location in group {i}");
             }
 
-            if (sb.HasSuperblock(i))
+            var length = _layout.PrefixLength(i, forSpaceAccounting);
+            if (length != 0)
             {
-                // The physical primary superblock is at byte 1024, even when a 1 KiB
-                // bigalloc group's accounting range starts at block zero.
-                var start = !forSpaceAccounting && i == 0
-                    ? 1024 / sb.BlockSize
-                    : sb.FirstDataBlock + (long)i * sb.BlocksPerGroup;
-                var length = 1 + descriptorBlocks + (forSpaceAccounting ? 0 : sb.ReservedGDTBlocks);
+                var start = forSpaceAccounting ? _layout.GroupStart(i) : _layout.PhysicalStart(i);
                 yield return new StreamExtent(start, length);
             }
 
@@ -849,9 +843,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     {
         if (_reservedMetadata is null)
         {
-            var sb = Context.SuperBlock;
-            var descriptorBlocks = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
-            var ranges = MetadataExtents(descriptorBlocks, forSpaceAccounting: false)
+            var ranges = MetadataExtents(forSpaceAccounting: false)
                 .Where(static extent => extent.Start >= 0)
                 .OrderBy(static extent => extent.Start);
             _reservedMetadata = StreamExtent.Union(ranges).ToArray();
@@ -890,8 +882,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             return true;
         }
 
-        var clusterStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup
-                           + clusterIndex * sb.BlocksPerCluster;
+        var clusterStart = _layout.GroupStart(groupNumber) + (clusterIndex * sb.BlocksPerCluster);
         var metadata = ContainsReservedMetadata(clusterStart, sb.BlocksPerCluster);
         if (allocated == false && metadata)
         {
@@ -931,7 +922,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         var block = inodeBitmap ? group.InodeBitmapBlock : group.BlockBitmapBlock;
         var kind = inodeBitmap ? "inode" : "block";
         var flex = (sb.IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0;
-        var groupStart = sb.FirstDataBlock + (long)groupNumber * sb.BlocksPerGroup;
+        var groupStart = _layout.GroupStart(groupNumber);
         // A bitmap occupies one physical block. Distinct metadata blocks may share
         // a bigalloc cluster, and flex_bg may place them outside their owning group.
         if (block <= sb.FirstDataBlock || block >= TotalClusters
@@ -983,10 +974,8 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     /// </summary>
     private bool ContainsReservedMetadata(long start, long length, int excludedBitmapGroup = -1)
     {
-        var sb = Context.SuperBlock;
         var end = Math.Min(TotalClusters, start + length);
-        var descriptorBlocks = MathUtilities.Ceil((long)_blockGroups.Count * sb.GroupDescriptorSize, sb.BlockSize);
-        foreach (var extent in MetadataExtents(descriptorBlocks, forSpaceAccounting: false, excludedBitmapGroup))
+        foreach (var extent in MetadataExtents(forSpaceAccounting: false, excludedBitmapGroup))
         {
             if (extent.Start >= 0 && extent.Start < end && extent.Start + extent.Length > start)
             {

@@ -18,6 +18,54 @@ public class GroupDescriptorChecksumTest
     private const int MetadataChecksum = 0x400;
 
     [Theory]
+    [InlineData(32, GdtChecksum, false, 4097)]
+    [InlineData(64, MetadataChecksum, true, 2049)]
+    [InlineData(128, MetadataChecksum, false, 1025)]
+    [InlineData(512, GdtChecksum, false, 257)]
+    [InlineData(1024, MetadataChecksum, true, 130)]
+    public void DistributedTablesUseAbsoluteGroupChecksums(int size, int features, bool explicitSeed, int secondBlock)
+    {
+        var (header, descriptors, blocks) = CreateTable(size, features, explicitSeed, 0x12345678);
+        header[96] |= 0x10;
+        if (features == MetadataChecksum)
+        {
+            SuperBlockChecksumTest.UpdateChecksum(header);
+        }
+
+        using var image = CreateImage(header, descriptors, blocks);
+        // Keep the first primary and the root at their original locations. Poison the
+        // old contiguous continuation and the unused slots of the final block.
+        var poison = new byte[BlockSize];
+        poison.AsSpan().Fill(0xff);
+        image.Position = TableOffset + BlockSize;
+        image.Write(poison, 0, poison.Length);
+        image.Position = secondBlock * BlockSize;
+        image.Write(poison, 0, poison.Length);
+        image.Position = secondBlock * BlockSize;
+        image.Write(descriptors, BlockSize, size);
+        var lastPosition = size == BlockSize ? 257 * BlockSize : (secondBlock * BlockSize) + size;
+        image.Position = lastPosition;
+        image.Write(descriptors, BlockSize + size, size);
+
+        var groups = descriptors.Length / size;
+        using (var fs = new ExtFileSystem(image))
+        {
+            Assert.Equal(groups * (groups + 1L) / 2 * BlockSize, fs.AvailableSpace);
+        }
+
+        image.Position = lastPosition + size - 1;
+        image.WriteByte((byte)(descriptors[^1] ^ 1));
+        AssertRejected(image, groups - 1);
+        image.Position = lastPosition;
+        image.Write(descriptors, BlockSize, size);
+        AssertRejected(image, groups - 1);
+        image.Position = lastPosition;
+        image.Write(descriptors, BlockSize + size, size);
+        using var reopened = new ExtFileSystem(image);
+        Assert.Equal(blocks, reopened.TotalClusters);
+    }
+
+    [Theory]
     [InlineData(32, GdtChecksum, false, 0u)]
     [InlineData(64, GdtChecksum, false, 0u)]
     [InlineData(1024, GdtChecksum, false, 0u)]
