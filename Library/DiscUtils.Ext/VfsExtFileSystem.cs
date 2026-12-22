@@ -369,7 +369,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         var file = entry.Record.Inode == RootDirectory.InodeNumber ? RootDirectory : GetFile(entry);
         if (file is Symlink link)
         {
-            link.ValidateFastTarget();
+            link.ValidateResidentTarget();
         }
 
         return new ExtFileMetadata(file, GetUnixInfo(file));

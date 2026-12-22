@@ -245,7 +245,7 @@ public class ExternalAttributeTest
         => SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, image.AsSpan(Block + 104, 16));
 
     // Independent CRC over a contiguous little-endian address and full block.
-    private static void Protect(Span<byte> data, uint seed = Seed, ulong address = Address)
+    internal static void Protect(Span<byte> data, uint seed = Seed, ulong address = Address)
     {
         var input = new byte[8 + data.Length];
         BinaryPrimitives.WriteUInt64LittleEndian(input, address);

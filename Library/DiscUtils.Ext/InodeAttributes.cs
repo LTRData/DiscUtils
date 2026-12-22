@@ -74,7 +74,7 @@ internal sealed class InodeAttributes
         }
 
         // Only references to value inodes require e_hash verification, on retrieval.
-        return ValidateTable(data, inodeNumber, sb, external: true, buffer);
+        return ValidateTable(data, inodeNumber, sb, external: true, buffer, out _);
     }
 
     // Shared and unshared blocks both use the physical address and a zero checksum field.
@@ -95,8 +95,10 @@ internal sealed class InodeAttributes
         => body.Length >= sizeof(uint) && EndianUtilities.ToUInt32LittleEndian(body) == Magic;
 
     /// <summary>The caller has already checked the complete inode and its declared extra size.</summary>
-    internal static InodeAttributes? Validate(ReadOnlySpan<byte> body, uint inodeNumber, SuperBlock sb, bool capture)
+    internal static InodeAttributes? Validate(ReadOnlySpan<byte> body, uint inodeNumber, SuperBlock sb, bool capture,
+        out (int Offset, int Size)? inlineData)
     {
+        inlineData = null;
         if ((body.Length < 8) || !HasMagic(body))
         {
             return null;
@@ -104,14 +106,15 @@ internal sealed class InodeAttributes
 
         // All offsets are relative to the first entry, after the four-byte magic.
         var entries = body[sizeof(uint)..];
-        return ValidateTable(entries, inodeNumber, sb, external: false, capture ? entries.ToArray() : null);
+        return ValidateTable(entries, inodeNumber, sb, external: false, capture ? entries.ToArray() : null, out inlineData);
     }
 
     // The span starts at the value origin. Only external storage includes a header
     // in this coordinate system. Ownership is independent of the layout.
     private static InodeAttributes? ValidateTable(ReadOnlySpan<byte> entries, uint inodeNumber,
-        SuperBlock sb, bool external, byte[]? storage)
+        SuperBlock sb, bool external, byte[]? storage, out (int Offset, int Size)? inlineData)
     {
+        inlineData = null;
         var first = external ? HeaderSize : 0;
         var count = 0;
         var end = first;
@@ -166,6 +169,18 @@ internal sealed class InodeAttributes
                 {
                     throw Invalid(inodeNumber, "invalid value range");
                 }
+            }
+
+            // Only a local inode-body system.data can extend i_block. Preserve a
+            // present empty marker without dereferencing its unused offset.
+            if (!external && (entry[1] == 7) && entry.Slice(EntrySize, entry[0]).SequenceEqual("data"u8))
+            {
+                if (target != 0)
+                {
+                    throw Invalid(inodeNumber, "inline data refers to a value inode");
+                }
+
+                inlineData = (size == 0 ? 0 : offset, (int)size);
             }
 
             if (result is not null && storage is not null)

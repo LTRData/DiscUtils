@@ -46,6 +46,12 @@ The two snapshot lists accept up to 16 MiB of distinct value inode data in total
 
 All path-based attribute methods follow intermediate links and inspect the final link itself. Attribute names always use the stored index byte and literal suffix bytes. Stored values can include privileged data. The reader applies no Linux access checks or namespace filtering.
 
+## Inline files and symbolic links
+
+Volumes advertising the ext4 `inline_data` feature are still unsupported. On otherwise readable images with that feature bit cleared, a flagged regular file or symbolic link can contain up to 60 bytes in the inode followed by the local `system.data` attribute. The reader uses the declared length and validated storage capacity, independent of host page size. The stored attribute APIs return the attribute value alone. Inline directories remain unsupported.
+
+Inline file bytes have dense logical coverage and no physical file allocations. A declared length beyond the inline capacity leaves regular file metadata accessible but raises `IOException` when opening or mapping the file. A missing marker prevents content access except for a truncated empty file with an empty attribute table, zeroed data area and no allocation. Inline bytes are never interpreted as block addresses.
+
 ## Logical sparse ranges
 
 `SparseStream.Extents` and `GetExtentsInRange` report initialized file bytes at logical offsets, clipped to the request and file length. Adjacent mappings may be returned separately. Initialized blocks remain covered even when their contents are all zero. Holes and unwritten allocations read as zeros and are omitted. Use `PathToExtents` or `PathToClusters` for backing allocations, which include unwritten storage.

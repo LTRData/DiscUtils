@@ -51,7 +51,8 @@ internal struct Inode
     public uint DoubleIndirectBlock;
 
     public ExtentBlock Extents;
-    public byte[] FastSymlink;
+    internal byte[] ResidentData { get; }
+    private readonly bool _incompleteInlineData;
     public long FileSize;
     public uint FileVersion;
     public InodeFlags Flags;
@@ -197,6 +198,7 @@ internal struct Inode
         // Bytes beyond the declared fields can hold inline attributes, even in a large inode.
         var fields = buffer[..(LegacySize + extraSize)];
         attributes = null;
+        (int Offset, int Size)? inlineData = null;
 
         AttributeBlock = EndianUtilities.ToUInt32LittleEndian(buffer[104..]);
         if (superBlock.Has64Bit)
@@ -228,7 +230,7 @@ internal struct Inode
         {
             if (extraSize != 0)
             {
-                attributes = InodeAttributes.Validate(buffer[fields.Length..], inodeNumber, superBlock, capture);
+                attributes = InodeAttributes.Validate(buffer[fields.Length..], inodeNumber, superBlock, capture, out inlineData);
             }
 
             AccessTimeUtc = ReadTime(fields, 8, 140);
@@ -274,7 +276,80 @@ internal struct Inode
             return;
         }
 
-        if (FileType == UnixFileType.Link && IsFastSymlink(buffer, superBlock))
+        var link = FileType == UnixFileType.Link;
+        if (link && ((FileSize <= 0) || (FileSize >= superBlock.BlockSize)))
+        {
+            throw new IOException("Invalid ext symbolic link");
+        }
+
+        if ((Flags & InodeFlags.InlineData) != 0)
+        {
+            // Inline directories have two independent record regions. Never
+            // interpret a missing marker or unsupported layout as block pointers.
+            if (FileType == UnixFileType.Directory)
+            {
+                return;
+            }
+
+            if ((Flags & InodeFlags.Encrypted) != 0)
+            {
+                throw new NotSupportedException("Encrypted ext inline data is unsupported");
+            }
+
+            var body = buffer[fields.Length..];
+            if (inlineData is not { } tail)
+            {
+                if (link)
+                {
+                    throw new IOException("Missing ext inline symbolic link data");
+                }
+
+                // A truncated empty file can retain the flag and an empty body
+                // table after removal of system.data. There are no bytes to infer.
+                if ((FileSize == 0) && (AttributeBlock == 0) && (extraSize != 0)
+                    && (body.Length >= 8) && InodeAttributes.HasMagic(body)
+                    && (EndianUtilities.ToUInt32LittleEndian(body[4..]) == 0)
+                    && (EndianUtilities.ToUInt32LittleEndian(buffer[28..]) == 0)
+                    && (EndianUtilities.ToUInt16LittleEndian(buffer[116..]) == 0)
+                    && BufferUtilities.IsAllZeros(buffer.Slice(40, 60)))
+                {
+                    ResidentData = [];
+                }
+
+                return;
+            }
+
+            if (FileSize > 60 + tail.Size)
+            {
+                if (link)
+                {
+                    throw new IOException("Invalid ext inline symbolic link length");
+                }
+
+                // Keep stat and independent attributes available. Do not invent
+                // a zero-filled suffix or return a partial file.
+                _incompleteInlineData = true;
+                return;
+            }
+
+            // With EA_INODE, Linux still classifies short links as fast.
+            if (link && superBlock.HasEaInode && (FileSize < 60) && (buffer[40 + (int)FileSize] != 0))
+            {
+                throw new IOException("Invalid ext fast symbolic link");
+            }
+
+            var size = (int)FileSize;
+            ResidentData = new byte[size];
+            buffer.Slice(40, Math.Min(size, 60)).CopyTo(ResidentData);
+            if (size > 60)
+            {
+                body.Slice(sizeof(uint) + tail.Offset, size - 60).CopyTo(ResidentData.AsSpan(60));
+            }
+
+            return;
+        }
+
+        if (link && IsFastSymlink(buffer, superBlock))
         {
             // Linux checks fast links before the extents flag. The target and its terminator
             // must both fit in the 60-byte i_block field.
@@ -283,12 +358,7 @@ internal struct Inode
                 throw new IOException("Invalid ext fast symbolic link");
             }
 
-            FastSymlink = buffer.Slice(40, (int)FileSize).ToArray();
-        }
-        else if ((Flags & InodeFlags.InlineData) != 0)
-        {
-            // A cleared volume feature bit does not turn inline bytes into pointers.
-            return;
+            ResidentData = buffer.Slice(40, (int)FileSize).ToArray();
         }
         else if (extents)
         {
@@ -323,11 +393,6 @@ internal struct Inode
 
     private readonly bool IsFastSymlink(ReadOnlySpan<byte> buffer, SuperBlock superBlock)
     {
-        if (FileSize <= 0 || FileSize >= superBlock.BlockSize || (Flags & InodeFlags.InlineData) != 0)
-        {
-            throw new IOException("Invalid ext symbolic link");
-        }
-
         // EA value allocations can also contribute to i_blocks.
         if (superBlock.HasEaInode)
         {
@@ -370,14 +435,19 @@ internal struct Inode
             return new StreamBuffer(new MemoryStream(Array.Empty<byte>(), false), Ownership.Dispose);
         }
 
+        if (ResidentData != null)
+        {
+            return new ResidentFileBuffer(ResidentData);
+        }
+
+        if (_incompleteInlineData)
+        {
+            throw new IOException("Ext file size exceeds inline storage");
+        }
+
         if ((Flags & InodeFlags.InlineData) != 0)
         {
             throw new NotSupportedException("Inline ext file contents are unsupported");
-        }
-
-        if (FastSymlink != null)
-        {
-            return new StreamBuffer(new MemoryStream(FastSymlink, false), Ownership.Dispose);
         }
 
         return GetMappedBuffer(context);

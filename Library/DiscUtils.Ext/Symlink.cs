@@ -36,9 +36,9 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
     public string TargetPath => ReadLink().Replace('/', Path.DirectorySeparatorChar);
 
     // Resident bytes are inode metadata. Checking them must never fetch a slow target.
-    internal void ValidateFastTarget()
+    internal void ValidateResidentTarget()
     {
-        if (Inode.FastSymlink is { } data)
+        if (Inode.ResidentData is { } data)
         {
             ValidateTarget(data);
         }
@@ -52,13 +52,13 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
         }
     }
 
-    // Inode.IsFastSymlink bounds both representations to 1..block size - 1.
+    // Inode bounds all link representations to 1..block size - 1.
     // Only the resident representation shares storage with a cached inode.
     internal byte[] ReadRawLink()
     {
-        var data = Inode.FastSymlink ?? FileContent.ReadExactly(0, (int)FileLength);
+        var data = Inode.ResidentData ?? FileContent.ReadExactly(0, (int)FileLength);
         ValidateTarget(data);
-        return Inode.FastSymlink == null ? data : (byte[])data.Clone();
+        return Inode.ResidentData == null ? data : (byte[])data.Clone();
     }
 
     internal string ReadLink()

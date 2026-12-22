@@ -753,14 +753,14 @@ public class DirectoryChecksumTest
         BinaryPrimitives.WriteUInt32LittleEndian(tail[8..], checksum);
     }
 
-    private static void FormerNode(Span<byte> node, int encoding = Block)
+    internal static void FormerNode(Span<byte> node, int encoding = Block, uint generation = Generation)
     {
         node.Clear();
         BinaryPrimitives.WriteUInt16LittleEndian(node[4..], (ushort)encoding);
         BinaryPrimitives.WriteUInt16LittleEndian(node[8..], (ushort)((node.Length - 16) / 8));
         node[10] = 1;
         node[12] = 2;
-        var checksum = SuperBlockChecksumTest.ReferenceCrc32C(OwnerSeed(Seed, 2, Generation), node[..24]);
+        var checksum = SuperBlockChecksumTest.ReferenceCrc32C(OwnerSeed(Seed, 2, generation), node[..24]);
         BinaryPrimitives.WriteUInt32LittleEndian(node[^4..], checksum);
     }
 }
