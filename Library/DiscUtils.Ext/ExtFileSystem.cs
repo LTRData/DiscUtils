@@ -36,6 +36,8 @@ namespace DiscUtils.Ext;
 /// Pending recovery can leave this view stale or inconsistent. Opening checks the internal
 /// journal inode and its first mapping, but does not require readable or valid journal contents.
 /// Successful opening does not establish that recovery is possible.
+/// Opening an fs-verity regular file checks its descriptor and expected tree layout.
+/// File contents, Merkle tree hashes and signatures are unverified. No authenticity guarantee is provided.
 /// <see cref="DiscFileSystem.Size"/> excludes filesystem metadata and the internal journal.
 /// <see cref="DiscFileSystem.AvailableSpace"/> includes free blocks reserved for privileged users.
 /// </remarks>
@@ -269,13 +271,15 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
     /// <returns>An independent stream. Dispose it before disposing the filesystem.</returns>
     /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
-    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.
+    /// For fs-verity files only descriptor layout is validated. Contents and signatures remain unverified.</remarks>
     /// <exception cref="ArgumentNullException">The list is null.</exception>
     /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="UnauthorizedAccessException">The path denotes a directory.</exception>
-    /// <exception cref="NotSupportedException">The path requires following a symbolic link or opening a special file.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link or opening a special file,
+    /// or the file uses an unsupported fs-verity algorithm or layout.</exception>
     /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
     public SparseStream OpenRawFile(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().OpenRawFile(components);

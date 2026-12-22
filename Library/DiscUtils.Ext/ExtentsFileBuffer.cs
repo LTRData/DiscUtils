@@ -227,10 +227,15 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         var blockSize = GetBlockSize();
         if (count == 0 || pos >= _inode.FileSize)
         {
-            yield break;
+            return [];
         }
 
-        var end = pos + Math.Min(count, _inode.FileSize - pos);
+        return MapRuns(pos, pos + Math.Min(count, _inode.FileSize - pos), blockSize);
+    }
+
+    // Only the bounded verity descriptor reader can request runs past logical EOF.
+    private IEnumerable<(long? Offset, int Count)> MapRuns(long pos, long end, long blockSize)
+    {
         foreach (var extent in EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize)))
         {
             if (extent.IsUnwritten)
@@ -334,6 +339,88 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             {
                 yield return range.Clip(extent.FirstLogicalBlock * blockSize, extent.NumBlocks * blockSize);
             }
+        }
+    }
+
+    /// <summary>Locate the trailer by logical extent order. Neither i_blocks nor the last
+    /// physical address identifies it. Do not walk unrelated data or hash subtrees.</summary>
+    internal void ValidateVerityMetadata()
+    {
+        var blockSize = GetBlockSize();
+        var node = _inode.Extents;
+        if (node.Header.Depth > ExtentBlock.MaxMappingDepth)
+        {
+            throw new IOException("Invalid extent tree depth");
+        }
+
+        Span<long> path = stackalloc long[node.Header.Depth];
+        var depth = 0;
+        while (node.Index != null)
+        {
+            var index = node.Index[^1];
+            if (index.FirstLogicalBlock == uint.MaxValue)
+            {
+                throw new IOException("Extent index exceeds its parent range");
+            }
+
+            path[depth++] = index.LeafPhysicalBlock;
+            node = LoadExtentBlock(index, node.Header.Depth - 1, path[..depth]);
+        }
+
+        if ((node.Extents.Length == 0) || node.Extents[^1].IsUnwritten)
+        {
+            throw new IOException("Invalid ext verity trailer mapping");
+        }
+
+        var last = node.Extents[^1];
+        var trailer = (last.LogicalEnd * blockSize) - sizeof(uint);
+        var start = MathUtilities.RoundUp(_inode.FileSize, 65536L);
+        if (trailer < start)
+        {
+            throw new IOException("Invalid ext verity trailer position");
+        }
+
+        Span<byte> size = stackalloc byte[sizeof(uint)];
+        _context.RawStream.Position = checked((((long)last.FirstPhysicalBlock + last.NumBlocks) * blockSize) - size.Length);
+        _context.RawStream.ReadExactly(size);
+        var length = EndianUtilities.ToUInt32LittleEndian(size);
+        if ((length > int.MaxValue) || (length > trailer))
+        {
+            throw new IOException("Invalid ext verity trailer length");
+        }
+
+        var position = MathUtilities.RoundDown(trailer - length, blockSize);
+        if (position < start)
+        {
+            throw new IOException("Invalid ext verity descriptor position");
+        }
+
+        if (length is < VerityDescriptor.HeaderSize or > VerityDescriptor.MaxSize)
+        {
+            throw new IOException("Invalid ext verity descriptor size");
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent((int)length);
+        try
+        {
+            var offset = 0;
+            foreach (var run in MapRuns(position, position + length, blockSize))
+            {
+                if (run.Offset is not long physical)
+                {
+                    throw new IOException("Invalid ext verity descriptor mapping");
+                }
+
+                _context.RawStream.Position = physical;
+                _context.RawStream.ReadExactly(buffer.AsSpan(offset, run.Count));
+                offset += run.Count;
+            }
+
+            VerityDescriptor.Validate(buffer.AsSpan(0, offset), _inode.FileSize, blockSize, position - start);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

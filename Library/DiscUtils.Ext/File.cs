@@ -32,6 +32,7 @@ namespace DiscUtils.Ext;
 internal class File : IVfsFile
 {
     private IBuffer _content;
+    private bool _verityMetadataValidated;
 
     public File(Context context, uint inodeNum, Inode inode)
     {
@@ -82,19 +83,37 @@ internal class File : IVfsFile
 
     public long FileLength => Inode.FileSize;
 
+    // Physical mapping can populate this cache without opening a stream.
+    private IBuffer ContentBuffer => _content ??= Inode.GetContentBuffer(Context);
+
     public IBuffer FileContent
     {
         get
         {
-            _content ??= Inode.GetContentBuffer(Context);
+            if (!_verityMetadataValidated && ((Inode.Flags & InodeFlags.Verity) != 0)
+                && (Inode.FileType == UnixFileType.Regular))
+            {
+                if ((Inode.Flags & InodeFlags.Encrypted) != 0)
+                {
+                    throw new NotSupportedException("Encrypted ext verity metadata is unsupported");
+                }
 
-            return _content;
+                if (ContentBuffer is not ExtentsFileBuffer extents)
+                {
+                    throw new IOException("Invalid ext verity file without extent storage");
+                }
+
+                extents.ValidateVerityMetadata();
+                _verityMetadataValidated = true;
+            }
+
+            return ContentBuffer;
         }
     }
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
     {
-        if (Inode.IsSpecial || Inode.ResidentData != null || FileContent is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || ContentBuffer is not IFileBuffer fileBuffer)
         {
             return [];
         }
@@ -104,7 +123,7 @@ internal class File : IVfsFile
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        if (Inode.IsSpecial || Inode.ResidentData != null || FileContent is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || ContentBuffer is not IFileBuffer fileBuffer)
         {
             return [];
         }

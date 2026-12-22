@@ -14,7 +14,7 @@ using LibraryTests.Helpers;
 namespace LibraryTests.Ext;
 
 /// <summary>Exercise extent lookup through the public reader on a small, independently encoded image.</summary>
-public class ExtentTreeTest
+public partial class ExtentTreeTest
 {
     private const int Block = 1024;
     private const int Blocks = 32;

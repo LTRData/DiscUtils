@@ -71,6 +71,9 @@ internal enum ReadOnlyCompatibleFeatures : uint
     /// <summary>Filesystem metadata uses CRC-32C checksums.</summary>
     MetadataChecksum = 0x0400,
 
+    /// <summary>Regular files may have fs-verity metadata beyond their logical end.</summary>
+    Verity = 0x8000,
+
     /// <summary>Orphan slots may need recovery. File validation depends on COMPAT_ORPHAN_FILE alone.</summary>
     OrphanPresent = 0x10000
 }
