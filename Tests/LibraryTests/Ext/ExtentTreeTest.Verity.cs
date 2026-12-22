@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using DiscUtils.Ext;
 
@@ -28,7 +29,18 @@ public partial class ExtentTreeTest
         image[Descriptor + 2] = 10;
         Write32(image, Descriptor + 8, Block);
         Write32(image, Descriptor + (blocks * Block) - 4, length);
+        SetSingleUnitRoot(image);
         return image;
+    }
+
+    private static void SetSingleUnitRoot(byte[] image)
+    {
+        var saltSize = image[Descriptor + 3];
+        var input = new byte[Block + (saltSize == 0 ? 0 : 64)];
+        image.AsSpan(Descriptor + 80, saltSize).CopyTo(input);
+        image.AsSpan(Data * Block, Block).CopyTo(input.AsSpan(input.Length - Block));
+        using var sha = SHA256.Create();
+        sha.ComputeHash(input).CopyTo(image, Descriptor + 16);
     }
 
     [Theory]
@@ -86,7 +98,7 @@ public partial class ExtentTreeTest
     [InlineData(1021, 765, 32)]
     [InlineData(1024, 1, 32)]
     [InlineData(1025, 769, 16)]
-    public async Task VerityOpaqueDescriptorPreservesUnverifiedContent(int length, int signature, byte salt)
+    public async Task VerityOpaqueSignatureAndUnusedFieldsPreserveContent(int length, int signature, byte salt)
     {
         var image = VerityImage(length);
         image[Descriptor + 3] = salt;
@@ -94,6 +106,7 @@ public partial class ExtentTreeTest
         image.AsSpan(Descriptor + 16, 96).Fill(0x5A);
         image.AsSpan(Descriptor + 256, length - 256).Fill(0xCA);
         image[Data * Block] = 0xFF;
+        SetSingleUnitRoot(image);
         using var source = new TracedImage(image);
         using var fs = new ExtFileSystem(source);
         Assert.Equal(Block, fs.GetFileLength("tree"));
@@ -202,7 +215,16 @@ public partial class ExtentTreeTest
             Assert.Equal(size, file.Length);
             Assert.Empty(file.Extents);
             Assert.Empty(fs.PathToClusters("tree"));
-            Assert.Equal(size == 0 ? -1 : 0, file.ReadByte());
+            if (size == 0)
+            {
+                Assert.Equal(-1, file.ReadByte());
+            }
+            else
+            {
+                var readError = Assert.Throws<IOException>(() => file.ReadByte());
+                Assert.Contains(size <= Block ? "data digest" : "tree storage", readError.Message);
+                Assert.Equal(0, file.Position);
+            }
         }
 
         Leaf(image, Root + 12, descriptorBlock + 1, Descriptor / Block);

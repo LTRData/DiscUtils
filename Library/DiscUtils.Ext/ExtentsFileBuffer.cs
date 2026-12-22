@@ -233,7 +233,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         return MapRuns(pos, pos + Math.Min(count, _inode.FileSize - pos), blockSize);
     }
 
-    // Only the bounded verity descriptor reader can request runs past logical EOF.
+    // Only bounded verity reads can request runs past logical EOF.
     private IEnumerable<(long? Offset, int Count)> MapRuns(long pos, long end, long blockSize)
     {
         foreach (var extent in EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize)))
@@ -344,7 +344,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
     /// <summary>Locate the trailer by logical extent order. Neither i_blocks nor the last
     /// physical address identifies it. Do not walk unrelated data or hash subtrees.</summary>
-    internal void ValidateVerityMetadata()
+    internal VerityDescriptor ValidateVerityMetadata()
     {
         var blockSize = GetBlockSize();
         var node = _inode.Extents;
@@ -416,12 +416,33 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 offset += run.Count;
             }
 
-            VerityDescriptor.Validate(buffer.AsSpan(0, offset), _inode.FileSize, blockSize, position - start);
+            return VerityDescriptor.Validate(buffer.AsSpan(0, offset), _inode.FileSize, blockSize, start, position);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    /// <summary>Position the shared stream for one verified-reader transfer within a single
+    /// filesystem block. Gaps and unwritten data are logical zeros, never tree storage.</summary>
+    internal Stream PrepareVerityRead(long position, Memory<byte> destination, bool tree)
+    {
+        var blockSize = GetBlockSize();
+        var run = MapRuns(position, checked(position + destination.Length), blockSize).Single();
+        if (run.Offset is long physical)
+        {
+            _context.RawStream.Position = physical;
+            return _context.RawStream;
+        }
+
+        if (tree)
+        {
+            throw new IOException($"Missing ext verity tree storage at {position}");
+        }
+
+        destination.Span.Clear();
+        return null;
     }
 
     private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry, int expectedDepth, ReadOnlySpan<long> path)

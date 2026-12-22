@@ -37,7 +37,9 @@ namespace DiscUtils.Ext;
 /// journal inode and its first mapping, but does not require readable or valid journal contents.
 /// Successful opening does not establish that recovery is possible.
 /// Opening an fs-verity regular file checks its descriptor and expected tree layout.
-/// File contents, Merkle tree hashes and signatures are unverified. No authenticity guarantee is provided.
+/// Reads verify requested Merkle units against the recorded root and check EOF padding when
+/// accessing the final filesystem block. On failure a verified prefix may have been copied to
+/// the destination. Signatures are not checked and no authenticity guarantee is provided.
 /// <see cref="DiscFileSystem.Size"/> excludes filesystem metadata and the internal journal.
 /// <see cref="DiscFileSystem.AvailableSpace"/> includes free blocks reserved for privileged users.
 /// </remarks>
@@ -272,7 +274,9 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <returns>An independent stream. Dispose it before disposing the filesystem.</returns>
     /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
     /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.
-    /// For fs-verity files only descriptor layout is validated. Contents and signatures remain unverified.</remarks>
+    /// For fs-verity files open validates descriptor layout. Reads verify requested units against the
+    /// stored root and may copy a verified prefix before throwing <see cref="IOException"/>.
+    /// This does not verify signatures or establish authenticity.</remarks>
     /// <exception cref="ArgumentNullException">The list is null.</exception>
     /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>

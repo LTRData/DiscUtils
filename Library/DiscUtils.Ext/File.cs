@@ -32,7 +32,7 @@ namespace DiscUtils.Ext;
 internal class File : IVfsFile
 {
     private IBuffer _content;
-    private bool _verityMetadataValidated;
+    private VerityBuffer _verityContent;
 
     public File(Context context, uint inodeNum, Inode inode)
     {
@@ -90,7 +90,7 @@ internal class File : IVfsFile
     {
         get
         {
-            if (!_verityMetadataValidated && ((Inode.Flags & InodeFlags.Verity) != 0)
+            if (_verityContent == null && ((Inode.Flags & InodeFlags.Verity) != 0)
                 && (Inode.FileType == UnixFileType.Regular))
             {
                 if ((Inode.Flags & InodeFlags.Encrypted) != 0)
@@ -103,11 +103,10 @@ internal class File : IVfsFile
                     throw new IOException("Invalid ext verity file without extent storage");
                 }
 
-                extents.ValidateVerityMetadata();
-                _verityMetadataValidated = true;
+                _verityContent = new VerityBuffer(extents, extents.ValidateVerityMetadata());
             }
 
-            return ContentBuffer;
+            return _verityContent ?? ContentBuffer;
         }
     }
 

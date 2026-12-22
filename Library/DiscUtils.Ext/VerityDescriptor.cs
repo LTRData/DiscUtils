@@ -4,14 +4,31 @@ using DiscUtils.Streams;
 
 namespace DiscUtils.Ext;
 
-/// <summary>Structural checks for the kernel's stored v1 descriptor. The root and signature
-/// are opaque. The calculated span establishes placement only, without reading the tree.</summary>
-internal static class VerityDescriptor
+/// <summary>Validated v1 geometry and hash inputs retained independently of the descriptor buffer.</summary>
+internal sealed class VerityDescriptor
 {
     internal const int HeaderSize = 256;
     internal const int MaxSize = 16384;
 
-    internal static void Validate(ReadOnlySpan<byte> descriptor, long fileSize, long blockSize, long treeSpan)
+    private VerityDescriptor(ReadOnlySpan<byte> descriptor, int digestSize, int blockSize, long[] levels)
+    {
+        BlockSize = blockSize;
+        UnitSize = 1 << descriptor[2];
+        Root = descriptor.Slice(16, digestSize).ToArray();
+        Salt = descriptor.Slice(80, descriptor[3]).ToArray();
+        Levels = levels;
+    }
+
+    internal int BlockSize { get; }
+    internal int UnitSize { get; }
+    internal ReadOnlyMemory<byte> Root { get; }
+    internal ReadOnlyMemory<byte> Salt { get; }
+
+    /// <summary>Logical byte offsets indexed from the leaf level upwards.</summary>
+    internal ReadOnlyMemory<long> Levels { get; }
+
+    internal static VerityDescriptor Validate(ReadOnlySpan<byte> descriptor, long fileSize, long blockSize,
+        long start, long position)
     {
         if (descriptor[0] != 1)
         {
@@ -50,20 +67,33 @@ internal static class VerityDescriptor
         var fanout = merkleBlockSize / digestSize;
         var count = MathUtilities.Ceil(fileSize, merkleBlockSize);
         var total = 0L;
-        for (var level = 0; count > 1; level++)
+        Span<long> counts = stackalloc long[8];
+        var depth = 0;
+        while (count > 1)
         {
-            if (level == 8)
+            if (depth == counts.Length)
             {
                 throw new NotSupportedException("Unsupported ext verity tree depth");
             }
 
             count = MathUtilities.Ceil(count, fanout);
+            counts[depth++] = count;
             total = checked(total + count);
         }
 
-        if (MathUtilities.RoundUp(checked(total * merkleBlockSize), blockSize) != treeSpan)
+        if (MathUtilities.RoundUp(checked(total * merkleBlockSize), blockSize) != position - start)
         {
             throw new IOException("Invalid ext verity tree geometry");
         }
+
+        // The root level is stored first. Only the complete tree is rounded to a filesystem block.
+        var levels = new long[depth];
+        for (var i = depth - 1; i >= 0; i--)
+        {
+            levels[i] = start;
+            start = checked(start + (counts[i] * merkleBlockSize));
+        }
+
+        return new VerityDescriptor(descriptor, digestSize, (int)blockSize, levels);
     }
 }
