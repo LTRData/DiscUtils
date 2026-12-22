@@ -173,8 +173,20 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
         base.Dispose(disposing);
     }
 
-    private VfsExtFileSystem AttributeFileSystem
+    private VfsExtFileSystem OpenFileSystem
         => _disposed ? throw new ObjectDisposedException(nameof(ExtFileSystem)) : GetRealFileSystem<VfsExtFileSystem>();
+
+    /// <summary>Reads the stored multiple mount protection record without acquiring or updating it.</summary>
+    /// <returns>An independent snapshot, or null if the filesystem does not advertise MMP.</returns>
+    /// <remarks>
+    /// Reads the record afresh on each call. This operation checks its location against static group
+    /// metadata, its magic and any required checksum. Allocation is checked separately by
+    /// <see cref="IsBlockAllocated"/>. No sequence value establishes that the filesystem is safe to write.
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
+    /// <exception cref="IOException">The record could not be located, read or validated.</exception>
+    public ExtMultiMountProtectionInfo? GetMultiMountProtectionInfo()
+        => OpenFileSystem.GetMultiMountProtectionInfo();
 
     /// <summary>Reads one exact stored occurrence without resolving its path or following duplicate keys.</summary>
     /// <param name="attribute">A descriptor returned by <see cref="GetExtendedAttributeNamesNoFollow"/>
@@ -185,7 +197,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
     /// <exception cref="IOException">The selected value is invalid or unreadable.</exception>
     public byte[] GetExtendedAttribute(ExtExtendedAttributeInfo attribute)
-        => AttributeFileSystem.GetAttribute(attribute);
+        => OpenFileSystem.GetAttribute(attribute);
 
     /// <summary>Lists stored ext attribute names without reading value inodes or following a final symbolic link.</summary>
     /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>
@@ -197,7 +209,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
     /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
     public IReadOnlyList<ExtExtendedAttributeInfo> GetExtendedAttributeNamesNoFollow(string path)
-        => AttributeFileSystem.ListAttributeNames(path ?? throw new ArgumentNullException(nameof(path)), null);
+        => OpenFileSystem.ListAttributeNames(path ?? throw new ArgumentNullException(nameof(path)), null);
 
     /// <summary>Lists stored ext attribute names without reading value inodes or following a final symbolic link.</summary>
     /// <param name="components">Literal root-relative filename bytes as in <see cref="GetRawFileInfoNoFollow"/>. Empty denotes root.</param>
@@ -210,7 +222,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="IOException">Required metadata is invalid or unreadable.</exception>
     /// <exception cref="ObjectDisposedException">This filesystem has been disposed.</exception>
     public IReadOnlyList<ExtExtendedAttributeInfo> GetRawExtendedAttributeNamesNoFollow(IReadOnlyList<byte[]> components)
-        => AttributeFileSystem.ListAttributeNames(null, components);
+        => OpenFileSystem.ListAttributeNames(null, components);
 
     /// <summary>Lists stored ext attributes without following a final symbolic link.</summary>
     /// <param name="path">Filesystem path. A trailing separator requires directory resolution.</param>

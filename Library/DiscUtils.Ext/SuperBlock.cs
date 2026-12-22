@@ -213,6 +213,8 @@ internal class SuperBlock : IByteArraySerializable
 
     public bool Has64Bit => (IncompatibleFeatures & IncompatibleFeatures.SixtyFourBit) != 0;
 
+    public bool HasMultiMountProtection => (IncompatibleFeatures & IncompatibleFeatures.MultiMountProtection) != 0;
+
     public bool HasBigAlloc => (ReadOnlyCompatibleFeatures & ReadOnlyCompatibleFeatures.BigAlloc) != 0;
 
     public ulong TotalBlocks => Has64Bit ? ((ulong)BlocksCountHigh << 32) | BlocksCount : BlocksCount;

@@ -39,6 +39,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
 
     internal const IncompatibleFeatures SupportedIncompatibleFeatures =
         IncompatibleFeatures.FileType
+        | IncompatibleFeatures.MultiMountProtection
         | IncompatibleFeatures.MetaBlockGroup
         | IncompatibleFeatures.FlexBlockGroups
         | IncompatibleFeatures.Extents
@@ -268,14 +269,55 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         return overhead;
     }
 
+    // A damaged record still occupies its declared block. Reject unusable
+    // addresses before narrowing the unsigned field or calculating a byte offset.
+    private long? MultiMountProtectionBlock
+    {
+        get
+        {
+            var sb = Context.SuperBlock;
+            var block = sb.MultiMountProtectionBlock;
+            return sb.HasMultiMountProtection && (block > sb.FirstDataBlock)
+                && (block > (ulong)_layout.PhysicalStart(0)) && (block < sb.TotalBlocks)
+                ? (long)block : null;
+        }
+    }
+
+#nullable enable annotations
+    internal ExtMultiMountProtectionInfo? GetMultiMountProtectionInfo()
+    {
+        var sb = Context.SuperBlock;
+        if (!sb.HasMultiMountProtection)
+        {
+            return null;
+        }
+
+        if (MultiMountProtectionBlock is not long block || ContainsReservedMetadata(block, 1, excludeMmp: true))
+        {
+            throw new IOException($"Invalid ext MMP block location: {sb.MultiMountProtectionBlock}");
+        }
+
+        Span<byte> record = stackalloc byte[ExtMultiMountProtectionInfo.RecordSize];
+        Context.RawStream.Position = checked(block * sb.BlockSize);
+        Context.RawStream.ReadExactly(record);
+        return new ExtMultiMountProtectionInfo(sb, block, record);
+    }
+#nullable restore annotations
+
     /// <summary>
     /// Enumerates group metadata ranges in filesystem blocks. The bigalloc space-accounting
     /// fallback uses group-relative overhead and excludes reserved descriptor table blocks.
     /// Allocation queries use the actual metadata reservations, including reserved descriptors.
     /// </summary>
     private IEnumerable<StreamExtent> MetadataExtents(bool forSpaceAccounting,
-        int excludedBitmapGroup = -1)
+        int excludedBitmapGroup = -1, bool excludeMmp = false)
     {
+        // MMP occupies one physical block but does not reduce statfs capacity.
+        if (!forSpaceAccounting && !excludeMmp && MultiMountProtectionBlock is long block)
+        {
+            yield return new StreamExtent(block, 1);
+        }
+
         var sb = Context.SuperBlock;
         for (var i = 0; i < _blockGroups.Count; i++)
         {
@@ -972,10 +1014,10 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     /// Finds metadata reservations overlapping a physical block range, including flex-group
     /// metadata owned by other groups and descriptor tables that cross group boundaries.
     /// </summary>
-    private bool ContainsReservedMetadata(long start, long length, int excludedBitmapGroup = -1)
+    private bool ContainsReservedMetadata(long start, long length, int excludedBitmapGroup = -1, bool excludeMmp = false)
     {
         var end = Math.Min(TotalClusters, start + length);
-        foreach (var extent in MetadataExtents(forSpaceAccounting: false, excludedBitmapGroup))
+        foreach (var extent in MetadataExtents(forSpaceAccounting: false, excludedBitmapGroup, excludeMmp))
         {
             if (extent.Start >= 0 && extent.Start < end && extent.Start + extent.Length > start)
             {

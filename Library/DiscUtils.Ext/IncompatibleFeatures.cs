@@ -65,6 +65,9 @@ internal enum IncompatibleFeatures : uint
     /// </summary>
     SixtyFourBit = 0x080,
 
+    /// <summary>Multiple mount protection record for coordinating writers.</summary>
+    MultiMountProtection = 0x0100,
+
     /// <summary>
     /// Ext4 feature for storage of block groups.
     /// </summary>
