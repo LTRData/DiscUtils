@@ -46,11 +46,15 @@ The two snapshot lists accept up to 16 MiB of distinct value inode data in total
 
 All path-based attribute methods follow intermediate links and inspect the final link itself. Attribute names always use the stored index byte and literal suffix bytes. Stored values can include privileged data. The reader applies no Linux access checks or namespace filtering.
 
-## Inline files and symbolic links
+## Inline files, symbolic links and directories
 
-Volumes advertising the ext4 `inline_data` feature are still unsupported. On otherwise readable images with that feature bit cleared, a flagged regular file or symbolic link can contain up to 60 bytes in the inode followed by the local `system.data` attribute. The reader uses the declared length and validated storage capacity, independent of host page size. The stored attribute APIs return the attribute value alone. Inline directories remain unsupported.
+The reader supports ext4 `inline_data` volumes with both mapped and inline objects. The inode flag and local `system.data` attribute identify inline storage even on otherwise readable images with the volume bit cleared. A flagged regular file or symbolic link can contain up to 60 bytes in the inode followed by the local attribute. The reader uses the declared length and validated storage capacity, independent of host page size. The stored attribute APIs return the attribute value alone.
 
-Inline file bytes have dense logical coverage and no physical file allocations. A declared length beyond the inline capacity leaves regular file metadata accessible but raises `IOException` when opening or mapping the file. A missing marker prevents content access except for a truncated empty file with an empty attribute table, zeroed data area and no allocation. Inline bytes are never interpreted as block addresses.
+Inline file bytes have dense logical coverage and no physical file allocations. A declared length beyond the inline capacity leaves regular file metadata accessible but raises `IOException` when opening or mapping the file. On volumes advertising the feature, a missing local marker causes full inode loading to fail except for a truncated empty regular file with an empty attribute table, zeroed data area and no allocation. Inline bytes are never interpreted as block addresses.
+
+An inline directory stores a parent number followed by 56 bytes of directory records. The local attribute holds a separate record region. Entries must fit within their own region. The reader uses the stored regions regardless of the reported directory size and resolves parent paths through the traversal context. For an empty directory reporting exactly 60 bytes with a single unused primary record, a residual attribute shorter than an eight-byte header is ignored during traversal. Inline directories have no physical directory data extents.
+
+Complete listing and negative lookup require a clean scan. A unique name before a malformed record remains accessible by direct lookup after inode validation. Duplicate names in the readable prefix still cause an error. An inline directory with a conflicting index flag cannot be enumerated. Where the inode passes the feature checks, individual names are still searched in inline storage.
 
 ## Logical sparse ranges
 

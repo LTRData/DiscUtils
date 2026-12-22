@@ -44,6 +44,8 @@ public class SuperBlockFeatureTest
     }
 
     [Theory]
+    [InlineData(0x00018000u, "Encrypt")]
+    [InlineData(0x00028000u, "Casefold")]
     [InlineData(0x00010000u, "Encrypt")]
     [InlineData(0x00020000u, "Casefold")]
     [InlineData(0x00030000u, "Encrypt, Casefold")]

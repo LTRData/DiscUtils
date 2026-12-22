@@ -78,6 +78,9 @@ internal enum IncompatibleFeatures : uint
     /// </summary>
     ChecksumSeed = 0x2000,
 
+    /// <summary>File, link and directory data can reside in the inode.</summary>
+    InlineData = 0x8000,
+
     /// <summary>Inodes can contain encrypted names and data.</summary>
     Encrypt = 0x10000,
 

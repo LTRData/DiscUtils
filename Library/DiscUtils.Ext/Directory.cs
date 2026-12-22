@@ -76,7 +76,62 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private bool VerifyLeaves => Context.SuperBlock.HasMetadataChecksum
         && (Inode.Flags & InodeFlags.IndexedDirectory) == 0;
 
-    public IReadOnlyDictionary<string, DirEntry> AllEntries => (listing ??= ReadEntries(null)).Entries;
+    public IReadOnlyDictionary<string, DirEntry> AllEntries
+        => (listing ??= Inode.ResidentData == null ? ReadEntries(null) : ReadInline(null)).Entries;
+
+    private Listing ReadInline(string lookup)
+    {
+        var indexed = (Inode.Flags & InodeFlags.IndexedDirectory) != 0;
+        if (indexed && lookup == null)
+        {
+            throw new IOException("An inline ext directory cannot contain a directory index");
+        }
+
+        // Skip the stored parent inode. The VFS resolves dot components using the
+        // traversal path, including when a directory is reached through an alias.
+        var data = Inode.ResidentData;
+        var result = new Listing();
+        var offset = sizeof(uint);
+        while (offset < data.Length)
+        {
+            var end = offset < 60 ? 60 : data.Length;
+            var region = data.AsSpan(offset, end - offset);
+            var entry = ParseRecord(region, false, out var record, out var error);
+            if (error != null)
+            {
+                // The inode has already passed integrity checks. An earlier name
+                // remains reachable, but never publish a partial listing or miss.
+                if (lookup != null && result.Entries.ContainsKey(lookup))
+                {
+                    return result;
+                }
+
+                throw new IOException($"{error} in inline directory {InodeNumber} at offset {offset}");
+            }
+
+            if (entry != null)
+            {
+                Add(result, entry, offset);
+            }
+
+            // A truncated empty directory can retain a value shorter than a
+            // dirent header outside i_size. Only a single unused primary qualifies.
+            if ((offset == sizeof(uint)) && (record.Inode == 0) && (record.Size == 56)
+                && (Inode.FileSize == 60) && data.Length is > 60 and < 68)
+            {
+                break;
+            }
+
+            offset += record.Size;
+        }
+
+        if (!indexed)
+        {
+            listing = result;
+        }
+
+        return result;
+    }
 
     private Listing ReadEntries(string lookup, bool linear = false)
     {
@@ -482,11 +537,24 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length, bool fullLinearBlock = false)
     {
-        var record = new DirectoryRecord(Context.Options.FileNameEncoding);
-        length = record.ReadFrom(data, fullLinearBlock, raw);
+        var entry = ParseRecord(data, fullLinearBlock, out var record, out var error);
+        length = record.Size;
+        return error == null ? entry : throw new IOException(error);
+    }
+
+    private DirEntry ParseRecord(ReadOnlySpan<byte> data, bool fullLinearBlock, out DirectoryRecord record, out string error)
+    {
+        record = new DirectoryRecord(Context.Options.FileNameEncoding);
+        error = record.Parse(data, fullLinearBlock, raw);
+        if (error != null)
+        {
+            return null;
+        }
+
         if (record.Inode > Context.SuperBlock.InodesCount)
         {
-            throw new IOException("Directory entry references an invalid inode");
+            error = "Directory entry references an invalid inode";
+            return null;
         }
 
         return record.Inode != 0 && record.Name is not "." and not ".."
@@ -581,6 +649,13 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     private DirEntry Lookup(string name, byte[] bytes)
     {
+        // A complete inline listing uses the ordinary cached lookup below.
+        // Conflicting index flags and damaged prefixes never publish a listing.
+        if (listing == null && Inode.ResidentData != null)
+        {
+            return ReadInline(name).Entries.TryGetValue(name, out var found) ? found : null;
+        }
+
         if ((Inode.Flags & InodeFlags.IndexedDirectory) != 0
             && (Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) != 0)
         {

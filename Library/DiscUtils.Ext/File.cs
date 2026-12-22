@@ -94,7 +94,7 @@ internal class File : IVfsFile
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
     {
-        if (Inode.IsSpecial || FileContent is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || FileContent is not IFileBuffer fileBuffer)
         {
             return [];
         }
@@ -104,7 +104,7 @@ internal class File : IVfsFile
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        if (Inode.IsSpecial || FileContent is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || FileContent is not IFileBuffer fileBuffer)
         {
             return [];
         }

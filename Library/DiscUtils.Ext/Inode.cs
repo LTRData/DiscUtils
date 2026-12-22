@@ -51,6 +51,7 @@ internal struct Inode
     public uint DoubleIndirectBlock;
 
     public ExtentBlock Extents;
+    // Logical file/link bytes, or the complete parent word and both directory regions.
     internal byte[] ResidentData { get; }
     private readonly bool _incompleteInlineData;
     public long FileSize;
@@ -284,18 +285,12 @@ internal struct Inode
 
         if ((Flags & InodeFlags.InlineData) != 0)
         {
-            // Inline directories have two independent record regions. Never
-            // interpret a missing marker or unsupported layout as block pointers.
-            if (FileType == UnixFileType.Directory)
-            {
-                return;
-            }
-
             if ((Flags & InodeFlags.Encrypted) != 0)
             {
                 throw new NotSupportedException("Encrypted ext inline data is unsupported");
             }
 
+            var directory = FileType == UnixFileType.Directory;
             var body = buffer[fields.Length..];
             if (inlineData is not { } tail)
             {
@@ -306,7 +301,7 @@ internal struct Inode
 
                 // A truncated empty file can retain the flag and an empty body
                 // table after removal of system.data. There are no bytes to infer.
-                if ((FileSize == 0) && (AttributeBlock == 0) && (extraSize != 0)
+                if (!directory && (FileSize == 0) && (AttributeBlock == 0) && (extraSize != 0)
                     && (body.Length >= 8) && InodeAttributes.HasMagic(body)
                     && (EndianUtilities.ToUInt32LittleEndian(body[4..]) == 0)
                     && (EndianUtilities.ToUInt32LittleEndian(buffer[28..]) == 0)
@@ -315,11 +310,17 @@ internal struct Inode
                 {
                     ResidentData = [];
                 }
+                else if (superBlock.HasInlineData)
+                {
+                    throw new IOException("Missing ext inline data attribute");
+                }
 
                 return;
             }
 
-            if (FileSize > 60 + tail.Size)
+            // The local attribute bounds directory records independently of i_size.
+            var capacity = 60 + tail.Size;
+            if (!directory && (FileSize > capacity))
             {
                 if (link)
                 {
@@ -338,7 +339,7 @@ internal struct Inode
                 throw new IOException("Invalid ext fast symbolic link");
             }
 
-            var size = (int)FileSize;
+            var size = directory ? capacity : (int)FileSize;
             ResidentData = new byte[size];
             buffer.Slice(40, Math.Min(size, 60)).CopyTo(ResidentData);
             if (size > 60)
@@ -437,6 +438,11 @@ internal struct Inode
 
         if (ResidentData != null)
         {
+            if (FileType == UnixFileType.Directory)
+            {
+                throw new IOException("Cannot open an inline directory as a file");
+            }
+
             return new ResidentFileBuffer(ResidentData);
         }
 

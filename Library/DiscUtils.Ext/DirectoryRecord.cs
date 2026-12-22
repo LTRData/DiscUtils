@@ -42,14 +42,19 @@ internal struct DirectoryRecord : IByteArraySerializable
 
     public int Size { get; private set; }
 
-    // The caller supplies exactly the remainder of one directory block.
-    public int ReadFrom(ReadOnlySpan<byte> buffer) => ReadFrom(buffer, false);
+    public int ReadFrom(ReadOnlySpan<byte> buffer)
+    {
+        var error = Parse(buffer, false, false);
+        return error == null ? Size : throw new IOException(error);
+    }
 
-    internal int ReadFrom(ReadOnlySpan<byte> buffer, bool fullLinearBlock, bool raw = false)
+    // The caller supplies exactly the remainder of one record region. Return only
+    // structural failures here so a point lookup can distinguish them from decoding errors.
+    internal string Parse(ReadOnlySpan<byte> buffer, bool fullLinearBlock, bool raw)
     {
         if (buffer.Length < 12)
         {
-            throw new IOException("Incomplete ext directory record");
+            return "Incomplete ext directory record";
         }
 
         Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
@@ -66,7 +71,7 @@ internal struct DirectoryRecord : IByteArraySerializable
         var nameLen = buffer[6];
         if (Size < 12 || (Size % 4) != 0 || Size > buffer.Length || nameLen > Size - 8)
         {
-            throw new IOException("Invalid ext directory record length");
+            return "Invalid ext directory record length";
         }
 
         if (Inode != 0)
@@ -74,7 +79,7 @@ internal struct DirectoryRecord : IByteArraySerializable
             var name = buffer.Slice(8, nameLen);
             if (name.IsEmpty || name.IndexOfAny((byte)0, (byte)'/') >= 0)
             {
-                throw new IOException("Invalid ext directory entry name");
+                return "Invalid ext directory entry name";
             }
 
             Name = raw
@@ -82,7 +87,7 @@ internal struct DirectoryRecord : IByteArraySerializable
                 : _nameEncoding.GetString(name).SanitizeFileName();
         }
 
-        return Size;
+        return null;
     }
 
     // A full 64 KiB record has two encodings in the 16-bit rec_len field.
