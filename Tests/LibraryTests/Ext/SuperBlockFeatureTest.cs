@@ -288,7 +288,7 @@ public class SuperBlockFeatureTest
         header[99] = 0x80;
         SuperBlockChecksumTest.AssertRejected(image, "Invalid ext superblock checksum");
         SuperBlockChecksumTest.UpdateChecksum(header);
-        SuperBlockChecksumTest.AssertRejected(image, "Old ext revision - not supported");
+        SuperBlockChecksumTest.AssertRejected(image, "Incompatible ext features present: 2147483648");
         header[76] = 1;
         SuperBlockChecksumTest.UpdateChecksum(header);
         SuperBlockChecksumTest.AssertRejected(image, "Incompatible ext features present: 2147483648");

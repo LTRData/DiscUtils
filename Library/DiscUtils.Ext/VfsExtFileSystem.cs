@@ -72,11 +72,6 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             throw new IOException("Invalid superblock magic - probably not an Ext file system");
         }
 
-        if (superblock.RevisionLevel == SuperBlock.OldRevision)
-        {
-            throw new IOException("Old ext revision - not supported");
-        }
-
         if ((superblock.IncompatibleFeatures & ~SupportedIncompatibleFeatures) != 0)
         {
             throw new IOException($"Incompatible ext features present: {superblock.IncompatibleFeatures & ~SupportedIncompatibleFeatures}");

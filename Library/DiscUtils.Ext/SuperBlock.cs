@@ -33,9 +33,11 @@ internal class SuperBlock : IByteArraySerializable
     public const ushort Ext2Magic = 0xEF53;
 
     /// <summary>
-    /// Old revision, not supported by DiscUtils.
+    /// Original revision with a fixed inode layout.
     /// </summary>
     public const uint OldRevision = 0;
+
+    private const uint FirstNonReservedInode = 11;
 
     public uint BackupGroup1;
     public uint BackupGroup2;
@@ -127,7 +129,7 @@ internal class SuperBlock : IByteArraySerializable
 
         // Linux stores s_first_ino in a signed int. A prefix covering the entire volume
         // still permits the root and internal files, so do not cap it at InodesCount.
-        if (FirstInode is < 11 or > int.MaxValue)
+        if (FirstInode is < FirstNonReservedInode or > int.MaxValue)
         {
             throw new IOException("Invalid ext first inode");
         }
@@ -352,8 +354,19 @@ internal class SuperBlock : IByteArraySerializable
         DefaultReservedBlockUid = EndianUtilities.ToUInt16LittleEndian(buffer[80..]);
         DefaultReservedBlockGid = EndianUtilities.ToUInt16LittleEndian(buffer[82..]);
 
-        FirstInode = EndianUtilities.ToUInt32LittleEndian(buffer[84..]);
-        InodeSize = EndianUtilities.ToUInt16LittleEndian(buffer[88..]);
+        // Revision zero fixes both values even when the dynamic fields contain
+        // other numbers. Advertised features still require the usual checks.
+        if (RevisionLevel == OldRevision)
+        {
+            FirstInode = FirstNonReservedInode;
+            InodeSize = Inode.LegacySize;
+        }
+        else
+        {
+            FirstInode = EndianUtilities.ToUInt32LittleEndian(buffer[84..]);
+            InodeSize = EndianUtilities.ToUInt16LittleEndian(buffer[88..]);
+        }
+
         BlockGroupNumber = EndianUtilities.ToUInt16LittleEndian(buffer[90..]);
         UniqueId = EndianUtilities.ToGuidLittleEndian(buffer[104..]);
         _volumeName = buffer.Slice(120, 16).ToArray();

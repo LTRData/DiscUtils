@@ -20,6 +20,8 @@ dotnet add package LTRData.DiscUtils.Ext
 
 ## Usage notes
 
+Original revision (revision 0) filesystems use 128-byte inodes and first non-reserved inode 11 regardless of the stored dynamic layout fields. Some images advertise features despite the original format having none. The reader honors those flags, including required checksum checks, and refuses unsupported incompatible features.
+
 Includes Unix metadata and file-to-cluster/extent mapping. This is a reader, not a journal-replay, repair or formatting tool; support depends on the filesystem features used by the image.
 
 For exact names, use `GetRawDirectoryEntries`, `GetRawFileInfo` and `OpenRawFile` on `ExtFileSystem`. Pass an ordered list of byte arrays starting at the root, with an empty list for the root itself. Append the bytes from `ExtDirectoryEntry.GetNameBytes()` as one component. These operations preserve invalid UTF-8, literal backslashes and wildcard characters independently of `FileNameEncoding`. Existing string operations keep their decoded and sanitized names. Distinct stored names can have the same displayed spelling.
