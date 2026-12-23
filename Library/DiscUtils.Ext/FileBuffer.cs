@@ -51,8 +51,11 @@ internal class FileBuffer : Buffer, IFileBuffer
 
     public override long Capacity => _inode.FileSize;
 
-    public bool HasInitializedFirstBlock()
-        => ResolveBlock(0, out _) != 0;
+    public long? GetInitializedFirstBlock()
+    {
+        var offset = ResolveBlock(0, out _);
+        return offset == 0 ? null : offset / _context.SuperBlock.BlockSize;
+    }
 
     // Legacy maps and external attribute pointers both reserve zero for absence.
     internal static bool IsValidBlock(SuperBlock sb, ulong block)

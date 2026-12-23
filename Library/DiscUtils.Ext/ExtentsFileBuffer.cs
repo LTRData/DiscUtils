@@ -53,8 +53,18 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
     public override long Capacity => _inode.FileSize;
 
-    public bool HasInitializedFirstBlock()
-        => EnumerateExtents(0, 1).Any(static extent => !extent.IsUnwritten);
+    public long? GetInitializedFirstBlock()
+    {
+        foreach (var extent in EnumerateExtents(0, 1))
+        {
+            if (!extent.IsUnwritten)
+            {
+                return (long)extent.FirstPhysicalBlock;
+            }
+        }
+
+        return null;
+    }
 
     private long GetBlockSize()
     {

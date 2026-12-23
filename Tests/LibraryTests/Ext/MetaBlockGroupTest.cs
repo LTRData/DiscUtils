@@ -57,6 +57,81 @@ public class MetaBlockGroupTest
     }
 
     [Theory]
+    [InlineData(32u, false)] // The second journal block alone reaches a prefix.
+    [InlineData(33u, true)] // Group one superblock.
+    [InlineData(34u, true)] // Second descriptor replica.
+    [InlineData(35u, false)]
+    [InlineData(65u, false)] // No backup in group two.
+    [InlineData(97u, true)] // Power of three.
+    [InlineData(993u, true)] // Nominal last replica in group 31.
+    [InlineData(1025u, true)] // Next primary.
+    [InlineData(1057u, true)]
+    [InlineData(1089u, false)] // Short metagroup does not move the final replica.
+    public void JournalStartUsesOnlyTheContainingGroupPrefix(uint block, bool reserved)
+    {
+        CheckJournal(Image(), block, reserved);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void JournalBackupMembershipIgnoresSparsePairOrder(bool reverse)
+    {
+        var image = Image(1, sparse2: true);
+        if (reverse)
+        {
+            Put(image, Block + 588, 1);
+            Put(image, Block + 592, 32);
+        }
+
+        image[Block + 206] = 1;
+        CheckJournal(image, 35, true); // Classic reserved GDT.
+        CheckJournal(image, 1025, true);
+        CheckJournal(image, 1026, true);
+        CheckJournal(image, 1027, false); // No reserved GDT after transition.
+    }
+
+    [Fact]
+    public void JournalPrefixUsesPhysicalBlocksWithinAllocationClusters()
+    {
+        var image = AllocationBitmapTest.Image(64, 0, false, 0, bigalloc: true);
+        image[Block + 96] |= 0x10;
+        CheckJournal(image, 1, true, bigalloc: true);
+        CheckJournal(image, 2, true, bigalloc: true);
+        CheckJournal(image, 3, false, bigalloc: true);
+        CheckJournal(image, 129, true, bigalloc: true);
+        CheckJournal(image, 130, false, bigalloc: true);
+        CheckJournal(image, 256, false, bigalloc: true);
+    }
+
+    private static void CheckJournal(byte[] image, uint block, bool reserved, bool bigalloc = false)
+    {
+        image[Block + 92] |= 4;
+        image[Block + 96] |= 0x40;
+        Put(image, Block + 224, 8);
+        var journal = bigalloc ? (8 * Block) + (7 * 128) : (4 * Block) + (7 * 256);
+        Put(image, journal, 0x8180);
+        Put(image, journal + 4, 2 * Block);
+        image[journal + 26] = 1;
+        Put(image, journal + 32, 0x80000);
+        Put(image, journal + 40, 0x0001f30a);
+        Put(image, journal + 44, 4);
+        Put(image, journal + 56, 2);
+        Put(image, journal + 60, block);
+        using var raw = new MemoryStream(image, writable: false);
+        if (reserved)
+        {
+            Assert.Equal("Invalid ext internal journal mapping in metadata prefix",
+                Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        }
+        else
+        {
+            using var fs = new ExtFileSystem(raw);
+            Assert.False(fs.CanWrite);
+        }
+    }
+
+    [Theory]
     [InlineData(3, 0u, 2)]
     [InlineData(4, 0u, 3)]
     [InlineData(5, 0u, 4)]

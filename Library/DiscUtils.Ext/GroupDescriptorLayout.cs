@@ -67,6 +67,15 @@ internal readonly struct GroupDescriptorLayout
     // The primary superblock is at byte 1024 even on 1 KiB bigalloc with first_data_block = 0.
     public long PhysicalStart(int group) => group == 0 ? 1024 / _sb.BlockSize : GroupStart(group);
 
+    // The mapping has already been range-checked. Only the containing group's
+    // fixed prefix is relevant, even when bitmap placement is flexible.
+    public bool IsInPhysicalPrefix(long block)
+    {
+        var group = checked((int)((block - _sb.FirstDataBlock) / _sb.BlocksPerGroup));
+        var offset = block - PhysicalStart(group);
+        return offset >= 0 && offset < PrefixLength(group, forSpaceAccounting: false);
+    }
+
     // Ordinary statfs charges reserved blocks at every superblock. Bigalloc
     // counts only clusters covering the super and GDT. Physical reservations
     // include the reserved blocks only before the layout transition.

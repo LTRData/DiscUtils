@@ -38,10 +38,10 @@ internal readonly struct LogicalFileRange
 internal interface IFileBuffer : IBuffer
 {
     /// <summary>
-    /// Check whether logical block zero of a nonempty file is mapped and initialized.
+    /// Return the physical block for logical block zero, or null for a hole or unwritten extent.
     /// Read only the required mapping metadata, never the block contents.
     /// </summary>
-    bool HasInitializedFirstBlock();
+    long? GetInitializedFirstBlock();
 
     /// <summary>
     /// Walk complete logical filesystem blocks from <paramref name="first"/> to EOF.

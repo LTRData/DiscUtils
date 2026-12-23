@@ -16,6 +16,97 @@ public class SuperBlockFeatureTest
     private const int Incompatible = SuperBlock + 0x60;
     private const int ReadOnlyCompatible = SuperBlock + 0x64;
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(255)]
+    public void FlexExponentRequiresAnActiveFeature(int exponent)
+    {
+        foreach (var checksummed in new[] { false, true })
+        {
+            var image = InodeChecksumTest.CreateImage(256, 32, false, 0, checksummed);
+            var header = image.AsSpan(SuperBlock, 1024);
+            header[372] = (byte)exponent;
+            if (checksummed)
+            {
+                SuperBlockChecksumTest.UpdateChecksum(header);
+            }
+
+            AssertFileReadable(image);
+            header[97] |= 2;
+            if (checksummed)
+            {
+                SuperBlockChecksumTest.UpdateChecksum(header);
+            }
+
+            if (exponent >= 32)
+            {
+                using var raw = new MemoryStream(image, writable: false);
+                Assert.Equal("Invalid ext flex group exponent", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+                Assert.Equal(SuperBlock + 1024, raw.Position);
+                header[372] = 4;
+                if (checksummed)
+                {
+                    SuperBlockChecksumTest.UpdateChecksum(header);
+                }
+            }
+
+            AssertFileReadable(image);
+        }
+    }
+
+    [Fact]
+    public void UnsupportedBitsPrecedeFlexValidationAfterChecksum()
+    {
+        const uint supported = 0xe7d6;
+        var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
+        var header = image.AsSpan(SuperBlock, 1024);
+        header[372] = 32;
+        using var raw = new MemoryStream(image, writable: false);
+        Assert.Equal("Invalid ext superblock checksum", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        for (var bit = 1u; bit != 0; bit <<= 1)
+        {
+            if ((bit & supported) != 0)
+            {
+                continue;
+            }
+
+            BinaryPrimitives.WriteUInt32LittleEndian(header[96..], 0x202u | bit);
+            SuperBlockChecksumTest.UpdateChecksum(header);
+            var error = Assert.Throws<IOException>(() => new ExtFileSystem(raw));
+            Assert.StartsWith("Incompatible ext features present: ", error.Message);
+            Assert.Equal(SuperBlock + 1024, raw.Position);
+        }
+    }
+
+    [Fact]
+    public void StoredStateAndOptionsDoNotOverrideReadOnlyAccess()
+    {
+        var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
+        var header = image.AsSpan(SuperBlock, 1024);
+        // Unknown compatible, read-only-compatible and default option bits,
+        // NEEDS_RECOVERY and the native panic-on-error policy.
+        header[95] |= 0x80;
+        header[103] |= 0x80;
+        header[259] |= 0x80;
+        header[96] |= 4;
+        header[60] = 3;
+        header.Slice(512, 64).Fill(0x61);
+        header[575] = 0;
+        foreach (var state in new byte[] { 0, 1, 2, 3, 5, 9, 0x22, 0x23 })
+        {
+            header[58] = state;
+            SuperBlockChecksumTest.UpdateChecksum(header);
+            AssertFileReadable(image);
+        }
+
+        "noblock_validity\0"u8.CopyTo(header[512..]);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        AssertFileReadable(image);
+    }
+
     [Fact]
     public void AllThreeFeatureWordsRetainTheirHighBits()
     {

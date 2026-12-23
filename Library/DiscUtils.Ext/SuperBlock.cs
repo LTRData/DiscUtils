@@ -122,6 +122,11 @@ internal class SuperBlock : IByteArraySerializable
     /// <summary>Check dynamic superblock fields after validating geometry and before reading any group.</summary>
     internal void ValidateStructure(ReadOnlySpan<byte> header)
     {
+        if ((IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0 && LogGroupsPerFlex >= 32)
+        {
+            throw new IOException("Invalid ext flex group exponent");
+        }
+
         if (HasEaInode && CreatorOS == 1)
         {
             throw new IOException("Invalid ext EA_INODE feature for Hurd");

@@ -225,9 +225,14 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
 
         // Require the first mapping as before, without loading or interpreting JBD2 data.
-        if (inode.GetContentBuffer(Context) is not IFileBuffer file || !file.HasInitializedFirstBlock())
+        if (inode.GetContentBuffer(Context) is not IFileBuffer file || file.GetInitializedFirstBlock() is not long firstBlock)
         {
             throw new IOException("Invalid ext internal journal mapping");
+        }
+
+        if (_layout.IsInPhysicalPrefix(firstBlock))
+        {
+            throw new IOException("Invalid ext internal journal mapping in metadata prefix");
         }
 
         // Like Linux with noload, use the complete internal journal inode, including any fast commit area.

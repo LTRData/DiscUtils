@@ -232,6 +232,92 @@ public class JournalTest
         Assert.Equal(0x11, valid.ReadByte());
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void JournalStartCannotUseDescriptorOrReservedBlock(bool extents, bool indexed)
+    {
+        var image = indexed ? IndexedImage() : extents ? ExtentImage() : Image();
+        var pointer = indexed ? Node + 20 : extents ? Map + 20 : Map;
+        Put16(image, Block + 206, 1);
+        RefreshHeader(image);
+        foreach (var block in new uint[] { 2, 3, 4 })
+        {
+            Put32(image, pointer, block);
+            if (indexed)
+            {
+                RefreshNode(image);
+            }
+            else
+            {
+                RefreshInode(image);
+            }
+
+            // Block 4 is outside the prefix. Its table claim is a separate consistency question.
+            if (block == 4)
+            {
+                Open(image, Node + Block);
+            }
+            else
+            {
+                Reject(image, "Invalid ext internal journal mapping in metadata prefix");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(1u, false)] // Low word alone would point into the primary descriptor table.
+    [InlineData(131072u, true)] // Only the high group has a backup.
+    [InlineData(131201u, true)]
+    [InlineData(131202u, false)]
+    public void JournalPrefixUsesFullPhysicalAddress(uint low, bool reserved)
+    {
+        const int groups = 32770;
+        const int size = 16384;
+        const int perGroup = 131072;
+        const long blocks = (long)groups * perGroup;
+        var header = SpaceAccountingTests.Header(4, blocks, perGroup, 128);
+        Put32(header, 92, 0x204);
+        Put32(header, 96, 0xc0);
+        Put32(header, 224, 8);
+        Put16(header, 254, 64);
+        Put32(header, 588, 2);
+        Put32(header, 592, groups - 1);
+        var descriptors = new byte[groups * 64];
+        for (var i = 0; i < groups; i++)
+        {
+            var table = ((long)i * perGroup) + 132;
+            Put32(descriptors, (i * 64) + 8, unchecked((uint)table));
+            Put32(descriptors, (i * 64) + 40, (uint)(table >> 32));
+        }
+
+        using var image = SpaceAccountingTests.CreateImage(header, descriptors, size, blocks);
+        var inode = new byte[128];
+        Put16(inode, 0, 0x8180);
+        Put32(inode, 4, size);
+        Put16(inode, 26, 1);
+        Put32(inode, 32, 0x80000);
+        Put16(inode, 40, 0xf30a);
+        Put16(inode, 42, 1);
+        Put16(inode, 44, 4);
+        Put16(inode, 56, 1);
+        Put16(inode, 58, 1);
+        Put32(inode, 60, low);
+        image.Position = (132 * size) + (7 * 128);
+        image.Write(inode, 0, inode.Length);
+        if (reserved)
+        {
+            Assert.Equal("Invalid ext internal journal mapping in metadata prefix",
+                Assert.Throws<IOException>(() => new ExtFileSystem(image)).Message);
+        }
+        else
+        {
+            using var fs = new ExtFileSystem(image);
+            Assert.Equal(blocks, fs.TotalClusters);
+        }
+    }
+
     private static byte[] Image()
     {
         var image = InodeChecksumTest.CreateImage(256, 32, explicitSeed: true, Seed);
