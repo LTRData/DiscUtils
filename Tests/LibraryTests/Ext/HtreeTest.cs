@@ -9,7 +9,7 @@ using DiscUtils.Ext;
 
 namespace LibraryTests.Ext;
 
-public class HtreeTest
+public partial class HtreeTest
 {
     private const int Block = 1024;
     private const int First = 8;

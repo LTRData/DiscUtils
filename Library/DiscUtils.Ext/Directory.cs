@@ -26,6 +26,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using DiscUtils.CoreCompat;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Vfs;
@@ -35,17 +36,27 @@ namespace DiscUtils.Ext;
 internal class Directory : File, IVfsDirectory<DirEntry, File>
 {
     public Directory(Context context, uint inodeNum, Inode inode)
-        : base(context, inodeNum, inode) { }
+        : base(context, inodeNum, inode)
+    {
+        casefold = (inode.Flags & InodeFlags.Casefold) != 0;
+    }
+
+    private readonly bool casefold;
+    private readonly bool linkTarget;
+    private Directory targetView;
+    private bool FoldAliases => casefold && (!raw || linkTarget);
+    private bool Strict => (Context.SuperBlock.EncodingFlags & 1) != 0;
 
     // The byte view uses reversible ordinal keys. It shares the inode and walker, never
     // display-name caches or the VFS namespace. Latin-1 maps each byte to its own code unit.
     private readonly bool raw;
     private Directory byteView;
 
-    private Directory(Directory source)
+    private Directory(Directory source, bool target = false)
         : this(source.Context, source.InodeNumber, source.Inode)
     {
         raw = true;
+        linkTarget = target;
     }
 
     private Directory ByteView => byteView ??= new Directory(this);
@@ -53,12 +64,53 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     internal IEnumerable<ExtDirectoryEntry> GetRawEntries()
         => ByteView.AllEntries.Values.Select(static entry => new ExtDirectoryEntry(entry.FileName, entry.Record.Inode));
 
-    internal DirEntry GetRawEntry(byte[] component)
-        => ByteView.Lookup(EncodingUtilities.GetLatin1Encoding().GetString(component), component);
+    internal DirEntry GetRawEntry(byte[] component, bool target = false)
+    {
+        // Stored targets compare bytes independently of both display
+        // recovery and exact raw lookup.
+        var view = casefold && target ? targetView ??= new Directory(this, true) : ByteView;
+
+        return view.Lookup(EncodingUtilities.GetLatin1Encoding().GetString(component), component);
+    }
+
+    // Only directories with folded aliases pay for the additional identity.
+    // Latin-1 is a reversible byte key. Invalid UTF-8 cannot collide with any
+    // valid folded output, even when the latter is empty.
+    private sealed class FoldedEntry(DirectoryRecord record, Func<uint, UnixFileType> type,
+        byte[] original, string key, bool valid, bool reversible) : DirEntry(record, type)
+    {
+        internal byte[] Original { get; } = original;
+        internal string Key { get; } = key;
+        internal bool Valid { get; } = valid;
+        internal bool Reversible { get; } = reversible;
+    }
+
+    private static string FoldKey(ReadOnlySpan<byte> bytes, out bool valid)
+    {
+        Span<byte> folded = stackalloc byte[Casefold.MaxFoldedLength];
+        return EncodingUtilities.GetLatin1Encoding().GetString(LookupBytes(bytes, folded, out valid));
+    }
+
+    private uint Hash(Htree tree, ReadOnlySpan<byte> bytes)
+        => casefold ? FoldHash(tree, bytes) : tree.Hash(bytes);
+
+    private static uint FoldHash(Htree tree, ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> folded = stackalloc byte[Casefold.MaxFoldedLength];
+        return tree.Hash(LookupBytes(bytes, folded, out _));
+    }
+
+    private static ReadOnlySpan<byte> LookupBytes(ReadOnlySpan<byte> bytes, Span<byte> folded, out bool valid)
+    {
+        valid = Casefold.TryFold(bytes, folded, out var length);
+        return valid ? folded[..length] : bytes;
+    }
 
     private sealed class Listing
     {
         internal readonly FastDictionary<DirEntry> Entries = new(StringComparer.Ordinal, static entry => entry.FileName);
+        internal Dictionary<string, FoldedEntry> Aliases;
+        internal HashSet<string> DisplayKeys;
         internal HashSet<string> BeforeBarrier;
         internal long BarrierBlock;
         internal long NextOffset;
@@ -79,7 +131,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     public IReadOnlyDictionary<string, DirEntry> AllEntries
         => (listing ??= Inode.ResidentData == null ? ReadEntries(null) : ReadInline(null)).Entries;
 
-    private Listing ReadInline(string lookup)
+    private Listing ReadInline(string lookup, string key = null)
     {
         var indexed = (Inode.Flags & InodeFlags.IndexedDirectory) != 0;
         if (indexed && lookup == null)
@@ -101,7 +153,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             {
                 // The inode has already passed integrity checks. An earlier name
                 // remains reachable, but never publish a partial listing or miss.
-                if (lookup != null && result.Entries.ContainsKey(lookup))
+                if (lookup != null && Find(result, lookup, key) != null)
                 {
                     return result;
                 }
@@ -133,12 +185,18 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         return result;
     }
 
-    private Listing ReadEntries(string lookup, bool linear = false)
+    private Listing ReadEntries(string lookup, bool linear = false, string key = null, Htree compatibility = null)
     {
         // Detach before extending. A failed read or partially decoded leaf must
         // never become visible to a later lookup or complete enumeration.
         var result = verifiedPrefix ?? new Listing();
         verifiedPrefix = null;
+        if (compatibility != null)
+        {
+            // The root has already been validated by the successful index probe.
+            result.NextOffset = Context.SuperBlock.BlockSize;
+        }
+
         var entries = result.Entries;
         var content = FileContent;
         var blockSize = BlockSize();
@@ -146,7 +204,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         try
         {
             var indexed = (Inode.Flags & InodeFlags.IndexedDirectory) != 0;
-            if (indexed && !linear && TryReadIndexed(result, blockData, blockSize))
+            if (indexed && !linear && compatibility == null && TryReadIndexed(result, blockData, blockSize))
             {
                 return result;
             }
@@ -161,8 +219,8 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             {
                 var pos = result.NextOffset;
                 var block = pos / blockSize;
-                var remaining = buffer.Span;
-                if (!indexed && run.State == LogicalBlockState.Unmapped)
+                ReadOnlySpan<byte> remaining = buffer.Span;
+                if ((!indexed || compatibility != null) && run.State == LogicalBlockState.Unmapped)
                 {
                     if (run.Count <= 0 || run.Count > (Inode.FileSize - pos) / blockSize)
                     {
@@ -182,7 +240,16 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 }
 
                 result.NextOffset = pos + blockSize;
-                if (VerifyLeaves)
+                if (compatibility != null)
+                {
+                    if (compatibility.IsCompatibilityNode(remaining, checked((uint)block)))
+                    {
+                        continue;
+                    }
+
+                    remaining = LeafRecords(remaining, checked((uint)block));
+                }
+                else if (VerifyLeaves)
                 {
                     if (block != 0 && IsFormerNode(remaining))
                     {
@@ -205,11 +272,11 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     remaining = remaining[..^12];
                 }
 
-                ReadRecords(result, remaining, pos, legacyIndex: indexed, fullLinearBlock: !indexed && !VerifyLeaves);
+                ReadRecords(result, remaining, pos, legacyIndex: indexed && compatibility == null && !casefold, fullLinearBlock: !indexed && !VerifyLeaves);
                 result.HasDataBlock = true;
 
                 // Finish the matching leaf so a malformed suffix or duplicate cannot be hidden.
-                if (lookup != null && entries.ContainsKey(lookup))
+                if (lookup != null && Find(result, lookup, key) != null)
                 {
                     return result;
                 }
@@ -256,9 +323,9 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private bool NeedsIdentityCheck(string name)
         => Context.Options.FileNameEncoding != Encoding.UTF8 || name.IndexOf('_') >= 0 || name.IndexOf('\ufffd') >= 0;
 
-    private DirEntry LookupIndexed(string name, byte[] bytes)
+    private DirEntry LookupIndexed(string name, byte[] bytes, string key)
     {
-        if (lastMatch?.FileName == name)
+        if (!casefold && lastMatch?.FileName == name)
         {
             return lastMatch;
         }
@@ -271,7 +338,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             listing ??= ReadEntries(null);
         }
 
-        if (listing?.RoutesVerified == true)
+        if (!casefold && listing?.RoutesVerified == true)
         {
             if (listing.Exceptions != null && listing.Exceptions.TryGetValue(name, out var exception))
             {
@@ -281,7 +348,21 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return listing.Entries.TryGetValue(name, out var known) ? known : null;
         }
 
-        if (ambiguous)
+        if (casefold)
+        {
+            if (ambiguous && listing.Entries.TryGetValue(name, out var exact))
+            {
+                var stored = (FoldedEntry)exact;
+                EnsureValid(stored);
+                bytes = stored.Original;
+            }
+
+            if (bytes == null)
+            {
+                return null;
+            }
+        }
+        else if (ambiguous)
         {
             // A legacy listing may have restarted on a decreasing boundary. Its names
             // are still subject to the original point probe, using the stored bytes.
@@ -314,12 +395,12 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 // A root format restart is independent of the key.
                 listing ??= ReadEntries(null, true);
                 listing.RoutesVerified = true;
-                return listing.Entries.TryGetValue(name, out var item) ? item : null;
+                return Find(listing, name, key);
             }
 
             var visited = new HashSet<uint>();
             var prefix = new Listing();
-            foreach (var slot in tree.Walk(FileContent, buffer, tree.Hash(bytes)))
+            foreach (var slot in tree.Walk(FileContent, buffer, Hash(tree, bytes)))
             {
                 if (!visited.Add(slot.Block))
                 {
@@ -328,24 +409,35 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
                 var data = ReadLeaf(buffer, size, slot.Block);
                 ReadRecords(prefix, data, (long)slot.Block * size);
-                if (prefix.Entries.TryGetValue(name, out var match))
+                if (Find(prefix, name, key) is { } match)
                 {
                     // Retain one positive result for repeated path components. The
                     // matching leaf and its entire candidate prefix are now valid.
-                    lastMatch = match;
+                    if (!casefold)
+                    {
+                        lastMatch = match;
+                    }
+
                     return match;
                 }
             }
 
             if (!tree.RequiresScan)
             {
-                return null;
+                // Older writers may have routed the same spelling with different
+                // Unicode data. Only an exhausted, clean probe permits this retry.
+                if (!casefold || (Context.SuperBlock.EncodingFlags & 2) != 0)
+                {
+                    return null;
+                }
+
+                return Find(ReadEntries(name, key: key, compatibility: tree), name, key);
             }
 
             // Only a structural restart authorizes a linear lookup. A restart during
             // enumeration alone must never authorize later point queries.
-            var fallback = legacy ??= listing ?? ReadEntries(null, true);
-            return fallback.Entries.TryGetValue(name, out var entry) ? entry : null;
+            var fallback = legacy ??= casefold ? ReadEntries(null, true) : listing ?? ReadEntries(null, true);
+            return Find(fallback, name, key);
         }
         finally
         {
@@ -519,6 +611,12 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     throw Duplicate(entry, offset);
                 }
 
+                if (casefold)
+                {
+                    // Visibility never proves a direct or compatibility lookup.
+                    continue;
+                }
+
                 var reachable = leaf.Accepts(slots, hash);
                 if (visible != reachable)
                 {
@@ -530,7 +628,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             leaf.Entries.Clear();
         }
 
-        result.RoutesVerified = true;
+        result.RoutesVerified = !casefold;
         return true;
     }
 
@@ -569,7 +667,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     var entry = ReadRecord(data, out var length);
                     if (entry != null)
                     {
-                        var hash = tree.Hash(data.Slice(8, data[6]));
+                        var hash = Hash(tree, data.Slice(8, data[6]));
                         (leaf.Entries ??= new()).Add((entry, offset, hash));
                         if (!leaf.MaximumHash.HasValue || hash > leaf.MaximumHash.Value)
                         {
@@ -613,9 +711,21 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return null;
         }
 
-        return record.Inode != 0 && record.Name is not "." and not ".."
-            ? new DirEntry(record, Context.ReadInodeType)
-            : null;
+        if (record.Inode == 0 || record.Name is "." or "..")
+        {
+            return null;
+        }
+
+        if (!FoldAliases)
+        {
+            return new DirEntry(record, Context.ReadInodeType);
+        }
+
+        var bytes = data.Slice(8, data[6]).ToArray();
+        var key = FoldKey(bytes, out var valid);
+        var reversible = raw || (valid && (!NeedsIdentityCheck(record.Name)
+            || bytes.AsSpan().SequenceEqual(Encode(record.Name))));
+        return new FoldedEntry(record, Context.ReadInodeType, bytes, key, valid, reversible);
     }
 
     private void ReadRecords(Listing result, ReadOnlySpan<byte> remaining, long recordOffset, bool legacyIndex = false, bool fullLinearBlock = false)
@@ -647,6 +757,11 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     private void Add(Listing result, DirEntry entry, long offset)
     {
+        if (entry is FoldedEntry folded)
+        {
+            AddIdentity(result, folded, offset);
+        }
+
         try
         {
             result.Entries.Add(entry);
@@ -657,6 +772,37 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 $"Duplicate ext directory name '{DiagnosticName(entry)}' in inode {InodeNumber} at offset {offset} " +
                 $"(inodes {previous.Record.Inode} and {entry.Record.Inode})", ex);
         }
+    }
+
+    private void AddIdentity(Listing result, FoldedEntry entry, long offset)
+    {
+        result.Aliases ??= new Dictionary<string, FoldedEntry>(StringComparer.Ordinal);
+        if (result.Aliases.ContainsKey(entry.Key))
+        {
+            throw Duplicate(entry, offset);
+        }
+
+        // A lossy display is exact-only. Its spelling must not also resolve
+        // through a different reversible alias, regardless of record order.
+        if (entry.Reversible)
+        {
+            if (result.DisplayKeys?.Contains(entry.Key) == true)
+            {
+                throw Duplicate(entry, offset);
+            }
+        }
+        else if (Encode(entry.FileName) is { } display)
+        {
+            var key = FoldKey(display, out _);
+            if (result.Aliases.TryGetValue(key, out var other) && other.Reversible)
+            {
+                throw Duplicate(entry, offset);
+            }
+
+            (result.DisplayKeys ??= new HashSet<string>(StringComparer.Ordinal)).Add(key);
+        }
+
+        result.Aliases.Add(entry.Key, entry);
     }
 
     private void ValidateLeaf(ReadOnlySpan<byte> data, long block)
@@ -705,31 +851,50 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     private DirEntry Lookup(string name, byte[] bytes)
     {
+        string key = null;
+        if (casefold && (!raw || linkTarget || Strict))
+        {
+            bytes ??= Encode(name);
+            if (bytes != null)
+            {
+                key = FoldKey(bytes, out var valid);
+                if (!valid && Strict)
+                {
+                    if (linkTarget)
+                    {
+                        throw new IOException("Invalid UTF-8 in ext symbolic link target");
+                    }
+
+                    throw new ArgumentException("Invalid UTF-8 in strict ext directory", nameof(bytes));
+                }
+            }
+        }
+
         // A complete inline listing uses the ordinary cached lookup below.
         // Conflicting index flags and damaged prefixes never publish a listing.
         if (listing == null && Inode.ResidentData != null)
         {
-            return ReadInline(name).Entries.TryGetValue(name, out var found) ? found : null;
+            return Find(ReadInline(name, key), name, key);
         }
 
         if ((Inode.Flags & InodeFlags.IndexedDirectory) != 0
             && (Context.SuperBlock.CompatibleFeatures & CompatibleFeatures.DirectoryIndex) != 0)
         {
-            return LookupIndexed(name, bytes);
+            return LookupIndexed(name, bytes, key);
         }
 
-        CheckLookup(name);
         if (listing != null || !VerifyLeaves)
         {
-            return AllEntries.TryGetValue(name, out var entry) ? entry : null;
+            listing ??= ReadEntries(null);
+            return CheckLookup(listing, name, key);
         }
 
-        if (verifiedPrefix != null && verifiedPrefix.Entries.TryGetValue(name, out var cached))
+        if (verifiedPrefix != null && CheckLookup(verifiedPrefix, name, key) is { } cached)
         {
             return cached;
         }
 
-        var result = ReadEntries(name);
+        var result = ReadEntries(name, key: key);
         if (result.NextOffset == Inode.FileSize)
         {
             listing = result;
@@ -739,17 +904,66 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             verifiedPrefix = result;
         }
 
-        return result.Entries.TryGetValue(name, out var match) ? match : null;
+        return Find(result, name, key);
     }
 
     // Recursive searches already have the entry, but descent still requires a reachable name.
-    private void CheckLookup(string name)
+    private DirEntry CheckLookup(Listing known, string name, string key)
     {
-        var known = listing ?? verifiedPrefix;
-        if (known?.BeforeBarrier != null && !known.BeforeBarrier.Contains(name))
+        var entry = Find(known, name, key);
+        if (known.BeforeBarrier != null && (entry == null || !known.BeforeBarrier.Contains(entry.FileName)))
         {
             throw BarrierError(known.BarrierBlock);
         }
+
+        return entry;
+    }
+
+    // Only round-trippable input can supply a folded alias. A lossy display
+    // may still identify an exact stored spelling, even beyond 255 UTF-8 bytes.
+    private byte[] Encode(string name)
+    {
+        var encoding = Context.Options.FileNameEncoding;
+        try
+        {
+            if ((encoding == Encoding.UTF8 && name.Length > 255) || encoding.GetByteCount(name) > 255)
+            {
+                return null;
+            }
+
+            var bytes = encoding.GetBytes(name);
+            return encoding.GetString(bytes) == name ? bytes : null;
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private void EnsureValid(FoldedEntry entry)
+    {
+        if (!entry.Valid && Strict)
+        {
+            throw new IOException("Invalid stored UTF-8 in strict ext directory");
+        }
+    }
+
+    private DirEntry Find(Listing result, string name, string key)
+    {
+        result.Entries.TryGetValue(name, out var exact);
+        if (result.Aliases == null)
+        {
+            return exact;
+        }
+
+        if (exact is FoldedEntry stored)
+        {
+            EnsureValid(stored);
+            return stored;
+        }
+
+        return key != null && result.Aliases.TryGetValue(key, out var candidate) && candidate.Reversible
+            ? candidate : null;
     }
 
     public DirEntry CreateNewFile(string name)

@@ -526,8 +526,9 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private (DirEntry TargetEntry, string TargetPath) Lookup(
         string path, LookupPolicy policy, byte[][] rawPath = null)
     {
-        // Each lookup stays in one namespace, including all target expansions.
-        var pending = new Stack<(string Name, byte[] Bytes)>();
+        // A stored target uses its parent namespace. Caller-supplied raw suffixes
+        // remain literal even after a nested or absolute target expansion.
+        var pending = new Stack<(string Name, byte[] Bytes, bool Target)>();
         var parents = new Stack<DirEntry>();
         var ancestors = new HashSet<uint> { RootDirectory.InodeNumber };
         var linksLeft = 40; // Linux MAXSYMLINKS per lookup
@@ -542,7 +543,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             // A trailing separator makes the preceding component intermediate.
             if (policy == LookupPolicy.NoFollow && path.Length != 0 && path[^1] is '/' or '\\')
             {
-                pending.Push((".", null));
+                pending.Push((".", null, false));
             }
 
             PushComponents(path);
@@ -551,13 +552,13 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         {
             for (var i = rawPath.Length - 1; i >= 0; i--)
             {
-                pending.Push((null, rawPath[i]));
+                pending.Push((null, rawPath[i], false));
             }
         }
 
         while (pending.Count != 0)
         {
-            var (name, bytes) = pending.Pop();
+            var (name, bytes, targetComponent) = pending.Pop();
             if (name == "." || (bytes != null && bytes.AsSpan().SequenceEqual("."u8)))
             {
                 continue;
@@ -579,7 +580,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
                 throw new IOException("Invalid ext symbolic link component length");
             }
 
-            var entry = bytes == null ? directory.GetEntryByName(name) : directory.GetRawEntry(bytes);
+            var entry = bytes == null ? directory.GetEntryByName(name) : directory.GetRawEntry(bytes, targetComponent);
             if (entry == null)
             {
                 if (policy == LookupPolicy.NoFollow)
@@ -614,7 +615,9 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
                     throw new IOException("Invalid ext symbolic link");
                 }
 
-                var absolute = bytes == null ? PushComponents(link.TargetPath) : PushRawComponents(link.ReadRawLink());
+                var absolute = bytes == null && (Context.SuperBlock.IncompatibleFeatures & IncompatibleFeatures.Casefold) == 0
+                    ? PushComponents(link.TargetPath)
+                    : PushRawComponents(link.ReadRawLink());
                 if (absolute)
                 {
                     parents.Clear();
@@ -664,7 +667,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             var parts = value.Split(Utilities.PathSeparators, StringSplitOptions.RemoveEmptyEntries);
             for (var i = parts.Length - 1; i >= 0; i--)
             {
-                pending.Push((parts[i], null));
+                pending.Push((parts[i], null, false));
             }
 
             return value.Length != 0 && value[0] is '/' or '\\';
@@ -680,7 +683,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
                 {
                     if (end > i + 1)
                     {
-                        pending.Push((null, target.AsSpan(i + 1, end - i - 1).ToArray()));
+                        pending.Push((null, target.AsSpan(i + 1, end - i - 1).ToArray(), true));
                     }
 
                     end = i;

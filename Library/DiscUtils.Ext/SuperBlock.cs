@@ -62,6 +62,8 @@ internal class SuperBlock : IByteArraySerializable
     public uint FirstInode;
     public uint FirstMetablockBlockGroup;
     public uint Flags;
+
+    internal ushort EncodingFlags { get; private set; }
     public uint ClustersPerGroup;
     public uint FreeBlocksCount;
     public uint FreeBlocksCountHigh;
@@ -122,6 +124,16 @@ internal class SuperBlock : IByteArraySerializable
     /// <summary>Check dynamic superblock fields after validating geometry and before reading any group.</summary>
     internal void ValidateStructure(ReadOnlySpan<byte> header)
     {
+        if ((IncompatibleFeatures & IncompatibleFeatures.Casefold) != 0)
+        {
+            if (EndianUtilities.ToUInt16LittleEndian(header[0x27c..]) != 1)
+            {
+                throw new IOException("Invalid ext casefold encoding");
+            }
+
+            EncodingFlags = EndianUtilities.ToUInt16LittleEndian(header[0x27e..]);
+        }
+
         if ((IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0 && LogGroupsPerFlex >= 32)
         {
             throw new IOException("Invalid ext flex group exponent");

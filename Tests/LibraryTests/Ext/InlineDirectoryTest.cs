@@ -31,7 +31,7 @@ public class InlineDirectoryTest
 
     // file and alias name the same directory. Its two regions are separated by
     // the inode fields and attribute table. Neither slack nor padding is data.
-    private static byte[] Image(int tail = 12, bool feature = true, bool checksum = true, bool index = false)
+    internal static byte[] Image(int tail = 12, bool feature = true, bool checksum = true, bool index = false)
     {
         var image = InodeChecksumTest.CreateImage(256, 32, checksum, Seed, checksum);
         var header = image.AsSpan(Block, Block);

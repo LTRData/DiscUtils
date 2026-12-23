@@ -17,6 +17,7 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
     }
 
     private Slot[] root;
+    private HashSet<uint> probeNodes;
     private byte depth;
     private int version;
 
@@ -42,6 +43,11 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
     internal IEnumerable<Slot> Walk(IBuffer content, byte[] buffer, uint? key)
     {
         var nodes = new HashSet<uint>();
+        if (key.HasValue)
+        {
+            probeNodes = nodes;
+        }
+
         var repeated = new HashSet<uint>();
         var leaves = IsDeep ? new HashSet<uint>() : null;
         var path = new uint[depth + 1];
@@ -230,7 +236,34 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
         var block = index.Block;
         var size = (int)superBlock.BlockSize;
         content.ReadExactly((long)block * size, buffer, 0, size);
-        var data = buffer.AsSpan(0, size);
+        return ParseIndex(buffer.AsSpan(0, size), index, lookup);
+    }
+
+    // A physical compatibility scan encounters index blocks outside the probe.
+    // Validate their local structure without following unrelated child pointers.
+    internal bool IsCompatibilityNode(ReadOnlySpan<byte> data, uint block)
+    {
+        // The probe knows every node at depth one. At depth two, children of
+        // unvisited parents are unknown. A single unused record can fill a
+        // checksum-free leaf, so its header alone cannot establish a node.
+        if (!probeNodes.Contains(block)
+            && (!IsNode(data) || (!superBlock.HasMetadataChecksum
+                && (!IsDeep || BufferUtilities.IsAllZeros(data[8..])))))
+        {
+            return false;
+        }
+
+        if (ParseIndex(data, new Slot(0, block), true).Length == 0)
+        {
+            throw Invalid(block, "interior record");
+        }
+
+        return true;
+    }
+
+    private Slot[] ParseIndex(ReadOnlySpan<byte> data, Slot index, bool lookup)
+    {
+        var block = index.Block;
         var checksum = superBlock.HasMetadataChecksum;
         var offset = 8;
         var shortened = false;
