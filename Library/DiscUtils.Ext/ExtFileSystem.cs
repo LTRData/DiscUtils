@@ -32,6 +32,14 @@ namespace DiscUtils.Ext;
 /// Read-only access to ext file system.
 /// </summary>
 /// <remarks>
+/// On unencrypted ext4 CASEFOLD volumes, ordinary pathname lookup uses Unicode 12.1
+/// case folding and canonical decomposition only in directories marked for folding.
+/// Enumeration preserves displayed spelling. Search patterns match that spelling
+/// case-sensitively. Raw path components always require exact stored bytes.
+/// Strict folded directories reject malformed UTF-8 components even when raw
+/// enumeration can return their bytes. Stored symbolic link targets use each
+/// target directory's matching rules, including when traversed by a raw API.
+/// <para/>
 /// The reader exposes the stored filesystem without loading or replaying the journal.
 /// Pending recovery can leave this view stale or inconsistent. Opening checks the internal
 /// journal inode and its first mapping, but does not require readable or valid journal contents.
@@ -140,9 +148,10 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
     /// <returns>A repeatable listing in directory order, excluding dot and dot-dot.</returns>
     /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
-    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// Matching requires the original bytes even in folded directories. Do not use these names directly as host paths.</remarks>
     /// <exception cref="ArgumentNullException">The list is null.</exception>
-    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot, contains NUL or slash,
+    /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">The directory or an ancestor is missing or is not a directory.</exception>
     /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
     /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
@@ -153,9 +162,10 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
     /// <returns>A detached metadata snapshot.</returns>
     /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
-    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.</remarks>
+    /// Matching requires the original bytes even in folded directories. Do not use these names directly as host paths.</remarks>
     /// <exception cref="ArgumentNullException">The list is null.</exception>
-    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot, contains NUL or slash,
+    /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
@@ -285,12 +295,13 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <param name="components">Root-relative byte components in order. An empty list denotes the root.</param>
     /// <returns>An independent stream. Dispose it before disposing the filesystem.</returns>
     /// <remarks>Each component is a literal name of 1–255 bytes. Backslash and wildcards are ordinary bytes.
-    /// No decoding, normalization or host path parsing is performed. Do not use these names directly as host paths.
+    /// Matching requires the original bytes even in folded directories. Do not use these names directly as host paths.
     /// For fs-verity files open validates descriptor layout. Reads verify requested units against the
     /// stored root and may copy a verified prefix before throwing <see cref="IOException"/>.
     /// This does not verify signatures or establish authenticity.</remarks>
     /// <exception cref="ArgumentNullException">The list is null.</exception>
-    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot, contains NUL or slash,
+    /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="UnauthorizedAccessException">The path denotes a directory.</exception>
@@ -318,7 +329,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <remarks>Follows up to 40 intermediate symbolic links, interpreting only slash as a separator in targets.
     /// A dangling final link does not require an accessible referent.</remarks>
     /// <exception cref="ArgumentNullException">The component list is null.</exception>
-    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot, contains NUL or slash,
+    /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="IOException">Required metadata is invalid or unreadable, or a traversal limit was exceeded.</exception>
@@ -343,7 +355,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <remarks>Follows up to 40 intermediate symbolic links, interpreting only slash as a separator in targets.
     /// Treat the target as untrusted data. Do not resolve it on the host.</remarks>
     /// <exception cref="ArgumentNullException">The component list is null.</exception>
-    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot or contains NUL or slash.</exception>
+    /// <exception cref="ArgumentException">A component is null, empty, longer than 255 bytes, dot, dot-dot, contains NUL or slash,
+    /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="IOException">The entry is not a symbolic link, the target is invalid, or required data is unreadable.</exception>

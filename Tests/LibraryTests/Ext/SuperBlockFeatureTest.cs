@@ -60,7 +60,7 @@ public class SuperBlockFeatureTest
     [Fact]
     public void UnsupportedBitsPrecedeFlexValidationAfterChecksum()
     {
-        const uint supported = 0xe7d6;
+        const uint supported = 0x2e7d6;
         var image = InodeChecksumTest.CreateImage(256, 32, false, 0);
         var header = image.AsSpan(SuperBlock, 1024);
         header[372] = 32;
@@ -79,6 +79,96 @@ public class SuperBlockFeatureTest
             Assert.StartsWith("Incompatible ext features present: ", error.Message);
             Assert.Equal(SuperBlock + 1024, raw.Position);
         }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(256)]
+    [InlineData(65535)]
+    public void CasefoldEncodingRequiresAnActiveFeatureAndValidChecksum(int encoding)
+    {
+        var image = LoadImage();
+        var header = image.AsSpan(SuperBlock, 1024);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[0x27c..], (ushort)encoding);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        using var raw = new MemoryStream(image, writable: false);
+        using (var ordinary = new ExtFileSystem(raw))
+        {
+            Assert.True(ordinary.FileExists("bar/blah.txt"));
+        }
+
+        header[98] |= 2;
+        Assert.Equal("Invalid ext superblock checksum", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        SuperBlockChecksumTest.UpdateChecksum(header);
+        var error = Assert.Throws<IOException>(() => new ExtFileSystem(raw));
+        Assert.Equal("Invalid ext casefold encoding", error.Message);
+        Assert.Equal(SuperBlock + 1024, raw.Position);
+        using var reopened = new MemoryStream(image, writable: false);
+        var info = Detect(reopened);
+        Assert.Equal(error.Message, Assert.Throws<IOException>(() => info.Open(reopened)).Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(0x8000)]
+    public void CasefoldAdmissionPreservesRawNamesAndListingFilters(int flags)
+    {
+        byte[] malformed = [65, 128];
+        var image = RawNameTest.Image("Straße"u8.ToArray(), malformed);
+        var header = image.AsSpan(SuperBlock, 1024);
+        header[98] |= 2;
+        header[0x27c] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(header[0x27e..], (ushort)flags);
+        image[(4 * SuperBlock) + 128 + 35] |= 0x40; // Root inode's CASEFOLD flag.
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("STRASSE"));
+        Assert.Equal(11, fs.GetUnixFileInfo("strasse").Inode);
+        Assert.Empty(fs.GetFiles("", "STRASSE"));
+        Assert.Empty(fs.GetFiles("", "STR*"));
+        Assert.Equal("Straße", Path.GetFileName(Assert.Single(fs.GetFiles("", "Str*"))));
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo(["STRASSE"u8.ToArray()]));
+        Assert.Equal(11, fs.GetRawFileInfo(["Straße"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Equal(malformed, fs.GetRawDirectoryEntries([]).Last().GetNameBytes());
+        if ((flags & 1) != 0)
+        {
+            Assert.Throws<ArgumentException>(() => fs.GetRawFileInfo([malformed]));
+            Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("A\ufffd"));
+        }
+        else
+        {
+            Assert.Equal(12, fs.GetRawFileInfo([malformed]).UnixInfo.Inode);
+        }
+
+        using var reopened = new MemoryStream(image, writable: false);
+        using var detected = Detect(reopened).Open(reopened);
+        Assert.False(detected.CanWrite);
+        Assert.Equal(new byte[] { 11, 0xff }, detected.ReadAllBytes("STRASSE"));
+        Assert.Equal(original, image);
+    }
+
+    [Fact]
+    public void CasefoldIsLocalToTheMarkedInlineDirectory()
+    {
+        var image = InlineDirectoryTest.Image();
+        image[SuperBlock + 0x27c] = 1;
+        SetBits(image, Incompatible, 0x20000);
+        var inode = image.AsSpan((4 * SuperBlock) + (10 * 256), 256);
+        inode[35] |= 0x40;
+        InodeChecksumTest.UpdateChecksum(inode, 11, 0x12345678);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.DirectoryExists("FILE"));
+        Assert.Equal(12, fs.GetUnixFileInfo("file/C").Inode);
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("alias/A"));
+        Assert.Throws<FileNotFoundException>(() => fs.GetRawFileInfo(["alias"u8.ToArray(), "A"u8.ToArray()]));
+        Assert.Equal(new[] { "a", "b", "c" }, fs.GetFileSystemEntries("alias").Select(Path.GetFileName));
     }
 
     [Fact]
@@ -136,10 +226,9 @@ public class SuperBlockFeatureTest
 
     [Theory]
     [InlineData(0x00018000u, "Encrypt")]
-    [InlineData(0x00028000u, "Casefold")]
     [InlineData(0x00010000u, "Encrypt")]
-    [InlineData(0x00020000u, "Casefold")]
-    [InlineData(0x00030000u, "Encrypt, Casefold")]
+    [InlineData(0x00030000u, "Encrypt")]
+    [InlineData(0x80020000u, "2147483648")]
     [InlineData(0x80000000u, "2147483648")]
     [InlineData(0xC0000001u, "3221225473")] // Unknown high bits and unsupported compression
     [InlineData(0x00000001u, "Compression")]
