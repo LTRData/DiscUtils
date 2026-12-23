@@ -22,6 +22,10 @@
 
 using System;
 using System.Collections.Immutable;
+#if NET8_0_OR_GREATER
+using System.Numerics;
+using System.Runtime.InteropServices;
+#endif
 
 namespace DiscUtils.Internal;
 
@@ -62,7 +66,28 @@ internal sealed class Crc32LittleEndian : Crc32
     /// The returned state can be passed directly to another call for incremental checksums.
     /// </summary>
     internal static uint ComputeRaw(Crc32Algorithm algorithm, uint initial, ReadOnlySpan<byte> buffer)
-        => Process(Tables[(int)algorithm], initial, buffer);
+    {
+#if NET8_0_OR_GREATER
+        // CRC32C consumes the least significant byte first. Use native words
+        // only on little-endian hosts, retaining the byte table elsewhere.
+        if (algorithm == Crc32Algorithm.Castagnoli && BitConverter.IsLittleEndian)
+        {
+            var words = MemoryMarshal.Cast<byte, ulong>(buffer);
+            foreach (var word in words)
+            {
+                initial = BitOperations.Crc32C(initial, word);
+            }
+
+            foreach (var value in buffer[(words.Length * sizeof(ulong))..])
+            {
+                initial = BitOperations.Crc32C(initial, value);
+            }
+
+            return initial;
+        }
+#endif
+        return Process(Tables[(int)algorithm], initial, buffer);
+    }
 
     public override void Process(ReadOnlySpan<byte> buffer)
     {

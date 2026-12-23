@@ -47,6 +47,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         | IncompatibleFeatures.SixtyFourBit
         | IncompatibleFeatures.EaInode
         | IncompatibleFeatures.ChecksumSeed
+        | IncompatibleFeatures.LargeDirectory
         | IncompatibleFeatures.InlineData;
 
     private readonly List<BlockGroup> _blockGroups = [];

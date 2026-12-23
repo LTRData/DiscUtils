@@ -356,7 +356,11 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private ReadOnlySpan<byte> ReadLeaf(byte[] buffer, int size, uint block)
     {
         FileContent.ReadExactly((long)block * size, buffer, 0, size);
-        var leaf = buffer.AsSpan(0, size);
+        return LeafRecords(buffer.AsSpan(0, size), block);
+    }
+
+    private ReadOnlySpan<byte> LeafRecords(ReadOnlySpan<byte> leaf, uint block)
+    {
         if (Context.SuperBlock.HasMetadataChecksum)
         {
             ValidateLeaf(leaf, block);
@@ -375,21 +379,22 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     /// Keep a leaf's slot positions for repeated references. On ordered keys a slot
     /// accepts majors from its masked lower bound up to the next unmasked boundary.
     /// </summary>
-    private sealed class Leaf
+    private sealed class Leaf(int firstPosition)
     {
-        internal readonly List<int> Positions = new();
-        internal readonly List<(DirEntry Entry, long Offset, uint Hash)> Entries = new();
+        internal int FirstPosition { get; } = firstPosition;
+        internal List<int> OtherPositions;
+        internal List<(DirEntry Entry, long Offset, uint Hash)> Entries;
         internal uint? MaximumHash;
         internal uint Floor;
 
         internal bool Accepts(List<Htree.Slot> slots, uint hash)
         {
             var low = 0;
-            var high = Positions.Count - 1;
+            var high = OtherPositions?.Count ?? 0;
             while (low <= high)
             {
-                var mid = (low + high) / 2;
-                var pos = Positions[mid];
+                var mid = low + ((high - low) / 2);
+                var pos = mid == 0 ? FirstPosition : OtherPositions[mid - 1];
                 if ((slots[pos].Hash & ~1u) > hash)
                 {
                     high = mid - 1;
@@ -422,7 +427,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         }
 
         var slots = new List<Htree.Slot>();
-        var leaves = new SortedDictionary<uint, Leaf>();
+        var leaves = new Dictionary<uint, Leaf>();
         foreach (var slot in tree.Walk(FileContent, buffer, null))
         {
             if (slots.Count != 0 && slot.Hash < slots[^1].Hash)
@@ -435,13 +440,20 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 return false;
             }
 
-            if (!leaves.TryGetValue(slot.Block, out var leaf))
+            if (slots.Count == int.MaxValue)
             {
-                leaf = new Leaf();
-                leaves.Add(slot.Block, leaf);
+                throw new IOException($"Too many ext directory index slots in inode {InodeNumber}");
             }
 
-            leaf.Positions.Add(slots.Count);
+            if (!leaves.TryGetValue(slot.Block, out var leaf))
+            {
+                leaves.Add(slot.Block, new Leaf(slots.Count));
+            }
+            else
+            {
+                (leaf.OtherPositions ??= new()).Add(slots.Count);
+            }
+
             slots.Add(slot);
         }
 
@@ -452,28 +464,9 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
         // Keep physical I/O in logical file order. Reading a large fragmented directory
         // in hash order repeatedly evicts the backing disk's cached blocks.
-        foreach (var pair in leaves)
-        {
-            var data = ReadLeaf(buffer, size, pair.Key);
-            var offset = (long)pair.Key * size;
-            var leaf = pair.Value;
-            while (!data.IsEmpty)
-            {
-                var entry = ReadRecord(data, out var length);
-                if (entry != null)
-                {
-                    var hash = tree.Hash(data.Slice(8, data[6]));
-                    leaf.Entries.Add((entry, offset, hash));
-                    if (!leaf.MaximumHash.HasValue || hash > leaf.MaximumHash.Value)
-                    {
-                        leaf.MaximumHash = hash;
-                    }
-                }
-
-                offset += length;
-                data = data[length..];
-            }
-        }
+        var blocks = leaves.Keys.ToArray();
+        Array.Sort(blocks);
+        ReadIndexedLeaves(tree, leaves, blocks, buffer, size);
 
         // The first batch includes the dot records. An odd boundary continues the
         // batch, and an empty batch advances without raising its lower bound.
@@ -490,7 +483,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
             var leaf = leaves[slot.Block];
             // Floors are monotone. The first occurrence admits every visible name.
-            if (leaf.Positions[0] == i)
+            if (leaf.FirstPosition == i)
             {
                 leaf.Floor = floor;
             }
@@ -501,8 +494,14 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         // Preserve logical record order. Only store differences between listing and
         // lookup, including names omitted by a batch but reachable by a point query.
         var hidden = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var leaf in leaves.Values)
+        foreach (var block in blocks)
         {
+            var leaf = leaves[block];
+            if (leaf.Entries == null)
+            {
+                continue;
+            }
+
             foreach (var (entry, offset, hash) in leaf.Entries)
             {
                 var visible = hash >= leaf.Floor;
@@ -533,6 +532,63 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
         result.RoutesVerified = true;
         return true;
+    }
+
+    private void ReadIndexedLeaves(Htree tree, Dictionary<uint, Leaf> leaves, uint[] blocks, byte[] buffer, int size)
+    {
+        // Deep indexes can reference hundreds of thousands of adjacent leaves.
+        // Map each contiguous batch once, never crossing an unreferenced block.
+        var capacity = tree.IsDeep ? (128 * 1024) / size : 1;
+        var batch = capacity == 1 ? buffer : ArrayPool<byte>.Shared.Rent(capacity * size);
+        try
+        {
+            var remaining = 0;
+            var start = 0;
+            for (var i = 0; i < blocks.Length; i++)
+            {
+                var block = blocks[i];
+                var offset = (long)block * size;
+                if (remaining == 0)
+                {
+                    remaining = 1;
+                    while (remaining < capacity && remaining < blocks.Length - i && blocks[i + remaining] == block + remaining)
+                    {
+                        remaining++;
+                    }
+
+                    FileContent.ReadExactly(offset, batch, 0, remaining * size);
+                    start = 0;
+                }
+
+                var data = LeafRecords(batch.AsSpan(start, size), block);
+                start += size;
+                remaining--;
+                var leaf = leaves[block];
+                while (!data.IsEmpty)
+                {
+                    var entry = ReadRecord(data, out var length);
+                    if (entry != null)
+                    {
+                        var hash = tree.Hash(data.Slice(8, data[6]));
+                        (leaf.Entries ??= new()).Add((entry, offset, hash));
+                        if (!leaf.MaximumHash.HasValue || hash > leaf.MaximumHash.Value)
+                        {
+                            leaf.MaximumHash = hash;
+                        }
+                    }
+
+                    offset += length;
+                    data = data[length..];
+                }
+            }
+        }
+        finally
+        {
+            if (batch != buffer)
+            {
+                ArrayPool<byte>.Shared.Return(batch);
+            }
+        }
     }
 
     private DirEntry ReadRecord(ReadOnlySpan<byte> data, out int length, bool fullLinearBlock = false)

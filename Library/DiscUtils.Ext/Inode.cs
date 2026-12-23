@@ -248,8 +248,8 @@ internal struct Inode
 
         FileSize = EndianUtilities.ToUInt32LittleEndian(buffer[4..]);
 
-        // LARGE_DIR is unsupported. Only regular files use the high word on admitted volumes.
-        if (FileType == UnixFileType.Regular)
+        // With LARGEDIR Linux interprets i_size_high for all inode types.
+        if (superBlock.HasLargeDirectory || FileType == UnixFileType.Regular)
         {
             FileSize |= (long)EndianUtilities.ToUInt32LittleEndian(buffer[108..]) << 32;
         }

@@ -206,6 +206,8 @@ internal class SuperBlock : IByteArraySerializable
     // The low inode checksum occupies Linux-specific OS-dependent fields.
     public bool HasEaInode => (IncompatibleFeatures & IncompatibleFeatures.EaInode) != 0;
 
+    public bool HasLargeDirectory => (IncompatibleFeatures & IncompatibleFeatures.LargeDirectory) != 0;
+
     public bool HasInlineData => (IncompatibleFeatures & IncompatibleFeatures.InlineData) != 0;
 
     internal bool IsAttributeInodeNumber(uint number)

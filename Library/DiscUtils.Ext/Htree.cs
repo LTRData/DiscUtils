@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 
@@ -16,8 +17,10 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
     }
 
     private Slot[] root;
-    private bool interior;
+    private byte depth;
     private int version;
+
+    internal bool IsDeep => depth == 2;
 
     // Only explicit legacy format conditions can request a restart. A miss never sets this.
     internal bool RequiresScan { get; private set; }
@@ -30,89 +33,172 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
         root = ReadIndex(content, buffer, default, lookup);
         if (!RequiresScan)
         {
-            interior = buffer[30] == 1;
+            depth = buffer[30];
             version = buffer[28] + ((superBlock.Flags & 2) != 0 ? 3 : 0);
         }
     }
 
-    /// <summary>
-    /// A null key walks the whole index. Each loop advances by slot, including over repeated
-    /// leaves. LARGEDIR is unsupported, so only one interior level is possible.
-    /// </summary>
+    /// <summary>Walk the entire index or just the probe path and its collision chain.</summary>
     internal IEnumerable<Slot> Walk(IBuffer content, byte[] buffer, uint? key)
     {
         var nodes = new HashSet<uint>();
         var repeated = new HashSet<uint>();
-        if (interior)
+        var leaves = IsDeep ? new HashSet<uint>() : null;
+        var path = new uint[depth + 1];
+        var tail = superBlock.HasMetadataChecksum ? 8 : 0;
+        var available = (long)superBlock.BlockSize - tail;
+        // Allow the full legacy fanout even for small directories with repeated slots.
+        var budget = Math.Max(blockCount, ((available - 32) / 8) * ((available - 8) / 8));
+        var finished = false;
+        // The lowest nodes in a deep tree are often scattered across the whole
+        // directory. During complete checksummed enumeration only, fetch them
+        // in file order in bounded batches, then visit their slots in hash order.
+        var batchSize = (16 * 1024 * 1024) / (int)superBlock.BlockSize;
+        var pending = IsDeep && !key.HasValue && superBlock.HasMetadataChecksum
+            ? new List<(Slot Index, uint Parent, uint? Upper)>()
+            : null;
+        foreach (var slot in Visit(root, 0, null, key.HasValue))
         {
-            foreach (var slot in root)
+            yield return slot;
+        }
+
+        if (pending?.Count > 0)
+        {
+            foreach (var slot in ReadBatch())
             {
-                if (!nodes.Add(slot.Block))
-                {
-                    repeated.Add(slot.Block);
-                }
+                yield return slot;
             }
         }
 
-        var first = key.HasValue ? Select(root, key.Value) : 0;
-        for (var i = first; i < root.Length; i++)
+        IEnumerable<Slot> ReadBatch()
         {
-            var parent = root[i];
-            if (i != first && key.HasValue && (parent.Hash & ~1u) != key.Value)
+            var children = new Dictionary<uint, Slot[]>();
+            foreach (var (index, _, upper) in pending.OrderBy(item => item.Index.Block))
             {
-                yield break;
+                children.Add(index.Block, ReadChildren(index, upper));
             }
 
-            if (!ValidChild(0, parent.Block))
+            foreach (var (index, parent, upper) in pending)
             {
-                yield break;
+                path[1] = parent;
+                path[2] = index.Block;
+                foreach (var leaf in Visit(children[index.Block], 2, upper, false))
+                {
+                    yield return leaf;
+                }
             }
 
-            if (!interior)
+            pending.Clear();
+        }
+
+        Slot[] ReadChildren(Slot index, uint? upper)
+        {
+            var children = ReadIndex(content, buffer, index, key.HasValue);
+            if (superBlock.HasMetadataChecksum && children[^1].Hash > upper)
             {
-                yield return parent;
-                continue;
+                throw Invalid(index.Block, "decreasing hash boundary");
             }
 
-            if (repeated.Contains(parent.Block))
+            return children;
+        }
+
+        // Depth was checked at the root. Each of at most three frames owns its
+        // slots, so descendants can reuse the same block buffer.
+        IEnumerable<Slot> Visit(Slot[] slots, int level, uint? upper, bool probe)
+        {
+            if (level < depth)
             {
-                throw Invalid(0, $"repeated node {parent.Block}");
+                foreach (var slot in slots)
+                {
+                    if (!nodes.Add(slot.Block))
+                    {
+                        repeated.Add(slot.Block);
+                    }
+                }
             }
 
-            var children = ReadIndex(content, buffer, parent, key.HasValue);
-            if (RequiresScan)
+            var first = probe ? Select(slots, key.Value) : 0;
+            for (var i = first; i < slots.Length; i++)
             {
-                yield break;
-            }
+                var child = slots[i];
+                if (i != first && key.HasValue && (child.Hash & ~1u) != key.Value)
+                {
+                    finished = true;
+                    yield break;
+                }
 
-            // The next root slot bounds this node even if the probe never enters its
-            // sibling. Legacy enumeration checks the flattened sequence in Directory.
-            if (superBlock.HasMetadataChecksum && i + 1 < root.Length && children[^1].Hash > root[i + 1].Hash)
-            {
-                throw Invalid(parent.Block, "decreasing hash boundary");
-            }
+                var block = path[level];
+                if (Array.IndexOf(path, child.Block, 0, level + 1) >= 0)
+                {
+                    Restart(block, "cycle");
+                    yield break;
+                }
 
-            // After crossing a root boundary, continue at the left edge of the next node.
-            var start = i == first && key.HasValue ? Select(children, key.Value) : 0;
-            for (var j = start; j < children.Length; j++)
-            {
-                var child = children[j];
-                if (j != start && key.HasValue && (child.Hash & ~1u) != key.Value)
+                if (child.Block >= blockCount)
+                {
+                    throw Invalid(block, $"child {child.Block} outside directory");
+                }
+
+                if (level == depth)
+                {
+                    if (nodes.Contains(child.Block))
+                    {
+                        throw Invalid(block, $"node {child.Block} used as leaf");
+                    }
+
+                    if (IsDeep && --budget < 0)
+                    {
+                        throw Invalid(block, "directory index slot limit exceeded");
+                    }
+
+                    leaves?.Add(child.Block);
+                    yield return child;
+                    continue;
+                }
+
+                if (repeated.Contains(child.Block))
+                {
+                    throw Invalid(block, $"repeated node {child.Block}");
+                }
+
+                if (leaves?.Contains(child.Block) == true)
+                {
+                    throw Invalid(block, $"node {child.Block} used as leaf");
+                }
+
+                // Even a last or only child inherits the nearest ancestor's bound.
+                var limit = i + 1 < slots.Length ? slots[i + 1].Hash : upper;
+                if (level == 1 && pending != null)
+                {
+                    pending.Add((child, block, limit));
+                    if (pending.Count == batchSize)
+                    {
+                        foreach (var leaf in ReadBatch())
+                        {
+                            yield return leaf;
+                        }
+                    }
+
+                    continue;
+                }
+
+                var children = ReadChildren(child, limit);
+                if (RequiresScan)
                 {
                     yield break;
                 }
 
-                if (!ValidChild(parent.Block, child.Block))
+                path[level + 1] = child.Block;
+                // After any continuation transition descend along the left edge.
+                foreach (var leaf in Visit(children, level + 1, limit, probe && i == first))
+                {
+                    yield return leaf;
+                }
+
+                if (finished || RequiresScan)
                 {
                     yield break;
                 }
-
-                if (nodes.Contains(child.Block))
-                {
-                    throw Invalid(parent.Block, $"node {child.Block} used as leaf");
-                }
-
-                yield return child;
             }
         }
     }
@@ -137,22 +223,6 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
         }
 
         return high;
-    }
-
-    private bool ValidChild(uint block, uint child)
-    {
-        if (child == 0 || child == block)
-        {
-            Restart(block, "cycle");
-            return false;
-        }
-
-        if (child >= blockCount)
-        {
-            throw Invalid(block, $"child {child} outside directory");
-        }
-
-        return true;
     }
 
     private Slot[] ReadIndex(IBuffer content, byte[] buffer, Slot index, bool lookup)
@@ -210,7 +280,7 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             throw Invalid(block, "checksum");
         }
 
-        if (block == 0 && (data[28] > 2 || (data[31] & 1) != 0 || data[30] > 1))
+        if (block == 0 && (data[28] > 2 || (data[31] & 1) != 0 || data[30] > (superBlock.HasLargeDirectory ? 2 : 1)))
         {
             return Restart(block, "hash mode or depth");
         }

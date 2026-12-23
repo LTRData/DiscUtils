@@ -81,6 +81,9 @@ internal enum IncompatibleFeatures : uint
     /// </summary>
     ChecksumSeed = 0x2000,
 
+    /// <summary>Extended inode sizes and up to three directory index levels.</summary>
+    LargeDirectory = 0x4000,
+
     /// <summary>File, link and directory data can reside in the inode.</summary>
     InlineData = 0x8000,
 

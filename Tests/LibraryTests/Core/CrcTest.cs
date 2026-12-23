@@ -33,6 +33,37 @@ public class CrcTest
         Assert.Equal(expected, Crc32LittleEndian.Compute(algorithm, Check, 0, Check.Length));
     }
 
+    [Theory]
+    [InlineData((int)Crc32Algorithm.Common, 0xedb88320u)]
+    [InlineData((int)Crc32Algorithm.Castagnoli, 0x82f63b78u)]
+    [InlineData((int)Crc32Algorithm.Koopman, 0xeb31d82eu)]
+    [InlineData((int)Crc32Algorithm.Aeronautical, 0xd5828281u)]
+    public void RawCrcMatchesBitwiseUpdatesAcrossUnalignedWords(int id, uint polynomial)
+    {
+        var bytes = new byte[80];
+        new Random(1234).NextBytes(bytes);
+        var algorithm = (Crc32Algorithm)id;
+        for (var offset = 0; offset < 8; offset++)
+        {
+            var seed = 0xfeed1234u + (uint)offset;
+            var expected = seed;
+            for (var length = 0; length <= 64; length++)
+            {
+                var data = bytes.AsSpan(offset, length);
+                var split = length / 2;
+                var first = Crc32LittleEndian.ComputeRaw(algorithm, seed, data[..split]);
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, first, data[split..]));
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, seed, data));
+
+                expected ^= bytes[offset + length];
+                for (var bit = 0; bit < 8; bit++)
+                {
+                    expected = (expected >> 1) ^ ((expected & 1) == 0 ? 0u : polynomial);
+                }
+            }
+        }
+    }
+
     [Fact]
     public void Crc32CEdgeCases()
     {
