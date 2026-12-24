@@ -476,7 +476,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             var subBlock = new ExtentBlock();
             uint? checksumSeed = _context.SuperBlock.HasMetadataChecksum ? _inode.ChecksumSeed : null;
             subBlock.ReadFrom(buffer, expectedDepth, idxEntry.FirstLogicalBlock, checksumSeed);
-            subBlock.ValidateEntries(_context.SuperBlock, path);
+            subBlock.ValidateEntries(_context.SuperBlock, path, _inode.ValidateExtent);
 
             return subBlock;
         }

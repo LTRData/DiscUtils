@@ -116,7 +116,7 @@ internal struct ExtentBlock : IByteArraySerializable
 
     /// <summary>Validate the entire resident node before using any entry. Preallocation can extend
     /// beyond EOF, but every run must fit the logical address space and the mounted filesystem.</summary>
-    internal readonly void ValidateEntries(SuperBlock superBlock, ReadOnlySpan<long> ancestors)
+    internal readonly void ValidateEntries(SuperBlock superBlock, ReadOnlySpan<long> ancestors, Action<long, int> validateExtent)
     {
         if (Extents is not null)
         {
@@ -131,6 +131,16 @@ internal struct ExtentBlock : IByteArraySerializable
                 }
 
                 previousEnd = extent.LogicalEnd;
+            }
+
+            // Check complete physical claims after structural checks, including unwritten
+            // preallocation beyond EOF. No child or payload reads are needed.
+            if (validateExtent is not null)
+            {
+                foreach (var extent in Extents)
+                {
+                    validateExtent((long)extent.FirstPhysicalBlock, extent.NumBlocks);
+                }
             }
 
             return;
@@ -153,6 +163,14 @@ internal struct ExtentBlock : IByteArraySerializable
             if (ancestors.IndexOf(block) >= 0)
             {
                 throw new IOException("Cyclic extent index");
+            }
+        }
+
+        if (validateExtent is not null)
+        {
+            foreach (var entry in Index)
+            {
+                validateExtent(entry.LeafPhysicalBlock, 1);
             }
         }
     }

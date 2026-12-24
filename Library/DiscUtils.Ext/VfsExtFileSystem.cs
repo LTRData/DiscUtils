@@ -55,10 +55,12 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private readonly GroupDescriptorLayout _layout;
     private readonly Encoding _volumeNameEncoding;
     private StreamExtent[] _reservedMetadata;
+    private readonly Action<long, int> _validateExtent;
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new ExtFileSystemOptions(parameters))
     {
+        _validateExtent = ValidateExtent;
         _volumeNameEncoding = parameters?.FileNameEncoding;
         stream.Position = 1024;
 
@@ -880,7 +882,12 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             throw new IOException($"Reserved ext attribute block pointer for inode {inodeNum}: {inode.AttributeBlock}");
         }
 
-        inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty);
+        if ((role is InodeRole.Namespace or InodeRole.Root) && ((inode.Flags & InodeFlags.ExtentsUsed) != 0))
+        {
+            inode.ValidateExtent = _validateExtent;
+        }
+
+        inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty, inode.ValidateExtent);
         // Internal readers consume mapped blocks directly, outside namespace open checks.
         if ((role is InodeRole.Journal or InodeRole.Orphan or InodeRole.AttributeValue)
             && (inode.Flags & InodeFlags.Encrypted) != 0)
@@ -894,24 +901,45 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     // Many inodes can share a block. Index the static reservations once on first use,
     // without reading allocation bitmaps or excluding the owner's group.
     private bool IsReservedAttributeBlock(long block)
+        => block == MultiMountProtectionBlock || OverlapsMetadata(block, 1);
+
+    private void ValidateExtent(long block, int count)
+    {
+        if (OverlapsMetadata(block, count))
+        {
+            throw new IOException($"Invalid ext mapping overlaps reserved metadata at block {block} (length {count})");
+        }
+    }
+
+    private bool OverlapsMetadata(long block, int count)
     {
         if (_reservedMetadata is null)
         {
-            var ranges = MetadataExtents(forSpaceAccounting: false)
+            var ranges = MetadataExtents(forSpaceAccounting: false, excludeMmp: true)
                 .Where(static extent => extent.Start >= 0)
                 .OrderBy(static extent => extent.Start);
             _reservedMetadata = StreamExtent.Union(ranges).ToArray();
         }
 
-        // StreamExtent compares by start. Only the preceding merged range can contain a gap insertion point.
-        var index = Array.BinarySearch(_reservedMetadata, new StreamExtent(block, 1));
-        if (index >= 0)
+        // Find the first reservation ending after the start. The claim may span
+        // an entire reservation without either endpoint falling inside it.
+        var low = 0;
+        var high = _reservedMetadata.Length;
+        while (low < high)
         {
-            return true;
+            var middle = low + ((high - low) / 2);
+            var range = _reservedMetadata[middle];
+            if (block - range.Start >= range.Length)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
         }
 
-        var previous = ~index - 1;
-        return (previous >= 0) && ((block - _reservedMetadata[previous].Start) < _reservedMetadata[previous].Length);
+        return (low < _reservedMetadata.Length) && (_reservedMetadata[low].Start < checked(block + count));
     }
 
     internal bool IsBlockAllocated(long block)

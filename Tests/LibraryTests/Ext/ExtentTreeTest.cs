@@ -352,6 +352,7 @@ public partial class ExtentTreeTest
         var image = Tree(0);
         const int groups = 5;
         const int totalBlocks = groups * 8192 + 1;
+        Write32(image, Block + 92, 0x200); // SPARSE_SUPER2 without backups inside the data run.
         Write32(image, Block, groups * 16);
         Write32(image, Block + 4, totalBlocks);
         for (var group = 1; group < groups; group++)
@@ -743,8 +744,54 @@ public partial class ExtentTreeTest
     }
 
     [Theory]
-    [InlineData(0, 2)]
+    [InlineData(2, 1)]
+    [InlineData(3, 3)]
+    [InlineData(4, 6)]
+    [InlineData(5, 1)]
+    [InlineData(8, 2)]
+    [InlineData(12, 1)]
+    [InlineData(13, 1)]
+    public void ReservedPreallocationFailsBeforeClipping(int physical, int length)
+    {
+        var image = Tree(0);
+        Write32(image, 2 * Block, 12);
+        Write32(image, 2 * Block + 4, 13);
+        Write32(image, Inode + 4, 0);
+        Write32(image, Inode + 28, length * 2);
+        Write16(image, Root + 16, 0x8000 + length);
+        Write32(image, Root + 20, physical);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tree"));
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("tree")).Message);
+        Assert.Throws<IOException>(() => fs.OpenFile("tree", FileMode.Open, FileAccess.Read));
+        Assert.Equal(1, fs.GetFileLength("ok"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReservedExtentCheckedInContainingNode(bool index)
+    {
+        var image = Tree(1);
+        Write32(image, index ? Root + 16 : Child * Block + 20, Table / Block);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (index)
+        {
+            Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetFileLength("tree")).Message);
+            return;
+        }
+
+        Assert.Equal(Block, fs.GetFileLength("tree"));
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.ReadAllBytes("tree")).Message);
+        Assert.Throws<IOException>(() => fs.PathToExtents("tree").First());
+    }
+
+    [Theory]
+    [InlineData(0, 3)]
     [InlineData(1, Blocks - 2)]
+    [InlineData(0, 9)]
     public void LegalPreallocationMayReachBothExclusiveLimits(int size, int physical)
     {
         var image = Tree(0);
