@@ -744,6 +744,59 @@ public partial class ExtentTreeTest
     }
 
     [Theory]
+    [InlineData(255, 32)]
+    [InlineData(256, 31)]
+    [InlineData(256, 32)]
+    [InlineData(256, 33)]
+    [InlineData(257, 32)]
+    public void ReservedRangesSurviveSamplingAndFinalDrain(int groups, int survivors)
+    {
+        const int tableBlock = 5000;
+        var image = Tree(0);
+        Array.Resize(ref image, ((groups * 32) + 1) * Block);
+        Array.Copy(image, Table, image, tableBlock * Block, 4 * Block);
+        Array.Clear(image, Table, 4 * Block);
+        Write32(image, Block, groups * 16);
+        Write32(image, Block + 4, (groups * 32) + 1);
+        Write32(image, Block + 32, 32);
+        Write32(image, Block + 36, 32);
+        Write32(image, Block + 92, 0x200); // SPARSE_SUPER2 without backups
+        Write32(image, Block + 96, 0x242); // FLEX_BG, EXTENTS, FILETYPE
+        image[Block + 372] = 9;
+
+        // One prefix and 21 triples fill the sample. Groups 1..10 extend all
+        // three runs. Group 11 extends 1, 2 or 3 before placement reverses.
+        for (var group = 0; group < groups; group++)
+        {
+            var slot = (2 * Block) + (group * 32);
+            var scattered = 6000 + ((groups - group) * 7);
+            var joins = group <= 10 ? 3 : group == 11 ? 34 - survivors : 0;
+            Write32(image, slot, joins >= 1 ? 1000 + group : scattered);
+            Write32(image, slot + 4, joins >= 2 ? 2000 + group : scattered + 1);
+            Write32(image, slot + 8, joins >= 3 ? tableBlock + (4 * group) : scattered + 2);
+        }
+
+        // Probe both ends of a sampled run, the last three reservations and adjacent gaps.
+        foreach (var block in new[] { 999, 1000, 1011, 1012, 6006, 6007, 6008, 6009, 6012, 6013 })
+        {
+            Write32(image, Root - Table + (tableBlock * Block) + 20, block);
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            if (block is >= 1000 and <= 1011 or >= 6007 and <= 6012)
+            {
+                Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetFileLength("tree")).Message);
+                Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("tree"));
+            }
+            else
+            {
+                Assert.Equal(Block, fs.GetFileLength("tree"));
+            }
+
+            Assert.Equal(1, fs.GetFileLength("ok"));
+        }
+    }
+
+    [Theory]
     [InlineData(2, 1)]
     [InlineData(3, 3)]
     [InlineData(4, 6)]

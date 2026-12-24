@@ -911,15 +911,74 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
     }
 
+    // Flex groups often interleave three contiguous runs (two bitmaps and the inode
+    // table). Joining exact neighbors reduces sort input without assuming placement.
+    private static IEnumerable<StreamExtent> CompactReservations(IEnumerable<StreamExtent> ranges)
+    {
+        var pending = new StreamExtent[3];
+        var count = 0;
+        var next = 0;
+        foreach (var range in ranges)
+        {
+            if (range.Start < 0)
+            {
+                continue;
+            }
+
+            var joined = false;
+            for (var i = 0; i < count; i++)
+            {
+                var previous = pending[i];
+                if (range.Start == checked(previous.Start + previous.Length))
+                {
+                    pending[i] = new StreamExtent(previous.Start, checked(previous.Length + range.Length));
+                    joined = true;
+                    break;
+                }
+            }
+
+            if (joined)
+            {
+                continue;
+            }
+
+            if (count == pending.Length)
+            {
+                yield return pending[next];
+            }
+            else
+            {
+                count++;
+            }
+
+            pending[next] = range;
+            if (++next == pending.Length)
+            {
+                next = 0;
+            }
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            yield return pending[i];
+        }
+    }
+
+    private StreamExtent[] BuildReservationIndex()
+    {
+        // Sampling only revisits resident descriptors. Always restart at group zero
+        // and sort the full result, including late, overlapping or reversed claims.
+        const int sampleSize = 64;
+        var ranges = MetadataExtents(forSpaceAccounting: false, excludeMmp: true);
+        var compact = (_blockGroups.Count >= 256)
+            && (CompactReservations(ranges.Take(sampleSize)).Count() <= sampleSize / 2);
+        var reservations = compact ? CompactReservations(ranges) : ranges.Where(static extent => extent.Start >= 0);
+        return StreamExtent.Union(reservations.OrderBy(static extent => extent.Start)).ToArray();
+    }
+
     private bool OverlapsMetadata(long block, int count)
     {
-        if (_reservedMetadata is null)
-        {
-            var ranges = MetadataExtents(forSpaceAccounting: false, excludeMmp: true)
-                .Where(static extent => extent.Start >= 0)
-                .OrderBy(static extent => extent.Start);
-            _reservedMetadata = StreamExtent.Union(ranges).ToArray();
-        }
+        _reservedMetadata ??= BuildReservationIndex();
 
         // Find the first reservation ending after the start. The claim may span
         // an entire reservation without either endpoint falling inside it.
