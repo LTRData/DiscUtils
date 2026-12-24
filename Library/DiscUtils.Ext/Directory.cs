@@ -35,6 +35,8 @@ namespace DiscUtils.Ext;
 
 internal class Directory : File, IVfsDirectory<DirEntry, File>
 {
+    private const string EncryptedDirectory = "Encrypted ext directory names are unsupported";
+
     public Directory(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode)
     {
@@ -129,7 +131,13 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         && (Inode.Flags & InodeFlags.IndexedDirectory) == 0;
 
     public IReadOnlyDictionary<string, DirEntry> AllEntries
-        => (listing ??= Inode.ResidentData == null ? ReadEntries(null) : ReadInline(null)).Entries;
+    {
+        get
+        {
+            RequireUnencrypted(EncryptedDirectory);
+            return (listing ??= Inode.ResidentData == null ? ReadEntries(null) : ReadInline(null)).Entries;
+        }
+    }
 
     private Listing ReadInline(string lookup, string key = null)
     {
@@ -851,6 +859,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
 
     private DirEntry Lookup(string name, byte[] bytes)
     {
+        RequireUnencrypted(EncryptedDirectory);
         string key = null;
         if (casefold && (!raw || linkTarget || Strict))
         {

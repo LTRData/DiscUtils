@@ -19,6 +19,41 @@ public class ExternalAttributeTest
         => image.AsSpan((4 * Block) + ((number - 1) * 256), 256);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EncryptedOwnerKeepsStoredAttributesIndependentOfContent(bool marked)
+    {
+        var image = CombinedImage();
+        var inode = Record(image);
+        if (marked)
+        {
+            inode[33] |= 8;
+        }
+
+        // A private context name alone must not trigger encrypted content handling.
+        InodeAttributeTest.Entry(inode[164..], 9, "c"u8, 88, 1);
+        InodeChecksumTest.UpdateChecksum(inode, 11, Seed);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(new byte[] { 0x61 }, fs.GetExtendedAttributeNoFollow("file", 9, "c"u8.ToArray()));
+        Assert.Equal(new byte[] { 0x62 }, fs.GetRawExtendedAttributeNoFollow(["alias"u8.ToArray()], 2, []));
+        var names = fs.GetExtendedAttributeNamesNoFollow("alias");
+        Assert.Equal(4, names.Count);
+        Assert.Equal(11, fs.GetUnixFileInfo("file").Inode);
+        if (marked)
+        {
+            Assert.Throws<NotSupportedException>(() => fs.OpenRawFile(["alias"u8.ToArray()]));
+            Assert.Throws<NotSupportedException>(() => fs.ReadAllBytes("file"));
+        }
+        else
+        {
+            Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
+        }
+
+        Assert.Equal(new byte[] { 0x61 }, fs.GetExtendedAttribute(names[0]));
+    }
+
+    [Theory]
     [InlineData(1u)]
     [InlineData(2u)]
     [InlineData(3u)]

@@ -18,6 +18,15 @@ public class JournalTest
     private const int Node = 28 * Block;
     private const uint Seed = 0xaf155dfd;
 
+    [Fact]
+    public void EncryptedJournalCannotSupplyInternalMetadata()
+    {
+        var image = Image();
+        image[Journal + 33] |= 8;
+        RefreshInode(image);
+        Reject(image, "Invalid ext encrypted internal inode 8");
+    }
+
     [Theory]
     [InlineData(0xc03b3998u, 3u, false, false)]
     [InlineData(0xc03b3998u, 4u, true, true)]

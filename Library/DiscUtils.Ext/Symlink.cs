@@ -30,6 +30,8 @@ namespace DiscUtils.Ext;
 
 internal class Symlink : File, IVfsSymlink<DirEntry, File>
 {
+    private const string EncryptedTarget = "Encrypted ext symbolic link targets are unsupported";
+
     public Symlink(Context context, uint inodeNum, Inode inode)
         : base(context, inodeNum, inode) { }
 
@@ -38,6 +40,8 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
     // Resident bytes are inode metadata. Checking them must never fetch a slow target.
     internal void ValidateResidentTarget()
     {
+        // The stored size of an encrypted link does not describe the projected target.
+        RequireUnencrypted(EncryptedTarget);
         if (Inode.ResidentData is { } data)
         {
             ValidateTarget(data);
@@ -56,6 +60,7 @@ internal class Symlink : File, IVfsSymlink<DirEntry, File>
     // Only the resident representation shares storage with a cached inode.
     internal byte[] ReadRawLink()
     {
+        RequireUnencrypted(EncryptedTarget);
         var data = Inode.ResidentData ?? FileContent.ReadExactly(0, (int)FileLength);
         ValidateTarget(data);
         return Inode.ResidentData == null ? data : (byte[])data.Clone();

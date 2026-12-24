@@ -881,6 +881,13 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
 
         inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty);
+        // Internal readers consume mapped blocks directly, outside namespace open checks.
+        if ((role is InodeRole.Journal or InodeRole.Orphan or InodeRole.AttributeValue)
+            && (inode.Flags & InodeFlags.Encrypted) != 0)
+        {
+            throw new IOException($"Invalid ext encrypted internal inode {inodeNum}");
+        }
+
         return inode;
     }
 

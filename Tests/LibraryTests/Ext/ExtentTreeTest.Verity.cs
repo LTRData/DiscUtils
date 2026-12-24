@@ -44,6 +44,33 @@ public partial class ExtentTreeTest
     }
 
     [Theory]
+    [InlineData(0x180800u)]
+    [InlineData(0x80800u)]
+    public void EncryptedMappedDataIsNeverRead(uint flags)
+    {
+        var image = VerityImage();
+        Write32(image, Inode + 32, flags);
+        if (flags == 0x80800)
+        {
+            Write16(image, Root + 16, 0x8001);
+        }
+
+        using var source = new TracedImage(image);
+        using var fs = new ExtFileSystem(source);
+        Assert.NotEmpty(fs.PathToExtents("tree"));
+        source.Visited.Clear();
+        var error = Assert.Throws<NotSupportedException>(() => fs.OpenFile("tree", FileMode.Open, FileAccess.Read));
+        if (flags == 0x180800)
+        {
+            Assert.Equal("Encrypted ext verity metadata is unsupported", error.Message);
+        }
+
+        Assert.Throws<NotSupportedException>(() => fs.OpenRawFile(["tree"u8.ToArray()]));
+        Assert.DoesNotContain(Data, source.Visited);
+        Assert.DoesNotContain(Descriptor / Block, source.Visited);
+    }
+
+    [Theory]
     [InlineData(0, 2)]
     [InlineData(1, 0)]
     [InlineData(2, 9)]

@@ -18,6 +18,15 @@ public class OrphanFileTest
     private const uint Seed = 0xaf155dfd;
     private const uint Generation = 0x1234000c;
 
+    [Fact]
+    public void EncryptedOrphanFileCannotSupplyInternalMetadata()
+    {
+        var image = Image();
+        image[Inode + 33] |= 8;
+        RefreshInode(image);
+        Reject(image, "Invalid ext encrypted internal inode 12");
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

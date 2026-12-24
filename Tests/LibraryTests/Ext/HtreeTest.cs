@@ -15,6 +15,23 @@ public partial class HtreeTest
     private const int First = 8;
     private const uint Seed = 0x12345678;
 
+    [Fact]
+    public void EncryptedRootRefusesLookupBeforeIndexParsing()
+    {
+        var image = Image(node: true);
+        var root = RootInode(image);
+        root[33] |= 8;
+        InodeChecksumTest.UpdateChecksum(root, 2, Seed);
+        Data(image, 0, Block)[28] = 6;
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(2, fs.GetRawFileInfo([]).UnixInfo.Inode);
+        Assert.Throws<NotSupportedException>(() => fs.FileExists("a"));
+        Assert.Throws<NotSupportedException>(() => fs.GetFileSystemEntries("").ToArray());
+        Assert.Throws<NotSupportedException>(() => fs.GetRawDirectoryEntries([]).ToArray());
+        Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfo(["a"u8.ToArray()]));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

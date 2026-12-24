@@ -308,6 +308,7 @@ public class InodeValidationTest
     [InlineData(6, 0u, 0xff123456u, 0xff123456u, 0u)]
     [InlineData(2, 0u, 0u, 0u, 0x1000u)]
     [InlineData(1, 25u, 42u, 0u, 0u)]
+    [InlineData(1, 25u, 42u, 0u, 0x800u)]
     [InlineData(12, 25u, 42u, 0u, 0x80000u)]
     public void SpecialWordsAreNeverMappings(int type, uint first, uint second, uint expected, uint flags)
     {

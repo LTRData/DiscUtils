@@ -97,6 +97,23 @@ public class AttributeValueInodeTest
         }
     }
 
+    [Fact]
+    public void EncryptedValueInodeRefusesPayloadButPreservesDiscovery()
+    {
+        var image = Image(true);
+        var target = Record(image, 13);
+        target[33] |= 8;
+        InodeChecksumTest.UpdateChecksum(target, 13, Seed);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        var names = fs.GetExtendedAttributeNamesNoFollow("file");
+        Assert.Equal(2, names.Count);
+        Assert.Throws<IOException>(() => fs.GetExtendedAttribute(names[0]));
+        Assert.Throws<IOException>(() => fs.GetRawExtendedAttributeNoFollow(["alias"u8.ToArray()], 1, "b"u8.ToArray()));
+        Assert.Equal(2, fs.GetExtendedAttributeNamesNoFollow("alias").Count);
+        Assert.Equal(0, raw.PayloadReads);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

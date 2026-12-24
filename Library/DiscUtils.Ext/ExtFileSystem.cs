@@ -32,6 +32,12 @@ namespace DiscUtils.Ext;
 /// Read-only access to ext file system.
 /// </summary>
 /// <remarks>
+/// Volumes advertising ENCRYPT cannot be opened. Even if that feature was cleared,
+/// an inode marked encrypted cannot supply directory names, regular file contents
+/// or symbolic link targets. Resolving a path through such a directory or link
+/// raises <see cref="NotSupportedException"/>. Directly accessible inode metadata,
+/// physical allocation and stored attributes remain available independently.
+/// <para/>
 /// On unencrypted ext4 CASEFOLD volumes, ordinary pathname lookup uses Unicode 12.1
 /// case folding and canonical decomposition only in directories marked for folding.
 /// Enumeration preserves displayed spelling. Search patterns match that spelling
@@ -153,7 +159,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="ArgumentException">A component is null, empty, too long, dot, dot-dot, contains NUL or slash,
     /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">The directory or an ancestor is missing or is not a directory.</exception>
-    /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link
+    /// or reading encrypted directory names.</exception>
     /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
     public IEnumerable<ExtDirectoryEntry> GetRawDirectoryEntries(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().GetRawDirectoryEntries(components);
@@ -168,7 +175,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
-    /// <exception cref="NotSupportedException">The path requires following a symbolic link.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link
+    /// or reading encrypted directory names.</exception>
     /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
     public ExtFileMetadata GetRawFileInfo(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfo(components);
@@ -305,8 +313,8 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="DirectoryNotFoundException">A parent is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
     /// <exception cref="UnauthorizedAccessException">The path denotes a directory.</exception>
-    /// <exception cref="NotSupportedException">The path requires following a symbolic link or opening a special file,
-    /// or the file uses an unsupported fs-verity algorithm or layout.</exception>
+    /// <exception cref="NotSupportedException">The path requires following a symbolic link, opening a special file,
+    /// reading encrypted names or content, or using an unsupported fs-verity algorithm or layout.</exception>
     /// <exception cref="IOException">Required filesystem metadata could not be read or validated.</exception>
     public SparseStream OpenRawFile(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().OpenRawFile(components);
@@ -319,6 +327,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="ArgumentNullException">The path is null.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="NotSupportedException">The operation requires encrypted directory names or link targets.</exception>
     /// <exception cref="IOException">Required metadata is invalid or unreadable, or a traversal limit was exceeded.</exception>
     public ExtFileMetadata GetFileInfoNoFollow(string path)
         => GetRealFileSystem<VfsExtFileSystem>().GetFileInfoNoFollow(path);
@@ -333,6 +342,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="NotSupportedException">The operation requires encrypted directory names or link targets.</exception>
     /// <exception cref="IOException">Required metadata is invalid or unreadable, or a traversal limit was exceeded.</exception>
     public ExtFileMetadata GetRawFileInfoNoFollow(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().GetRawFileInfoNoFollow(components);
@@ -345,6 +355,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// <exception cref="ArgumentNullException">The path is null.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="NotSupportedException">The operation requires encrypted directory names or link targets.</exception>
     /// <exception cref="IOException">The entry is not a symbolic link, the target is invalid, or required data is unreadable.</exception>
     public string ReadLink(string path)
         => GetRealFileSystem<VfsExtFileSystem>().ReadLink(path);
@@ -359,6 +370,7 @@ public sealed class ExtFileSystem : VfsFileSystemFacade, IUnixFileSystem, IClust
     /// or is invalid UTF-8 in a strict folded directory.</exception>
     /// <exception cref="DirectoryNotFoundException">A required directory is missing or is not a directory.</exception>
     /// <exception cref="FileNotFoundException">The final name is missing.</exception>
+    /// <exception cref="NotSupportedException">The operation requires encrypted directory names or link targets.</exception>
     /// <exception cref="IOException">The entry is not a symbolic link, the target is invalid, or required data is unreadable.</exception>
     public byte[] ReadRawLink(IReadOnlyList<byte[]> components)
         => GetRealFileSystem<VfsExtFileSystem>().ReadRawLink(components);

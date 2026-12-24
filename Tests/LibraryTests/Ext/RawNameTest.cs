@@ -42,6 +42,57 @@ public class RawNameTest
         return image;
     }
 
+    [Fact]
+    public void EncryptedDirectoryRefusesNamesBeforeFoldingOrDecoding()
+    {
+        var image = Image("file"u8.ToArray(), [0xff]);
+        image[Block + 98] |= 2;
+        image[Block + 0x27c] = 1;
+        image[Block + 0x27e] = 1;
+        var root = image.AsSpan((4 * Block) + 128, 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(root[32..], 0x40000800);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw, new FileSystemParameters { FileNameEncoding = new UTF8Encoding(false, true) });
+        Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfo([[0xff]]));
+        Assert.Throws<NotSupportedException>(() => fs.GetFileSystemEntries("").ToArray());
+        Assert.Throws<NotSupportedException>(() => fs.FileExists("FILE"));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(Block, false)]
+    [InlineData(Block + 1, true)]
+    public void EncryptedFileCannotPublishAStream(int size, bool mapFirst)
+    {
+        var image = Image("file"u8.ToArray(), "other"u8.ToArray());
+        var inode = image.AsSpan((4 * Block) + (10 * 128), 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], (uint)size);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[32..], 0x800);
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            using var fs = new ExtFileSystem(raw);
+            byte[][] path = ["file"u8.ToArray()];
+            Assert.True(fs.FileExists("file"));
+            Assert.Equal(size, fs.GetRawFileInfo(path).Length);
+            if (mapFirst)
+            {
+                Assert.Single(fs.PathToExtents("file"));
+            }
+
+            Assert.Throws<NotSupportedException>(() => fs.OpenFile("file", FileMode.Open, FileAccess.Read));
+            Assert.Throws<NotSupportedException>(() => fs.OpenRawFile(path));
+            Assert.Equal(fs.PathToClusters("file").Sum(range => range.Count), fs.GetAllocatedClustersCount("file"));
+            Assert.Throws<NotSupportedException>(() => fs.ReadAllBytes("file"));
+            Assert.Equal(new byte[] { 12, 0xff }, fs.ReadAllBytes("other"));
+        }
+
+        Assert.True(raw.CanRead);
+        Assert.Equal(original, image);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

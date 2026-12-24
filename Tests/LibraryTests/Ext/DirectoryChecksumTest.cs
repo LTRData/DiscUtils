@@ -17,6 +17,58 @@ public class DirectoryChecksumTest
     private const uint Generation = 17;
 
     [Theory]
+    [InlineData("*")]
+    [InlineData("a")]
+    [InlineData("x")]
+    [InlineData("z")]
+    public void EncryptedDirectoryRefusesDescentAfterYieldingTheParentEntry(string pattern)
+    {
+        var image = TraversalImage(true, false);
+        var child = image.AsSpan(ChildInodeOffset, 128);
+        child[33] |= 8;
+        using (var damaged = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(damaged))
+        {
+            Assert.Contains("checksum", Assert.Throws<IOException>(() => fs.FileExists("a/x")).Message);
+        }
+
+        InodeChecksumTest.UpdateChecksum(child, 12, Seed);
+        foreach (var (directories, files) in new[] { (true, false), (false, true), (true, true) })
+        {
+            using var referenceStream = new MemoryStream(image, writable: false);
+            using var reference = new ExtFileSystem(referenceStream);
+            using var raw = new TrackingStream(image);
+            using var fs = new ExtFileSystem(raw);
+            Assert.Equal(12, fs.GetRawFileInfo(["a"u8.ToArray()]).UnixInfo.Inode);
+            Assert.Throws<NotSupportedException>(() => fs.GetRawDirectoryEntries(["a"u8.ToArray()]).ToArray());
+            Assert.Throws<NotSupportedException>(() => fs.FileExists("a/missing"));
+            Assert.Throws<NotSupportedException>(() => fs.FileExists("a/x"));
+            Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfo(["a"u8.ToArray(), "x"u8.ToArray()]));
+            using (var partial = fs.GetDirectories("", "*", SearchOption.AllDirectories).GetEnumerator())
+            {
+                Assert.True(partial.MoveNext());
+                Assert.Equal("a", Path.GetFileName(partial.Current));
+            }
+
+            var expected = new List<string>();
+            var actual = new List<string>();
+            var refusal = Assert.Throws<NotSupportedException>(() =>
+                expected.AddRange(Walk(reference, "", pattern, directories, files)));
+            var results = (directories, files) switch
+            {
+                (true, false) => fs.GetDirectories("", pattern, SearchOption.AllDirectories),
+                (false, true) => fs.GetFiles("", pattern, SearchOption.AllDirectories),
+                _ => fs.GetFileSystemEntries("", pattern, SearchOption.AllDirectories)
+            };
+            var error = Assert.Throws<NotSupportedException>(() => actual.AddRange(results));
+            Assert.Equal(expected, actual);
+            Assert.Equal(refusal.Message, error.Message);
+            Assert.Equal(0, raw.ChildBlockReads);
+            Assert.True(fs.DirectoryExists("a"));
+        }
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(4)]
     [InlineData(6)]

@@ -19,6 +19,28 @@ public class SymbolicLinkTest
     private static byte[][] Parts(string path) => path.Split('/').Select(Encoding.UTF8.GetBytes).ToArray();
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EncryptedLinkNeverInterpretsAPlainLookingTarget(bool slow)
+    {
+        var image = LinkImage("file", slow, false);
+        image[Inode + 33] |= 8;
+        using var raw = new LinkStream(image);
+        using var fs = new ExtFileSystem(raw);
+        var path = Parts("link");
+        Assert.Throws<NotSupportedException>(() => fs.GetFileInfoNoFollow("link"));
+        Assert.Throws<NotSupportedException>(() => fs.GetRawFileInfoNoFollow(path));
+        Assert.Throws<NotSupportedException>(() => fs.ReadLink("link"));
+        Assert.Throws<NotSupportedException>(() => fs.ReadRawLink(path));
+        Assert.Throws<NotSupportedException>(() => fs.GetUnixFileInfo("link"));
+        Assert.Throws<NotSupportedException>(() => fs.OpenRawFile(path));
+        Assert.Empty(fs.GetRawExtendedAttributeNamesNoFollow(path));
+        Assert.Equal(0, raw.DataReads);
+        Assert.Equal(0, raw.ReferentReads);
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Theory]
     [InlineData(1, false, false)]
     [InlineData(4, true, true)]
     [InlineData(59, false, true)]

@@ -80,6 +80,10 @@ Earlier versions reported the full file as stored. Enumerating logical ranges no
 
 Opening an image now checks all 32 bits of the ext incompatible feature mask. Earlier versions could open images with unsupported high bits, including `ENCRYPT`, and return unreliable filenames or file contents. Detection still identifies these images as ext. The `ENCRYPT` feature still prevents opening the volume, including in combination with `CASEFOLD`, even if individual files are unencrypted. Unknown compatible and read-only-compatible bits alone do not prevent read-only access.
 
+Clearing the volume's `ENCRYPT` bit does not decrypt its inodes. An unencrypted parent can list a marked child's name. Listing or searching inside a marked directory, opening a marked regular file, and reading or following a marked link throw `NotSupportedException`. This also applies to raw paths and to no-follow link metadata because the stored size does not describe the target text. Recursive searches can yield a matching directory before descent fails.
+
+Inode metadata, stored extended attributes and physical mappings remain available where the path can be resolved without these operations. Mapping a file does not enable a later content read. A stored encryption context alone does not set the inode flag. The reader cannot identify ciphertext if the relevant markers have been removed.
+
 Use `ExtFileMetadata.ChangeTimeUtc` for the inode status change time. Check `BirthTimeUtc.HasValue` to distinguish a stored birth time (including the Unix epoch) from an absent field. `CreationTimeUtc` still falls back to the change time. The snapshot describes the resolved inode, including the link itself for final links inspected with the no-follow methods.
 
 `RawUserId` and `RawGroupId` preserve all 32 stored bits without host or namespace mapping. For example, a stored ID of 4294967295 appears as -1 in the signed `UnixInfo` properties. Editing that detached copy leaves the snapshot values unchanged.

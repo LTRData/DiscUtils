@@ -86,18 +86,30 @@ internal class File : IVfsFile
     // Physical mapping can populate this cache without opening a stream.
     private IBuffer ContentBuffer => _content ??= Inode.GetContentBuffer(Context);
 
+    // The volume feature may have been cleared while inode flags remain.
+    // Physical mapping can cache a buffer, but never authorizes reading its contents.
+    protected void RequireUnencrypted(string message)
+    {
+        if ((Inode.Flags & InodeFlags.Encrypted) != 0)
+        {
+            throw new NotSupportedException(message);
+        }
+    }
+
     public IBuffer FileContent
     {
         get
         {
-            if (_verityContent == null && ((Inode.Flags & InodeFlags.Verity) != 0)
-                && (Inode.FileType == UnixFileType.Regular))
+            var verity = (Inode.Flags & InodeFlags.Verity) != 0 && Inode.FileType == UnixFileType.Regular;
+            if (!Inode.IsSpecial)
             {
-                if ((Inode.Flags & InodeFlags.Encrypted) != 0)
-                {
-                    throw new NotSupportedException("Encrypted ext verity metadata is unsupported");
-                }
+                RequireUnencrypted(verity
+                    ? "Encrypted ext verity metadata is unsupported"
+                    : "Encrypted ext file contents are unsupported");
+            }
 
+            if (_verityContent == null && verity)
+            {
                 if (ContentBuffer is not ExtentsFileBuffer extents)
                 {
                     throw new IOException("Invalid ext verity file without extent storage");
