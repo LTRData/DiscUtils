@@ -55,6 +55,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private readonly GroupDescriptorLayout _layout;
     private readonly Encoding _volumeNameEncoding;
     private StreamExtent[] _reservedMetadata;
+    private bool _groupReservationsDisjoint;
     private int _validatedBlockBitmapGroup = -1;
     private int _validatedInodeBitmapGroup = -1;
     private readonly Action<long, int> _validateMapping;
@@ -987,8 +988,41 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         var ranges = MetadataExtents(forSpaceAccounting: false, excludeMmp: true);
         var compact = (_blockGroups.Count >= 256)
             && (CompactReservations(ranges.Take(sampleSize)).Count() <= sampleSize / 2);
-        var reservations = compact ? CompactReservations(ranges) : ranges.Where(static extent => extent.Start >= 0);
-        return StreamExtent.Union(reservations.OrderBy(static extent => extent.Start)).ToArray();
+        if (compact)
+        {
+            return BuildCompactedReservationIndex(CompactReservations(ranges).OrderBy(static extent => extent.Start));
+        }
+
+        return StreamExtent.Union(ranges.Where(static extent => extent.Start >= 0).OrderBy(static extent => extent.Start)).ToArray();
+    }
+
+    private StreamExtent[] BuildCompactedReservationIndex(IEnumerable<StreamExtent> sorted)
+    {
+        // Compaction joins only adjacent ranges, preserving overlaps. Observe
+        // the complete sorted input before Union loses that information.
+        var disjoint = false;
+        IEnumerable<StreamExtent> CheckReservations()
+        {
+            var previous = default(StreamExtent);
+            var valid = true;
+            foreach (var range in sorted)
+            {
+                if (((range.Start - previous.Start) < previous.Length)
+                    || (range.Length <= 0) || (range.Length > (TotalClusters - range.Start)))
+                {
+                    valid = false;
+                }
+
+                previous = range;
+                yield return range;
+            }
+
+            disjoint = valid;
+        }
+
+        var index = StreamExtent.Union(CheckReservations()).ToArray();
+        _groupReservationsDisjoint = disjoint;
+        return index;
     }
 
     private bool OverlapsMetadata(long block, int count)
@@ -1096,7 +1130,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             if (block <= sb.FirstDataBlock || block >= TotalClusters
                 || (!flex && (block < groupStart || block >= groupStart + sb.BlocksPerGroup))
                 || group.InodeBitmapBlock == group.BlockBitmapBlock
-                || ContainsReservedMetadata(block, 1, excludedBitmapGroup: groupNumber))
+                || BitmapLocationConflicts(block, groupNumber))
             {
                 throw new IOException($"Invalid ext {kind} bitmap location in group {groupNumber}");
             }
@@ -1137,6 +1171,15 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
 
         return (bitmap[bit >> 3] & (1 << (bit & 7))) != 0;
+    }
+
+    private bool BitmapLocationConflicts(long block, int groupNumber)
+    {
+        // Each bitmap contributed its own block to the index. If no claims
+        // overlap, only MMP was excluded and still needs testing.
+        return (_reservedMetadata != null) && _groupReservationsDisjoint
+            ? block == MultiMountProtectionBlock
+            : ContainsReservedMetadata(block, 1, excludedBitmapGroup: groupNumber);
     }
 
     /// <summary>

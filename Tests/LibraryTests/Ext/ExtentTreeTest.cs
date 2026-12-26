@@ -743,15 +743,9 @@ public partial class ExtentTreeTest
         Assert.DoesNotContain(Data, raw.Visited);
     }
 
-    [Theory]
-    [InlineData(255, 32)]
-    [InlineData(256, 31)]
-    [InlineData(256, 32)]
-    [InlineData(256, 33)]
-    [InlineData(257, 32)]
-    public void ReservedRangesSurviveSamplingAndFinalDrain(int groups, int survivors)
+    private static byte[] ReservationImage(int groups, int survivors, out int tableBlock)
     {
-        const int tableBlock = 5000;
+        tableBlock = 5000;
         var image = Tree(0);
         Array.Resize(ref image, ((groups * 32) + 1) * Block);
         Array.Copy(image, Table, image, tableBlock * Block, 4 * Block);
@@ -769,13 +763,28 @@ public partial class ExtentTreeTest
         for (var group = 0; group < groups; group++)
         {
             var slot = (2 * Block) + (group * 32);
-            var scattered = 6000 + ((groups - group) * 7);
+            // Keep the remaining sampled claims apart so they cannot join
+            // each other. Later groups still exercise adjacent reservations.
+            var scattered = group <= 20 ? 3000 + (group * 10) : 6000 + ((groups - group) * 7);
+            var spacing = group <= 20 ? 2 : 1;
             var joins = group <= 10 ? 3 : group == 11 ? 34 - survivors : 0;
             Write32(image, slot, joins >= 1 ? 1000 + group : scattered);
-            Write32(image, slot + 4, joins >= 2 ? 2000 + group : scattered + 1);
-            Write32(image, slot + 8, joins >= 3 ? tableBlock + (4 * group) : scattered + 2);
+            Write32(image, slot + 4, joins >= 2 ? 2000 + group : scattered + spacing);
+            Write32(image, slot + 8, joins >= 3 ? tableBlock + (4 * group) : scattered + (2 * spacing));
         }
 
+        return image;
+    }
+
+    [Theory]
+    [InlineData(255, 32)]
+    [InlineData(256, 31)]
+    [InlineData(256, 32)]
+    [InlineData(256, 33)]
+    [InlineData(257, 32)]
+    public void ReservedRangesSurviveSamplingAndFinalDrain(int groups, int survivors)
+    {
+        var image = ReservationImage(groups, survivors, out var tableBlock);
         // Probe both ends of a sampled run, the last three reservations and adjacent gaps.
         foreach (var block in new[] { 999, 1000, 1011, 1012, 6006, 6007, 6008, 6009, 6012, 6013 })
         {
@@ -793,6 +802,94 @@ public partial class ExtentTreeTest
             }
 
             Assert.Equal(1, fs.GetFileLength("ok"));
+        }
+    }
+
+    [Theory]
+    [InlineData(255, 32, 1005)]
+    [InlineData(256, 31, 1005)]
+    [InlineData(256, 32, 2005)]
+    [InlineData(256, 33, 1005)]
+    [InlineData(257, 32, 5002)]
+    [InlineData(257, 32, 2)]
+    public void ReservedBitmapCollisionAfterSampleRemainsLocal(int groups, int survivors, int address)
+    {
+        var image = ReservationImage(groups, survivors, out _);
+        var last = groups - 1;
+        Write32(image, (2 * Block) + (last * 32), address);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Assert.False(fs.IsBlockAllocated(31));
+            var position = raw.Position;
+            var error = Assert.Throws<IOException>(() => fs.IsBlockAllocated((last * 32) + 1));
+            Assert.Contains("block bitmap location", error.Message);
+            Assert.Equal(position, raw.Position);
+            Assert.False(fs.IsInodeAllocated((last * 16) + 1));
+            if (address == 1005)
+            {
+                Assert.Throws<IOException>(() => fs.IsBlockAllocated((5 * 32) + 1));
+            }
+            else if (address == 2005)
+            {
+                Assert.Throws<IOException>(() => fs.IsInodeAllocated((5 * 16) + 1));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 6007L)]
+    [InlineData(true, (long)uint.MaxValue)]
+    public void ReservedBitmapStillRequiresValidPlacement(bool flex, long address)
+    {
+        var image = ReservationImage(256, 32, out _);
+        if (!flex)
+        {
+            Write32(image, Block + 96, 0x42);
+            image[Block + 372] = 0;
+        }
+
+        Write32(image, (2 * Block) + (255 * 32), address);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var position = raw.Position;
+        Assert.Contains("block bitmap location", Assert.Throws<IOException>(() => fs.IsBlockAllocated(8161)).Message);
+        Assert.Equal(position, raw.Position);
+    }
+
+    [Theory]
+    [InlineData(6007, true, false)]
+    [InlineData(6008, false, true)]
+    [InlineData(6006, false, false)]
+    public void ReservedBitmapLocationsStillExcludeMmp(int mmp, bool blockConflict, bool inodeConflict)
+    {
+        var image = ReservationImage(256, 32, out _);
+        image[Block + 97] |= 1;
+        Write32(image, Block + 360, mmp);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            Assert.False(fs.IsBlockAllocated(31));
+            Assert.False(fs.IsInodeAllocated(12));
+            if (blockConflict)
+            {
+                Assert.Contains("block bitmap location", Assert.Throws<IOException>(() => fs.IsBlockAllocated(8161)).Message);
+            }
+            else
+            {
+                Assert.False(fs.IsBlockAllocated(8161));
+            }
+
+            if (inodeConflict)
+            {
+                Assert.Contains("inode bitmap location", Assert.Throws<IOException>(() => fs.IsInodeAllocated(4081)).Message);
+            }
+            else
+            {
+                Assert.False(fs.IsInodeAllocated(4081));
+            }
         }
     }
 
