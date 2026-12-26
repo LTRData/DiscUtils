@@ -55,6 +55,8 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private readonly GroupDescriptorLayout _layout;
     private readonly Encoding _volumeNameEncoding;
     private StreamExtent[] _reservedMetadata;
+    private int _validatedBlockBitmapGroup = -1;
+    private int _validatedInodeBitmapGroup = -1;
     private readonly Action<long, int> _validateMapping;
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
@@ -1037,7 +1039,13 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
 
         var clusterStart = _layout.GroupStart(groupNumber) + (clusterIndex * sb.BlocksPerCluster);
-        var metadata = ContainsReservedMetadata(clusterStart, sb.BlocksPerCluster);
+        // The published union covers every owner but excludes MMP. Keep the
+        // original scan when no file mapping has needed the index yet.
+        var length = Math.Min(sb.BlocksPerCluster, TotalClusters - clusterStart);
+        var metadata = _reservedMetadata == null
+            ? ContainsReservedMetadata(clusterStart, length)
+            : OverlapsMetadata(clusterStart, checked((int)length))
+                || (MultiMountProtectionBlock is long mmp && (mmp >= clusterStart) && (mmp < clusterStart + length));
         if (allocated == false && metadata)
         {
             throw new IOException($"Invalid ext block bitmap allocation for block {block}");
@@ -1075,16 +1083,25 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         var group = _blockGroups[groupNumber];
         var block = inodeBitmap ? group.InodeBitmapBlock : group.BlockBitmapBlock;
         var kind = inodeBitmap ? "inode" : "block";
-        var flex = (sb.IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0;
-        var groupStart = _layout.GroupStart(groupNumber);
-        // A bitmap occupies one physical block. Distinct metadata blocks may share
-        // a bigalloc cluster, and flex_bg may place them outside their owning group.
-        if (block <= sb.FirstDataBlock || block >= TotalClusters
-            || (!flex && (block < groupStart || block >= groupStart + sb.BlocksPerGroup))
-            || group.InodeBitmapBlock == group.BlockBitmapBlock
-            || ContainsReservedMetadata(block, 1, excludedBitmapGroup: groupNumber))
+
+        // Only the location depends entirely on the mounted descriptors. Always
+        // read and verify initialized bitmap contents again, even after success.
+        ref var validatedGroup = ref (inodeBitmap ? ref _validatedInodeBitmapGroup : ref _validatedBlockBitmapGroup);
+        if (validatedGroup != groupNumber)
         {
-            throw new IOException($"Invalid ext {kind} bitmap location in group {groupNumber}");
+            var flex = (sb.IncompatibleFeatures & IncompatibleFeatures.FlexBlockGroups) != 0;
+            var groupStart = _layout.GroupStart(groupNumber);
+            // A bitmap occupies one physical block. Distinct metadata blocks may share
+            // a bigalloc cluster, and flex_bg may place them outside their owning group.
+            if (block <= sb.FirstDataBlock || block >= TotalClusters
+                || (!flex && (block < groupStart || block >= groupStart + sb.BlocksPerGroup))
+                || group.InodeBitmapBlock == group.BlockBitmapBlock
+                || ContainsReservedMetadata(block, 1, excludedBitmapGroup: groupNumber))
+            {
+                throw new IOException($"Invalid ext {kind} bitmap location in group {groupNumber}");
+            }
+
+            validatedGroup = groupNumber;
         }
 
         var uninitialized = inodeBitmap ? BlockGroupFlags.InodeUninitialized : BlockGroupFlags.BlockUninitialized;

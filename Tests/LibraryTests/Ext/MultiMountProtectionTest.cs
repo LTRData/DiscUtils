@@ -297,6 +297,47 @@ public class MultiMountProtectionTest
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AllocationUnitReservationsSurviveRepeatedQueries(bool mappedRoot, bool lazy)
+    {
+        foreach (var address in new[] { 152, 153, 155, 156 })
+        {
+            var image = AllocationBitmapTest.Image(64, 0x10, false, 0, lazy ? 1 : -1, bigalloc: true);
+            if (mappedRoot)
+            {
+                // A direct claim on the root builds the reservation index at mount.
+                BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan((8 * Block) + 128 + 40), 20);
+            }
+
+            Enable(image, (ulong)address);
+            using var raw = new MemoryStream(image, writable: false);
+            using var fs = new ExtFileSystem(raw);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var position = raw.Position;
+                Assert.False(fs.IsBlockAllocated(151));
+                if (lazy)
+                {
+                    Assert.Equal(address < 156, fs.IsBlockAllocated(152));
+                    Assert.True(fs.IsBlockAllocated(address));
+                    Assert.True(fs.IsBlockAllocated(147)); // Another group's table.
+                    Assert.Equal(position, raw.Position);
+                }
+                else
+                {
+                    Assert.Contains("bitmap allocation", Assert.Throws<IOException>(() => fs.IsBlockAllocated(address)).Message);
+                    Assert.False(fs.IsBlockAllocated(address < 156 ? 156 : 152));
+                }
+
+                Assert.False(fs.IsBlockAllocated(261)); // Clipped final unit.
+            }
+        }
+    }
+
+    [Theory]
     [InlineData(1ul)] // Physical primary superblock with first_data_block zero.
     [InlineData(2ul)]
     [InlineData(3ul)] // Reserved descriptor block.

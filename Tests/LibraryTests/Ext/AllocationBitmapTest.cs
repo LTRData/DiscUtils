@@ -82,6 +82,43 @@ public class AllocationBitmapTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void RepeatedQueriesReadAndVerifyTheNominalPrefixAgain(bool inode)
+    {
+        var image = Image(64, MetadataChecksum, false, 0);
+        var offset = (inode ? 7 : 6) * Block;
+        var end = offset + (inode ? 2 : 16);
+        using var raw = new MemoryStream((byte[])image.Clone());
+        using var fs = new ExtFileSystem(raw);
+        bool Query() => inode ? fs.IsInodeAllocated(11) : fs.IsBlockAllocated(20);
+
+        Assert.True(Query());
+        Assert.Equal(end, raw.Position);
+        raw.Position = offset;
+        raw.WriteByte((byte)(image[offset] ^ 0x80)); // Unrelated bit in the checked prefix.
+        Assert.Contains("bitmap checksum", Assert.Throws<IOException>(() => Query()).Message);
+        Assert.Equal(end, raw.Position);
+        raw.Position = offset;
+        raw.WriteByte(image[offset]);
+        raw.Position = end;
+        raw.WriteByte(0); // Padding is outside the checksum.
+        Assert.True(Query());
+        Assert.Equal(end, raw.Position);
+
+        raw.SetLength(end - 1);
+        Assert.ThrowsAny<IOException>(() => Query());
+        Assert.Equal(end - 1, raw.Position);
+        raw.Write(image, end - 1, image.Length - end + 1);
+        Assert.True(Query());
+        Assert.True(fs.IsInodeAllocated(17));
+        Assert.False(fs.IsBlockAllocated(150));
+        Assert.True(Query());
+        using var reopened = new ExtFileSystem(raw);
+        Assert.True(inode ? reopened.IsInodeAllocated(11) : reopened.IsBlockAllocated(20));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void HighChecksumBitsAreValidatedWhenDescriptorContainsThem(bool inode)
     {
         var image = Image(64, MetadataChecksum, true, 0x12345678);
