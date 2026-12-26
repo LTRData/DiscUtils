@@ -52,8 +52,8 @@ internal struct Inode
 
     public ExtentBlock Extents;
 
-    // Set only for namespace extent trees. Internal readers have their own mapping policies.
-    internal Action<long, int> ValidateExtent;
+    // Set only for namespace mappings. Internal readers have their own mapping policies.
+    internal Action<long, int> ValidateMapping;
     // Logical file/link bytes, or the complete parent word and both directory regions.
     internal byte[] ResidentData { get; }
     private readonly bool _incompleteInlineData;

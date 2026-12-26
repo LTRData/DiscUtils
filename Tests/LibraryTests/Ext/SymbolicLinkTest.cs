@@ -146,6 +146,21 @@ public class SymbolicLinkTest
     }
 
     [Fact]
+    public void ReservedSlowLinkMappingFailsBeforeFollowingTarget()
+    {
+        var image = LinkImage("file", true, false);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(Inode + 40), 4);
+        using var stream = new LinkStream(image);
+        using var fs = new ExtFileSystem(stream);
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("link")).Message);
+        Assert.Throws<IOException>(() => fs.GetRawFileInfoNoFollow(Parts("link")));
+        Assert.Throws<IOException>(() => fs.ReadRawLink(Parts("link")));
+        Assert.Throws<IOException>(() => fs.OpenFile("link", FileMode.Open, FileAccess.Read));
+        Assert.Equal(0, stream.DataReads);
+        Assert.Equal(0, stream.ReferentReads);
+    }
+
+    [Fact]
     public void SlowTargetRequiresAllDeclaredBytes()
     {
         var image = LinkImage("file", true, false);

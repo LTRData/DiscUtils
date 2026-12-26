@@ -184,6 +184,135 @@ public class IndirectFileReadTest
         => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), checked((uint)value));
 
     [Theory]
+    [InlineData(40, 2)]
+    [InlineData(40, 3)]
+    [InlineData(84, 4)]
+    [InlineData(84, 5)]
+    [InlineData(84, 6)]
+    public void ReservedDirectWordsFailEvenBeyondEof(int field, int pointer)
+    {
+        var image = MappedImage(0);
+        Put(image, FileInode + field, pointer);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("tail"));
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetFileInfoNoFollow("tail")).Message);
+        Assert.Throws<IOException>(() => fs.OpenFile("tail", FileMode.Open, FileAccess.Read));
+        Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tail"));
+    }
+
+    [Theory]
+    [InlineData(4096, 2)]
+    [InlineData(65536, 6)]
+    public void ReservedLastIndirectSlotDoesNotInvalidatePrecedingHole(int size, int shift)
+    {
+        var source = CreateImage();
+        var image = new byte[11 * size];
+        Array.Copy(source, Block, image, Block, Block);
+        Array.Copy(source, 2 * Block, image, size, Block);
+        Array.Copy(source, 5 * Block, image, 5 * size, 2 * Block);
+        Array.Copy(source, 7 * Block, image, 7 * size, Block);
+        Put(image, Block, size / 128);
+        Put(image, Block + 4, 11);
+        Put(image, Block + 20, 0);
+        Put(image, Block + 24, shift);
+        Put(image, Block + 28, shift);
+        Put(image, Block + 40, size / 128);
+        Put(image, (5 * size) + 128 + 4, size);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan((7 * size) + 28), (ushort)(size - 24));
+        var inode = (5 * size) + (10 * 128);
+        var length = (12 + (size / 4)) * size;
+        Put(image, inode + 4, length);
+        Put(image, inode + 88, 9);
+        Put(image, (10 * size) - 4, 4);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        file.Position = length - size - 1;
+        Assert.Equal(0, file.ReadByte());
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => file.ReadByte()).Message);
+        Assert.Empty(file.GetExtentsInRange(length - size - 1, 1));
+    }
+
+    [Fact]
+    public void ReservedRootDirectoryWordRejectsMount()
+    {
+        var image = MappedImage(0);
+        Put(image, (5 * Block) + 128 + 40, 3);
+        using var raw = new MemoryStream(image, writable: false);
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+    }
+
+    [Fact]
+    public void ReservedSiblingAndUnusedRootDoNotBlockSelectedReads()
+    {
+        var image = MappedImage(12);
+        Put(image, FileInode + 4, 15 * Block);
+        Put(image, FileInode + 92, 3);
+        Put(image, Inner + 4, 4);
+        Put(image, Inner + 8, 8);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        using var ranges = file.Extents.GetEnumerator();
+        Assert.True(ranges.MoveNext());
+        Assert.Equal(new StreamExtent(12 * Block, Block), ranges.Current);
+        Assert.Throws<IOException>(() => ranges.MoveNext());
+        Assert.Throws<IOException>(() => fs.PathToExtents("tail").ToArray());
+        file.Position = 14 * Block;
+        Assert.Equal(97, file.ReadByte());
+        Assert.Single(file.GetExtentsInRange(12 * Block, Block));
+        Put(image, Inner + 4, 0);
+        Assert.Equal(2, fs.GetAllocatedClustersCount("tail"));
+    }
+
+    private const int FirstTriple = FirstDouble + (256 * 256);
+
+    [Theory]
+    [InlineData(12, FileInode + 88, 0)]
+    [InlineData(12, Inner, 1)]
+    [InlineData(FirstDouble, FileInode + 92, 0)]
+    [InlineData(FirstDouble, Outer, 1)]
+    [InlineData(FirstDouble, Inner, 2)]
+    [InlineData(FirstTriple, FileInode + 96, 0)]
+    [InlineData(FirstTriple, 11 * Block, 1)]
+    [InlineData(FirstTriple, Outer, 2)]
+    [InlineData(FirstTriple, Inner, 3)]
+    public async Task ReservedIndirectAddressFailsBeforeTargetSeek(int logical, int field, int seeks)
+    {
+        var image = MappedImage(logical);
+        if (logical == FirstTriple)
+        {
+            Put(image, Block + 4, 12);
+            Put(image, FileInode + 92, 0);
+            Put(image, FileInode + 96, 11);
+            Put(image, 11 * Block, 10);
+        }
+
+        Put(image, field, 5);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        var bytes = new byte[] { 0xcc };
+        file.Position = logical * Block;
+        raw.Seeks = 0;
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => file.Read(bytes, 0, 1)).Message);
+        Assert.Equal(seeks, raw.Seeks);
+        raw.Seeks = 0;
+        await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1));
+        Assert.Equal(seeks, raw.Seeks);
+#if NETCOREAPP
+        Assert.Throws<IOException>(() => file.Read(bytes.AsSpan()));
+        await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory()).AsTask());
+#endif
+        Assert.Equal(logical * Block, file.Position);
+        Assert.Equal(0xcc, bytes[0]);
+        Assert.Throws<IOException>(() => file.GetExtentsInRange(file.Position, 1).ToArray());
+        Assert.Throws<IOException>(() => fs.PathToClusters("tail").ToArray());
+        Assert.Throws<IOException>(() => fs.PathToExtents("tail").ToArray());
+    }
+
+    [Theory]
     [InlineData(40, 1)]
     [InlineData(40, Blocks)]
     [InlineData(84, 1)]

@@ -174,6 +174,25 @@ public class InodeValidationTest
     }
 
     [Fact]
+    public void ReservedMappingPreservesTypeOnlyAliasesAndRecursiveBoundaries()
+    {
+        var image = Image();
+        Put32(image, FileOffset + 40, 4);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("alias"));
+        Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => fs.GetUnixFileInfo("file")).Message);
+        Assert.Throws<IOException>(() => fs.GetFileLength("alias"));
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
+
+        image = Image();
+        const int child = FileOffset + 128;
+        Put16(image, child, 0x41ed);
+        Put32(image, child + 40, 4);
+        CheckRecursiveRefusal(image, false, "reserved metadata");
+    }
+
+    [Fact]
     public void ReservedDirectoryCannotBeEnteredOrReachedThroughALink()
     {
         var image = Image();

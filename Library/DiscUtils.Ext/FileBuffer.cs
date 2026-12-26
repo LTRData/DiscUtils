@@ -69,11 +69,18 @@ internal class FileBuffer : Buffer, IFileBuffer
         }
     }
 
-    private long BlockOffset(uint block)
+    private long BlockOffset(uint block, bool direct = false)
     {
         ValidateBlock(_context.SuperBlock, block);
         if (block != 0)
         {
+            // Namespace direct slots were checked together at inode construction.
+            // Internal readers still need their own per-transfer checks.
+            if (!direct)
+            {
+                _inode.ValidateMapping?.Invoke(block, 1);
+            }
+
             _validateBlock?.Invoke(block);
         }
 
@@ -154,7 +161,7 @@ internal class FileBuffer : Buffer, IFileBuffer
         var entries = (long)_context.SuperBlock.BlockSize / sizeof(uint);
         count = 1;
         var path = GetBlockPath(logical);
-        var offset = BlockOffset(path.Block);
+        var offset = BlockOffset(path.Block, direct: !path.Inner.HasValue);
         if (path.Top.HasValue)
         {
             if (offset == 0)
@@ -197,7 +204,7 @@ internal class FileBuffer : Buffer, IFileBuffer
     private async ValueTask<long> ResolveBlockAsync(long logical, CancellationToken cancellationToken)
     {
         var path = GetBlockPath(logical);
-        var offset = BlockOffset(path.Block);
+        var offset = BlockOffset(path.Block, direct: !path.Inner.HasValue);
         if (offset != 0 && path.Top.HasValue)
         {
             _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
@@ -281,7 +288,7 @@ internal class FileBuffer : Buffer, IFileBuffer
             yield break;
         }
 
-        var offset = BlockOffset(pointer);
+        var offset = BlockOffset(pointer, direct: logical < _inode.DirectBlocks.Length);
         var blockSize = _context.SuperBlock.BlockSize;
         if (depth == 0)
         {

@@ -55,12 +55,12 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private readonly GroupDescriptorLayout _layout;
     private readonly Encoding _volumeNameEncoding;
     private StreamExtent[] _reservedMetadata;
-    private readonly Action<long, int> _validateExtent;
+    private readonly Action<long, int> _validateMapping;
 
     public VfsExtFileSystem(Stream stream, FileSystemParameters parameters)
         : base(new ExtFileSystemOptions(parameters))
     {
-        _validateExtent = ValidateExtent;
+        _validateMapping = ValidateMapping;
         _volumeNameEncoding = parameters?.FileNameEncoding;
         stream.Position = 1024;
 
@@ -882,12 +882,25 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             throw new IOException($"Reserved ext attribute block pointer for inode {inodeNum}: {inode.AttributeBlock}");
         }
 
-        if ((role is InodeRole.Namespace or InodeRole.Root) && ((inode.Flags & InodeFlags.ExtentsUsed) != 0))
+        if (role is InodeRole.Namespace or InodeRole.Root)
         {
-            inode.ValidateExtent = _validateExtent;
+            // The decoder has already checked all twelve direct addresses numerically.
+            // Check even unused direct slots here, but select indirect roots lazily.
+            if (inode.DirectBlocks is not null)
+            {
+                foreach (var block in inode.DirectBlocks)
+                {
+                    if (block != 0)
+                    {
+                        ValidateMapping(block, 1);
+                    }
+                }
+            }
+
+            inode.ValidateMapping = _validateMapping;
         }
 
-        inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty, inode.ValidateExtent);
+        inode.Extents.ValidateEntries(superBlock, ReadOnlySpan<long>.Empty, inode.ValidateMapping);
         // Internal readers consume mapped blocks directly, outside namespace open checks.
         if ((role is InodeRole.Journal or InodeRole.Orphan or InodeRole.AttributeValue)
             && (inode.Flags & InodeFlags.Encrypted) != 0)
@@ -903,7 +916,7 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     private bool IsReservedAttributeBlock(long block)
         => block == MultiMountProtectionBlock || OverlapsMetadata(block, 1);
 
-    private void ValidateExtent(long block, int count)
+    private void ValidateMapping(long block, int count)
     {
         if (OverlapsMetadata(block, count))
         {
