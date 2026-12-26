@@ -121,7 +121,7 @@ public partial class HtreeTest
         Assert.True(fs.FileExists("b"));
         Assert.Equal("b", Path.GetFileName(Assert.Single(fs.GetFiles("", "*", SearchOption.AllDirectories))));
         Assert.DoesNotContain(2, raw.Blocks);
-        Assert.Equal(listFirst ? 2 : 6, raw.Blocks.Count);
+        Assert.Equal(listFirst ? new[] { 0, 1 } : new[] { 0, 1, 1, 0, 1 }, raw.Blocks);
     }
 
     [Theory]
@@ -756,8 +756,10 @@ public partial class HtreeTest
         Name(image, block, "ä"u8);
         using var raw = new TraceStream(image, Block);
         using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.Exists("absent"));
+        raw.Blocks.Clear();
         Assert.True(fs.FileExists("ä"));
-        Assert.Equal(new[] { 0, block }, raw.Blocks);
+        Assert.Equal(new[] { block }, raw.Blocks);
         Assert.Contains("ä", fs.GetFiles("").Select(Path.GetFileName));
         Assert.True(fs.FileExists("ä"));
     }
@@ -994,6 +996,96 @@ public partial class HtreeTest
         Assert.Equal(11, fs.GetRawFileInfo(["c"u8.ToArray(), "x"u8.ToArray()]).UnixInfo.Inode);
     }
 
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(4096)]
+    [InlineData(65536)]
+    public void DeepProbesRetainOnlyTwoNodesAndAlwaysReadCandidateLeaves(int size)
+    {
+        var image = DeepIndex(size);
+        var original = (byte[])image.Clone();
+        using var raw = new TraceStream(image, size);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(new[] { 0, 5, 3, 1 }, raw.Blocks);
+        raw.Blocks.Clear();
+        Assert.True(fs.FileExists("c"));
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(new[] { 6, 4, 2, 5, 3, 1 }, raw.Blocks);
+
+        // A failed switch of views cannot evict the successful string probe.
+        raw.Blocks.Clear();
+        raw.FailBlock = 2;
+        Assert.Throws<EndOfStreamException>(() => fs.GetRawFileInfo(["c"u8.ToArray()]));
+        Assert.Equal(new[] { 0, 6, 4, 2 }, raw.Blocks);
+        raw.Blocks.Clear();
+        Assert.False(fs.Exists("a"));
+        Assert.DoesNotContain(0, raw.Blocks);
+        var miss = raw.Blocks.ToArray();
+        raw.Blocks.Clear();
+        Assert.False(fs.Exists("a"));
+        Assert.Equal(miss.Last(), Assert.Single(raw.Blocks));
+        Assert.Equal(original, image);
+    }
+
+    [Fact]
+    public void SharedLowerNodeMustBeValidatedAgainstEachInheritedBoundary()
+    {
+        var image = DeepIndex();
+        Slots(Data(image, 6), 8, true, 3);
+        Split(Data(image, 3), 8, true, 0x7fffffff);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        for (var pass = 0; pass < 2; pass++)
+        {
+            raw.Blocks.Clear();
+            Assert.Contains("decreasing", Assert.Throws<IOException>(() => fs.FileExists("c")).Message);
+            Assert.Equal(new[] { 6, 3 }, raw.Blocks);
+        }
+    }
+
+    [Fact]
+    public void WarmProbeFailurePreservesPriorNodesAndRetriesUnpublishedOnes()
+    {
+        using var raw = new TraceStream(TwoNodes(0x80000000), Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("b"));
+        raw.Blocks.Clear();
+        raw.FailBlock = 2;
+        Assert.Throws<EndOfStreamException>(() => fs.FileExists("c"));
+        Assert.True(fs.FileExists("c"));
+        Assert.Equal(new[] { 4, 2, 4, 2 }, raw.Blocks);
+
+        raw.Blocks.Clear();
+        raw.FailBlock = 0;
+        Assert.True(fs.FileExists("b"));
+        Assert.True(fs.FileExists("c"));
+        Assert.Equal(new[] { 1, 2 }, raw.Blocks);
+        Assert.Throws<EndOfStreamException>(() => fs.GetFiles("").ToArray());
+        Assert.Equal(new[] { 1, 2, 0 }, raw.Blocks);
+        raw.Blocks.Clear();
+        Assert.True(fs.FileExists("b"));
+        Assert.Equal(new[] { 1 }, raw.Blocks);
+        Assert.Equal(2, fs.GetFiles("").Count());
+    }
+
+    [Fact]
+    public void WarmCollisionMissRevalidatesBothLeavesAndRetriesAfterFailure()
+    {
+        var image = TwoNodes(0x039c796d);
+        Name(image, 1, "x"u8);
+        using var raw = new TraceStream(image, Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.False(fs.Exists("b"));
+        Assert.Equal(new[] { 0, 3, 1, 4, 2 }, raw.Blocks);
+        raw.Blocks.Clear();
+        raw.FailBlock = 2;
+        Assert.Throws<EndOfStreamException>(() => fs.Exists("b"));
+        Assert.False(fs.Exists("b"));
+        Assert.Equal(new[] { 1, 2, 1, 2 }, raw.Blocks);
+    }
+
     private static byte[] TwoNodes(uint boundary, bool checksum = true)
     {
         var image = Image(checksum: checksum, node: true);
@@ -1032,7 +1124,8 @@ public partial class HtreeTest
             Assert.Equal(11, fs.GetRawFileInfo([Encoding.ASCII.GetBytes(unrelated)]).UnixInfo.Inode);
             raw.Blocks.Clear();
             Assert.Contains("decreasing", Assert.Throws<IOException>(() => fs.FileExists(selected)).Message);
-            Assert.Equal(new[] { 0, node }, raw.Blocks);
+            // The second raw hit uses lastMatch and leaves the string view warm.
+            Assert.Equal(pass == 0 ? new[] { 0, node } : new[] { node }, raw.Blocks);
             raw.Blocks.Clear();
             Assert.True(fs.FileExists(unrelated));
             Assert.DoesNotContain(node, raw.Blocks);
@@ -1253,7 +1346,9 @@ public partial class HtreeTest
         using var fs = new ExtFileSystem(raw);
         Assert.False(fs.Exists("b"));
         Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);
+        raw.Blocks.Clear();
         Assert.Throws<FileNotFoundException>(() => fs.OpenFile("b", FileMode.Open, FileAccess.Read));
+        Assert.Equal(new[] { 1, 2 }, raw.Blocks);
         raw.Blocks.Clear();
         Assert.Throws<FileNotFoundException>(() => fs.OpenRawFile(["b"u8.ToArray()]));
         Assert.Equal(new[] { 0, 1, 2 }, raw.Blocks);

@@ -8,7 +8,7 @@ using DiscUtils.Streams;
 namespace DiscUtils.Ext;
 
 /// <summary>Reads either all index slots or just the candidate path and its continuations.</summary>
-internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockCount, uint seed)
+internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockCount, uint seed, bool cacheProbe)
 {
     internal readonly struct Slot(uint hash, uint block)
     {
@@ -16,6 +16,42 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
         internal uint Block { get; } = block;
     }
 
+    // Slot zero includes the inherited lower boundary, including the continuation bit.
+    // The upper boundary is checked by the walker on every visit.
+    private readonly struct Node(int level, Slot index, Slot[] slots)
+    {
+        internal Slot[] Slots { get; } = slots;
+
+        internal bool Matches(int childLevel, Slot child)
+            => level == childLevel && index.Block == child.Block && index.Hash == child.Hash;
+    }
+
+    /// <summary>
+    /// A successful probe owns only decoded, immutable index slots. Copy recency into
+    /// the new walk so a failed probe cannot evict nodes or publish partial results.
+    /// </summary>
+    internal sealed class ProbeSnapshot(object owner, Htree tree)
+    {
+        private readonly Slot[] root = tree.root;
+        private readonly byte depth = tree.depth;
+        private readonly int version = tree.version;
+        private readonly Node recent = tree.recent;
+        private readonly Node previous = tree.previous;
+
+        internal object Owner { get; } = owner;
+
+        internal void Restore(Htree target)
+        {
+            target.root = root;
+            target.depth = depth;
+            target.version = version;
+            target.recent = recent;
+            target.previous = previous;
+        }
+    }
+
+    private Node recent;
+    private Node previous;
     private Slot[] root;
     private HashSet<uint> probeNodes;
     private byte depth;
@@ -81,7 +117,7 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             var children = new Dictionary<uint, Slot[]>();
             foreach (var (index, _, upper) in pending.OrderBy(item => item.Index.Block))
             {
-                children.Add(index.Block, ReadChildren(index, upper));
+                children.Add(index.Block, ReadChildren(index, upper, 2));
             }
 
             foreach (var (index, parent, upper) in pending)
@@ -97,9 +133,27 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             pending.Clear();
         }
 
-        Slot[] ReadChildren(Slot index, uint? upper)
+        Slot[] ReadChildren(Slot index, uint? upper, int level)
         {
-            var children = ReadIndex(content, buffer, index, key.HasValue);
+            Slot[] children;
+            if (cacheProbe)
+            {
+                if (!recent.Matches(level, index))
+                {
+                    var next = previous.Matches(level, index)
+                        ? previous
+                        : new Node(level, index, ReadIndex(content, buffer, index, true));
+                    previous = recent;
+                    recent = next;
+                }
+
+                children = recent.Slots;
+            }
+            else
+            {
+                children = ReadIndex(content, buffer, index, key.HasValue);
+            }
+
             if (superBlock.HasMetadataChecksum && children[^1].Hash > upper)
             {
                 throw Invalid(index.Block, "decreasing hash boundary");
@@ -188,7 +242,7 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
                     continue;
                 }
 
-                var children = ReadChildren(child, limit);
+                var children = ReadChildren(child, limit, level + 1);
                 if (RequiresScan)
                 {
                     yield break;

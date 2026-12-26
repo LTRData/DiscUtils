@@ -127,6 +127,9 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private Listing legacy;
     private DirEntry lastMatch;
 
+    // Identify this view without keeping the directory or its listings alive.
+    private object probeOwner;
+
     private bool VerifyLeaves => Context.SuperBlock.HasMetadataChecksum
         && (Inode.Flags & InodeFlags.IndexedDirectory) == 0;
 
@@ -323,13 +326,32 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             throw new IOException($"Invalid ext directory index in empty inode {InodeNumber}");
         }
 
-        var tree = new Htree(Context.SuperBlock, InodeNumber, Inode.FileSize / size, Inode.ChecksumSeed);
+        var cacheProbe = lookup && !casefold && Context.SuperBlock.HasMetadataChecksum;
+        var tree = new Htree(Context.SuperBlock, InodeNumber, Inode.FileSize / size, Inode.ChecksumSeed, cacheProbe);
+        if (cacheProbe)
+        {
+            probeOwner ??= new object();
+            if (Context.LastProbe is { } snapshot && snapshot.Owner == probeOwner)
+            {
+                snapshot.Restore(tree);
+                return tree;
+            }
+        }
+
         tree.ReadRoot(FileContent, buffer, lookup);
         return tree;
     }
 
     private bool NeedsIdentityCheck(string name)
         => Context.Options.FileNameEncoding != Encoding.UTF8 || name.IndexOf('_') >= 0 || name.IndexOf('\ufffd') >= 0;
+
+    private void PublishProbe(Htree tree)
+    {
+        if (probeOwner != null)
+        {
+            Context.LastProbe = new Htree.ProbeSnapshot(probeOwner, tree);
+        }
+    }
 
     private DirEntry LookupIndexed(string name, byte[] bytes, string key)
     {
@@ -423,6 +445,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                     // matching leaf and its entire candidate prefix are now valid.
                     if (!casefold)
                     {
+                        PublishProbe(tree);
                         lastMatch = match;
                     }
 
@@ -436,6 +459,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 // Unicode data. Only an exhausted, clean probe permits this retry.
                 if (!casefold || (Context.SuperBlock.EncodingFlags & 2) != 0)
                 {
+                    PublishProbe(tree);
                     return null;
                 }
 
@@ -981,6 +1005,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         listing = null;
         legacy = null;
         lastMatch = null;
+        probeOwner = null;
         verifiedPrefix = null;
 
         throw new NotImplementedException();

@@ -34,5 +34,8 @@ internal class Context : VfsContext
 
     public override Stream RawStream { get; set; }
 
+    // One directory view per mount. Successful probes replace the entire snapshot.
+    internal Htree.ProbeSnapshot LastProbe { get; set; }
+
     public SuperBlock SuperBlock { get; set; }
 }
