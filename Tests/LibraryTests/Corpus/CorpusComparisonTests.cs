@@ -74,11 +74,11 @@ public class CorpusComparisonTests
         public override int ReadByte() => throw new IOException("read");
     }
 
-    private static string Compare(string text, Func<CorpusSession.Image> open, int differences, CorpusLimits? limits = null, string? extFixture = null)
+    private static string Compare(string text, Func<CorpusSession.Image> open, int differences, CorpusLimits? limits = null, bool extReference = false)
     {
         using var output = new StringWriter();
         var report = new CorpusReport(output);
-        CorpusFixture.Compare(report, () => new StringReader(text), open, extFixture, requestedLimits: limits ?? CorpusLimits.Default);
+        CorpusComparison.Compare(report, () => new StringReader(text), open, extReference, requestedLimits: limits ?? CorpusLimits.Default);
         var rows = output.ToString();
         Assert.Contains($"result\t/\tdifferences={differences} ", rows);
         Assert.Equal(differences, report.Count);
@@ -336,7 +336,7 @@ public class CorpusComparisonTests
             {"path":"/file","type":"file","owner":{"uid":4294967295,"gid":0},"ctime":"1969-12-31T23:59:59.000000199Z","btime":"1970-01-01T00:00:00.1073741823Z"}
             {"path":"/dir","type":"dir","atime":"1970-01-01T00:00:00.0Z"}
             """;
-        var rows = Compare(view, TimeReader, 0, extFixture: "synthetic");
+        var rows = Compare(view, TimeReader, 0, extReference: true);
         Assert.Contains("normalized\t/file\tbtime", rows);
         Assert.Contains("ctime available=1 attempted=1 compared=1 matched=1", rows);
         Assert.Contains("owner available=1 attempted=1 compared=1 matched=1", rows);
@@ -364,7 +364,7 @@ public class CorpusComparisonTests
     {
         var rows = Compare(LinkRoot + $$"""
             {"path":"/link","type":"symlink","btime":"{{timestamp}}","target":"gone"}
-            """, () => LinkReader("gone"), 1, extFixture: "synthetic");
+            """, () => LinkReader("gone"), 1, extReference: true);
         Assert.Contains("reference\t/link\tbtime invalid", rows);
         Assert.Contains("target available=1 attempted=1 compared=1 matched=1", rows);
     }
@@ -390,7 +390,7 @@ public class CorpusComparisonTests
             {"path":"/file","type":"file","btime":"1970-01-01T00:00:00.{{fraction}}Z"}
             {"path":"/dir","type":"dir"}
             """;
-        var rows = Compare(view, TimeReader, 1, extFixture: "synthetic");
+        var rows = Compare(view, TimeReader, 1, extReference: true);
         Assert.Equal(normalized, rows.Contains("normalized\t/file\tbtime"));
         Assert.Contains("btime available=1 attempted=1 compared=1 matched=0", rows);
     }
@@ -1223,6 +1223,18 @@ public class CorpusComparisonTests
         Assert.Contains("mapping-read-probe available=1 attempted=1 compared=0 matched=0", rows);
         Assert.Contains("error.FS_IOC_FIEMAP available=1 attempted=0 compared=0 matched=0", rows);
         Assert.DoesNotContain("error.read available", rows);
+    }
+
+    [Fact]
+    public void UnavailableIsolatedProbeCannotVerifyHoleSamples()
+    {
+        var rows = Compare(Root + "\n" + """
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"EBADMSG"},"content":{"holes":[[0,3]]}}
+            """, () => new(new Reader("sparse")), 0, extReference: true);
+
+        Assert.Contains("unobserved\t/sparse\thole reads require process isolation", rows);
+        Assert.Contains("mapping-read-probe available=1 attempted=0 compared=0 matched=0", rows);
+        Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", rows);
     }
 
     [Fact]

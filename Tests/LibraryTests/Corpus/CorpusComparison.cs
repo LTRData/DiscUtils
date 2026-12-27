@@ -17,8 +17,8 @@ namespace LibraryTests.Corpus;
 /// <summary>Consume the parent-first reference walk with ambiguous paths identified in advance.
 /// Only a complete listing on both sides can establish absence. Never descend into an unexpected
 /// or unresolved subtree.</summary>
-internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, string? extFixture,
-    CorpusNames names, CorpusLimits limits)
+internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, bool extReference,
+    CorpusNames names, CorpusLimits limits, Action<string, string, long[], bool>? isolatedProbe)
 {
     private const int MaxDepth = 64;
     private int _absentBirthTimes;
@@ -29,7 +29,72 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
 
     private static object? Get(Row? row, string key) => row != null && row.TryGetValue(key, out var value) ? value : null;
 
-    internal void Walk(TextReader reader, string? label, bool mounted)
+    /// <summary>Compare a repeatable reference view with independently opened reader instances.
+    /// An Ext reference can require Ext-specific evidence even when the reader fails to open.
+    /// </summary>
+    internal static void Compare(CorpusReport report, Func<TextReader> view, Func<CorpusSession.Image> open,
+        bool extReference, CorpusLimits? requestedLimits = null, Action<string, string, long[], bool>? isolatedProbe = null)
+    {
+        try
+        {
+            var limits = requestedLimits ?? CorpusLimits.FromEnvironment();
+            limits.Validate();
+            using var reader = view();
+            var headerLine = reader.ReadLine() ?? throw new InvalidDataException("Empty view");
+            var header = (Dictionary<string, object?>)MiniJson.Parse(headerLine)!;
+            var volume = (Dictionary<string, object?>)header["volume"]!;
+            var state = DatasetManifest.Str(volume, "state");
+            if (state != null && state != "refused")
+            {
+                throw new InvalidDataException($"Unknown view state '{state}'");
+            }
+
+            report.Note("reference", "/", state ?? "listed");
+            if (limits != CorpusLimits.Default)
+            {
+                report.Note("resource-budget", "/", limits.Describe());
+            }
+
+            // Discover repeated displays and directories requiring exact byte comparisons
+            // before starting the reader-operation budget.
+            var names = new CorpusNames();
+            if (state != "refused")
+            {
+                names.Scan(reader);
+            }
+
+            using var session = new CorpusSession(report, open, limits);
+            var mounted = session.Open(state == "refused");
+            report.FinishEntry("/");
+            if (state == "refused")
+            {
+                if (reader.ReadLine() != null)
+                {
+                    report.Fail("view", "/", "Refused volume has tree records");
+                }
+
+                return;
+            }
+
+            using var walk = view();
+            if (walk.ReadLine() != headerLine)
+            {
+                throw new InvalidDataException("Reference header changed during comparison");
+            }
+
+            new CorpusComparison(report, session, extReference, names, limits, isolatedProbe).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
+        }
+        catch (Exception ex)
+        {
+            report.Fail("setup", "/", ex.ToString());
+        }
+        finally
+        {
+            report.Finish();
+        }
+    }
+
+    private void Walk(TextReader reader, string? label, bool mounted)
     {
         if (label != null)
         {
@@ -186,9 +251,9 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             Available("size", "link-length", unsupported: !session.SupportsLinkMetadata);
         }
 
-        var extAttributes = session.IsExt || extFixture != null;
-        Available("xattrs", unsupported: !extAttributes);
-        if (extAttributes && (Get(entry, "xattrs") != null || errors != null))
+        var isExt = session.IsExt || extReference;
+        Available("xattrs", unsupported: !isExt);
+        if (isExt && (Get(entry, "xattrs") != null || errors != null))
         {
             ExtAttributeComparison.Account(report, Get(entry, "xattrs"), errors);
         }
@@ -198,8 +263,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             Available("size", "length");
             var content = Get(entry, "content") as Row;
             if (Get(content, "sha256") != null) { report.Field("content").Available++; }
-            var ext = extFixture != null || session.IsExt;
-            if (ext && Number(Get(entry, "size")) > 0 && Get(content, "holes") is List<object?>)
+            if (isExt && Number(Get(entry, "size")) > 0 && Get(content, "holes") is List<object?>)
             {
                 report.Field("hole-map").Available++;
             }
@@ -207,7 +271,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             if (Get(content, "holes") is List<object?> { Count: > 0 })
             {
                 report.Field("hole-sample").Available++;
-                if (!ext)
+                if (!isExt)
                 {
                     report.Unsupported("hole-map");
                 }
@@ -235,7 +299,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             }
             if (error.Key is not ("open" or "read" or "lstat" or "readdir")
                 && (error.Key != "readlink" || !session.SupportsLinkMetadata)
-                && !(extAttributes && ExtAttributeComparison.IsOperation(error.Key)))
+                && !(isExt && ExtAttributeComparison.IsOperation(error.Key)))
             {
                 report.Unsupported("error." + error.Key);
             }
@@ -563,7 +627,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             return;
         }
 
-        if (reference is not string iso || !TryExtTime(iso, extFixture != null && field == "btime", out var expected, out var carried))
+        if (reference is not string iso || !TryExtTime(iso, extReference && field == "btime", out var expected, out var carried))
         {
             report.Fail("reference", path, $"{field} invalid UTC timestamp {reference}");
             return;
@@ -778,13 +842,16 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
             }
 
             // Preserve isolation even for the FIEMAP observer's extent cap.
-            if (extFixture != null && (mappingError || Get(errors, "FS_IOC_FIEMAP") != null))
+            if (extReference && (mappingError || Get(errors, "FS_IOC_FIEMAP") != null))
             {
-#if NETCOREAPP
-                Ext4HoleProbe.RunInChild(report, extFixture, path, name, offsets, mappingError);
-#else
-                report.Note("unobserved", path, "hole reads require process isolation after mapping error or limit");
-#endif
+                if (isolatedProbe is null)
+                {
+                    report.Note("unobserved", path, "hole reads require process isolation after mapping error or limit");
+                }
+                else
+                {
+                    isolatedProbe(path, name, offsets, mappingError);
+                }
             }
             else if (mappingError)
             {

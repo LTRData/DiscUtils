@@ -125,8 +125,13 @@ internal static class CorpusFixture
     {
         using var output = CreateReport(fixture);
         var report = new CorpusReport(output);
-        Compare(report, () => new StreamReader(OpenFixtureFile(Path.Combine(Folder(fs)!, fixture + ".view.jsonl"))),
-            () => OpenImage(fs, fixture, s => open(s)), fs == "ext4" ? fixture : null);
+        Action<string, string, long[], bool>? isolatedProbe = null;
+#if NETCOREAPP
+        isolatedProbe = (path, name, offsets, observeOnly) =>
+            Ext4HoleProbe.RunInChild(report, fixture, path, name, offsets, observeOnly);
+#endif
+        CorpusComparison.Compare(report, () => new StreamReader(OpenFixtureFile(Path.Combine(Folder(fs)!, fixture + ".view.jsonl"))),
+            () => OpenImage(fs, fixture, s => open(s)), fs == "ext4", isolatedProbe: isolatedProbe);
 
         Assert.True(report.Count == 0, report.Summary(fixture));
     }
@@ -170,68 +175,6 @@ internal static class CorpusFixture
         {
             disk.Dispose();
             throw;
-        }
-    }
-
-    internal static void Compare(CorpusReport report, Func<TextReader> view, Func<CorpusSession.Image> open,
-        string? extFixture = null, CorpusLimits? requestedLimits = null)
-    {
-        try
-        {
-            var limits = requestedLimits ?? CorpusLimits.FromEnvironment();
-            limits.Validate();
-            using var reader = view();
-            var headerLine = reader.ReadLine() ?? throw new InvalidDataException("Empty view");
-            var header = (Dictionary<string, object?>)MiniJson.Parse(headerLine)!;
-            var volume = (Dictionary<string, object?>)header["volume"]!;
-            var state = DatasetManifest.Str(volume, "state");
-            if (state != null && state != "refused")
-            {
-                throw new InvalidDataException($"Unknown view state '{state}'");
-            }
-
-            report.Note("reference", "/", state ?? "listed");
-            if (limits != CorpusLimits.Default)
-            {
-                report.Note("resource-budget", "/", limits.Describe());
-            }
-
-            // Discover repeated displays and directories requiring exact byte comparisons
-            // before starting the reader-operation budget.
-            var names = new CorpusNames();
-            if (state != "refused")
-            {
-                names.Scan(reader);
-            }
-
-            using var session = new CorpusSession(report, open, limits);
-            var mounted = session.Open(state == "refused");
-            report.FinishEntry("/");
-            if (state == "refused")
-            {
-                if (reader.ReadLine() != null)
-                {
-                    report.Fail("view", "/", "Refused volume has tree records");
-                }
-
-                return;
-            }
-
-            using var walk = view();
-            if (walk.ReadLine() != headerLine)
-            {
-                throw new InvalidDataException("Reference header changed during comparison");
-            }
-
-            new CorpusComparison(report, session, extFixture, names, limits).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
-        }
-        catch (Exception ex)
-        {
-            report.Fail("setup", "/", ex.ToString());
-        }
-        finally
-        {
-            report.Finish();
         }
     }
 }
