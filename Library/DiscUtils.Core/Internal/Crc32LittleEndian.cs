@@ -24,7 +24,7 @@ using System;
 using System.Collections.Immutable;
 #if NET8_0_OR_GREATER
 using System.Numerics;
-using System.Runtime.InteropServices;
+using DiscUtils.Streams;
 #endif
 
 namespace DiscUtils.Internal;
@@ -68,17 +68,17 @@ internal sealed class Crc32LittleEndian : Crc32
     internal static uint ComputeRaw(Crc32Algorithm algorithm, uint initial, ReadOnlySpan<byte> buffer)
     {
 #if NET8_0_OR_GREATER
-        // CRC32C consumes the least significant byte first. Use native words
-        // only on little-endian hosts, retaining the byte table elsewhere.
+        // A metadata slice can begin at any byte. Read complete words without
+        // requiring alignment, in the least-significant-byte-first CRC32C order.
         if (algorithm == Crc32Algorithm.Castagnoli && BitConverter.IsLittleEndian)
         {
-            var words = MemoryMarshal.Cast<byte, ulong>(buffer);
-            foreach (var word in words)
+            while (buffer.Length >= sizeof(ulong))
             {
-                initial = BitOperations.Crc32C(initial, word);
+                initial = BitOperations.Crc32C(initial, EndianUtilities.ToUInt64LittleEndian(buffer));
+                buffer = buffer[sizeof(ulong)..];
             }
 
-            foreach (var value in buffer[(words.Length * sizeof(ulong))..])
+            foreach (var value in buffer)
             {
                 initial = BitOperations.Crc32C(initial, value);
             }
