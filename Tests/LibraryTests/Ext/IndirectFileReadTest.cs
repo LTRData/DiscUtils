@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 #if NETCOREAPP
@@ -142,6 +143,94 @@ public class IndirectFileReadTest
         Assert.Equal(new StreamExtent[] { new(12 * Block, Block), new(13 * Block, Block), new(15 * Block, 1) }, sequence);
     }
 
+    [Theory]
+    [InlineData(Blocks)]
+    [InlineData(5)]
+    [InlineData(0)]
+    public void MappingFailureStopsAtTheSelectedWordAndAllowsRepair(int badPointer)
+    {
+        var image = MappedImage(12);
+        Put(image, FileInode + 4, (13 * Block) + 3);
+        Put(image, FileInode + 84, 8);
+        Put(image, Inner + 4, 8);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["tail"u8.ToArray()]);
+        file.Position = 17;
+        raw.Maximum = 1;
+
+        void Check(IEnumerable<long> sequence, int prefix)
+        {
+            raw.Seeks = 0;
+            Assert.Equal(prefix, sequence.Take(prefix).Count());
+            Assert.Equal(1, raw.Seeks);
+            using var iterator = sequence.GetEnumerator();
+            for (var i = 0; i < prefix; i++)
+            {
+                Assert.True(iterator.MoveNext());
+            }
+
+            // Damage a future word only after the preceding result was returned.
+            if (badPointer == 0)
+            {
+                raw.StopAt = Inner + 6;
+            }
+            else
+            {
+                Put(image, Inner + 4, badPointer);
+            }
+
+            var error = Assert.ThrowsAny<IOException>(() => iterator.MoveNext());
+            Assert.Equal(3, raw.Seeks);
+            Assert.Equal(error.GetType(), Assert.ThrowsAny<IOException>(() => fs.GetAllocatedClustersCount("tail")).GetType());
+            if (badPointer == 0)
+            {
+                Assert.IsType<EndOfStreamException>(error);
+            }
+            else
+            {
+                Assert.Contains(badPointer == Blocks ? "Invalid ext block pointer" : "reserved metadata", error.Message);
+            }
+
+            raw.StopAt = long.MaxValue;
+            Put(image, Inner + 4, 8);
+            Assert.Equal(prefix + 1, sequence.Count());
+            Assert.Equal(3, fs.GetAllocatedClustersCount("tail"));
+        }
+
+        Check(file.Extents.Select(e => e.Start), 2);
+        Check(file.GetExtentsInRange(12 * Block, long.MaxValue).Select(e => e.Start), 1);
+        Check(fs.PathToExtents("tail").Select(e => e.Start), 2);
+        Check(fs.PathToClusters("tail").Select(e => e.Offset), 2);
+        Assert.Equal(17, file.Position);
+        using var reopened = new ExtFileSystem(new MemoryStream(image, writable: false));
+        Assert.Equal(new StreamExtent[] { new(Data, Block), new(Data, Block), new(Data, 3) }, reopened.PathToExtents("tail"));
+    }
+
+    [Fact]
+    public void MappingSkipsMissingBranchesAndUnselectedHigherLevelSiblings()
+    {
+        const int last = FirstDouble + (2 * 256) + 1;
+        var image = MappedImage(last);
+        Put(image, Outer + 8, 9);
+        Put(image, Inner + 4, 8);
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        raw.Seeks = 0;
+        var start = (FirstDouble + 256L) * Block;
+        Assert.Empty(file.GetExtentsInRange(start, 256 * Block));
+        Assert.Equal(1, raw.Seeks);
+        Put(image, Outer + 4, 5);
+        var tail = file.GetExtentsInRange((last - 1L) * Block, long.MaxValue);
+        Assert.Equal(new StreamExtent[] { new((last - 1L) * Block, Block), new(last * Block, 3) }, tail);
+        Assert.Throws<IOException>(() => file.Extents.ToArray());
+        Put(image, Outer + 4, 0);
+        Assert.Equal(new long[] { FirstDouble, FirstDouble + 1, last - 1, last },
+            file.Extents.Select(e => e.Start / Block));
+        Assert.Equal(new long[] { 8, 8, 8, 8 }, fs.PathToClusters("tail").Select(e => e.Offset));
+    }
+
     [Fact]
     public void FollowedLinkAndSubstreamUseTheResolvedFilesLogicalOffsets()
     {
@@ -206,20 +295,7 @@ public class IndirectFileReadTest
     [InlineData(65536, 6)]
     public void ReservedLastIndirectSlotDoesNotInvalidatePrecedingHole(int size, int shift)
     {
-        var source = CreateImage();
-        var image = new byte[11 * size];
-        Array.Copy(source, Block, image, Block, Block);
-        Array.Copy(source, 2 * Block, image, size, Block);
-        Array.Copy(source, 5 * Block, image, 5 * size, 2 * Block);
-        Array.Copy(source, 7 * Block, image, 7 * size, Block);
-        Put(image, Block, size / 128);
-        Put(image, Block + 4, 11);
-        Put(image, Block + 20, 0);
-        Put(image, Block + 24, shift);
-        Put(image, Block + 28, shift);
-        Put(image, Block + 40, size / 128);
-        Put(image, (5 * size) + 128 + 4, size);
-        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan((7 * size) + 28), (ushort)(size - 24));
+        var image = SizedImage(size, shift);
         var inode = (5 * size) + (10 * 128);
         var length = (12 + (size / 4)) * size;
         Put(image, inode + 4, length);
@@ -232,6 +308,59 @@ public class IndirectFileReadTest
         Assert.Equal(0, file.ReadByte());
         Assert.Contains("reserved metadata", Assert.Throws<IOException>(() => file.ReadByte()).Message);
         Assert.Empty(file.GetExtentsInRange(length - size - 1, 1));
+    }
+
+    private static byte[] SizedImage(int size, int shift)
+    {
+        var source = CreateImage();
+        var image = new byte[11 * size];
+        Array.Copy(source, Block, image, Block, Block);
+        Array.Copy(source, 2 * Block, image, Math.Max(2 * Block, size), Block);
+        Array.Copy(source, 5 * Block, image, 5 * size, 2 * Block);
+        Array.Copy(source, 7 * Block, image, 7 * size, Block);
+        var inodes = Math.Max(16, size / 128);
+        Put(image, Block, inodes);
+        Put(image, Block + 4, 11);
+        Put(image, Block + 20, size == Block ? 1 : 0);
+        Put(image, Block + 24, shift);
+        Put(image, Block + 28, shift);
+        Put(image, Block + 40, inodes);
+        Put(image, (5 * size) + 128 + 4, size);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan((7 * size) + 28), (ushort)(size - 24));
+        return image;
+    }
+
+    [Theory]
+    [InlineData(1024, 0)]
+    [InlineData(4096, 2)]
+    [InlineData(65536, 6)]
+    public void LastTripleSlotUsesDepthEvenWhenAllLevelsShareOneAddress(int size, int shift)
+    {
+        var image = SizedImage(size, shift);
+        var inode = (5 * size) + (10 * 128);
+        Put(image, Block + 100, 8); // HUGE_FILE allows the full indirect map.
+        Put(image, inode + 88, 0);
+        Put(image, inode + 96, 9);
+        Put(image, (10 * size) - 4, 9);
+        var entries = size / 4L;
+        var capacity = (12 + entries + (entries * entries) + (entries * entries * entries)) * size;
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(inode + 4), unchecked((uint)capacity));
+        Put(image, inode + 108, (int)(capacity >> 32));
+        using var raw = new LimitedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tail", FileMode.Open, FileAccess.Read);
+        raw.Seeks = 0;
+        Assert.Empty(file.GetExtentsInRange(capacity, long.MaxValue));
+        Assert.Empty(file.GetExtentsInRange(capacity - 1, 0));
+        Assert.Equal(0, raw.Seeks);
+        Assert.Equal(new StreamExtent(capacity - 1, 1), Assert.Single(file.GetExtentsInRange(capacity - 1, long.MaxValue)));
+        Assert.Equal(3, raw.Seeks);
+        Assert.Equal(new StreamExtent(capacity - size, size), Assert.Single(file.Extents));
+        Assert.Equal(new StreamExtent(9L * size, size), Assert.Single(fs.PathToExtents("tail")));
+
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(inode + 4), unchecked((uint)(capacity + 1)));
+        using var invalid = new ExtFileSystem(new MemoryStream(image, writable: false));
+        Assert.Throws<IOException>(() => invalid.PathToExtents("tail").First());
     }
 
     [Fact]

@@ -247,16 +247,17 @@ internal class FileBuffer : Buffer, IFileBuffer
         }
 
         var logical = 0L;
-        foreach (var pointer in _inode.DirectBlocks)
+        for (; logical < _inode.DirectBlocks.Length; logical++)
         {
             if (logical >= blocks)
             {
                 yield break;
             }
 
-            foreach (var extent in EnumerateBranch(pointer, logical++, 0, 1, first, blocks))
+            var pointer = _inode.DirectBlocks[logical];
+            if (logical >= first && pointer != 0)
             {
-                yield return extent;
+                yield return (logical, BlockOffset(pointer, direct: true));
             }
         }
 
@@ -288,15 +289,8 @@ internal class FileBuffer : Buffer, IFileBuffer
             yield break;
         }
 
-        var offset = BlockOffset(pointer, direct: logical < _inode.DirectBlocks.Length);
-        var blockSize = _context.SuperBlock.BlockSize;
-        if (depth == 0)
-        {
-            yield return (logical, offset);
-            yield break;
-        }
-
-        var entries = blockSize / sizeof(uint);
+        var offset = BlockOffset(pointer);
+        var entries = _context.SuperBlock.BlockSize / sizeof(uint);
         var childCapacity = capacity / entries;
         var firstIndex = Math.Max(0, first - logical) / childCapacity;
         logical += firstIndex * childCapacity;
@@ -304,6 +298,19 @@ internal class FileBuffer : Buffer, IFileBuffer
         {
             _context.RawStream.Position = offset + index * sizeof(uint);
             var child = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
+            if (child == 0)
+            {
+                continue;
+            }
+
+            // Only indirect blocks need their own iterator. Validate each data
+            // pointer at its yield point without reading the next word ahead.
+            if (depth == 1)
+            {
+                yield return (logical, BlockOffset(child));
+                continue;
+            }
+
             foreach (var extent in EnumerateBranch(child, logical, depth - 1, childCapacity, first, blocks))
             {
                 yield return extent;
