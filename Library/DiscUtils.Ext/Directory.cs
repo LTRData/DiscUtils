@@ -319,8 +319,60 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         return size;
     }
 
-    private Htree ReadRoot(byte[] buffer, int size, bool lookup)
+    // Block zero is the index root, so a default slot never matches a leaf.
+    internal readonly struct ProbeLeaf(uint block, byte[] data = null, DirectoryRecord[] records = null)
     {
+        internal uint Block { get; } = block;
+        internal byte[] Data { get; } = data;
+
+        // A new entry must resolve its own inode type even when the name is shared.
+        internal DirEntry Find(string name, Context context)
+        {
+            foreach (var record in records)
+            {
+                if (record.Name == name)
+                {
+                    return new DirEntry(record, context.ReadInodeType);
+                }
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Publish the index and two most recently used first leaves together. A first
+    /// visit remembers only the block number. Never retain a listing or its entries.
+    /// </summary>
+    internal sealed class ProbeSnapshot
+    {
+        internal ProbeSnapshot(Htree.ProbeSnapshot index, ProbeSnapshot prior, ProbeLeaf leaf)
+        {
+            Index = index;
+            Recent = prior?.Recent ?? default;
+            Previous = prior?.Previous ?? default;
+            if (leaf.Block != 0)
+            {
+                if (Recent.Block != leaf.Block)
+                {
+                    Previous = Recent;
+                }
+
+                Recent = leaf;
+            }
+        }
+
+        internal Htree.ProbeSnapshot Index { get; }
+        internal ProbeLeaf Recent { get; }
+        internal ProbeLeaf Previous { get; }
+
+        internal ProbeLeaf GetLeaf(uint block)
+            => Recent.Block == block ? Recent : Previous.Block == block ? Previous : default;
+    }
+
+    private Htree ReadRoot(byte[] buffer, int size, bool lookup, out ProbeSnapshot prior)
+    {
+        prior = null;
         if (Inode.FileSize == 0)
         {
             throw new IOException($"Invalid ext directory index in empty inode {InodeNumber}");
@@ -331,9 +383,10 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         if (cacheProbe)
         {
             probeOwner ??= new object();
-            if (Context.LastProbe is { } snapshot && snapshot.Owner == probeOwner)
+            if (Context.LastProbe is { } snapshot && snapshot.Index.Owner == probeOwner)
             {
-                snapshot.Restore(tree);
+                prior = snapshot;
+                snapshot.Index.Restore(tree);
                 return tree;
             }
         }
@@ -345,12 +398,34 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
     private bool NeedsIdentityCheck(string name)
         => Context.Options.FileNameEncoding != Encoding.UTF8 || name.IndexOf('_') >= 0 || name.IndexOf('\ufffd') >= 0;
 
-    private void PublishProbe(Htree tree)
+    private void PublishProbe(Htree tree, ProbeSnapshot prior, ProbeLeaf leaf)
     {
         if (probeOwner != null)
         {
-            Context.LastProbe = new Htree.ProbeSnapshot(probeOwner, tree);
+            Context.LastProbe = new ProbeSnapshot(new Htree.ProbeSnapshot(probeOwner, tree), prior, leaf);
         }
+    }
+
+    private static ProbeLeaf CaptureLeaf(uint block, ReadOnlySpan<byte> data, Listing prefix, ProbeLeaf cached)
+    {
+        if (prefix.Entries.Count > 64)
+        {
+            return default;
+        }
+
+        if (cached.Block == 0)
+        {
+            return new ProbeLeaf(block);
+        }
+
+        // Copy before advancing the walker, which shares the rented block buffer.
+        var records = new DirectoryRecord[prefix.Entries.Count];
+        for (var i = 0; i < records.Length; i++)
+        {
+            records[i] = prefix.Entries[i].Record;
+        }
+
+        return new ProbeLeaf(block, data.ToArray(), records);
     }
 
     private DirEntry LookupIndexed(string name, byte[] bytes, string key)
@@ -419,7 +494,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         var buffer = ArrayPool<byte>.Shared.Rent(size);
         try
         {
-            var tree = ReadRoot(buffer, size, true);
+            var tree = ReadRoot(buffer, size, true, out var prior);
             if (tree.RequiresScan)
             {
                 // A root format restart is independent of the key.
@@ -429,7 +504,9 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             }
 
             var visited = new HashSet<uint>();
-            var prefix = new Listing();
+            var reuse = probeOwner != null && size <= 4096 && ReferenceEquals(Context.Options.FileNameEncoding, Encoding.UTF8);
+            var first = default(ProbeLeaf);
+            Listing prefix = null;
             foreach (var slot in tree.Walk(FileContent, buffer, Hash(tree, bytes)))
             {
                 if (!visited.Add(slot.Block))
@@ -438,14 +515,39 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 }
 
                 var data = ReadLeaf(buffer, size, slot.Block);
-                ReadRecords(prefix, data, (long)slot.Block * size);
-                if (Find(prefix, name, key) is { } match)
+                var eligible = reuse && visited.Count == 1;
+                var cached = eligible ? prior?.GetLeaf(slot.Block) ?? default : default;
+                DirEntry match;
+                if (cached.Data != null && data.SequenceEqual(cached.Data))
+                {
+                    first = cached;
+                    match = cached.Find(name, Context);
+                }
+                else
+                {
+                    if (prefix == null)
+                    {
+                        prefix = new Listing();
+                        if (first.Data != null)
+                        {
+                            // A cached miss continued into another leaf. Restore the
+                            // verified prefix for duplicate checks at the original offsets.
+                            ReadRecords(prefix, first.Data, (long)first.Block * size);
+                        }
+                    }
+
+                    ReadRecords(prefix, data, (long)slot.Block * size);
+                    match = Find(prefix, name, key);
+                    first = eligible ? CaptureLeaf(slot.Block, data, prefix, cached) : default;
+                }
+
+                if (match != null)
                 {
                     // Retain one positive result for repeated path components. The
                     // matching leaf and its entire candidate prefix are now valid.
                     if (!casefold)
                     {
-                        PublishProbe(tree);
+                        PublishProbe(tree, prior, first);
                         lastMatch = match;
                     }
 
@@ -459,7 +561,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
                 // Unicode data. Only an exhausted, clean probe permits this retry.
                 if (!casefold || (Context.SuperBlock.EncodingFlags & 2) != 0)
                 {
-                    PublishProbe(tree);
+                    PublishProbe(tree, prior, first);
                     return null;
                 }
 
@@ -544,7 +646,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
             return false;
         }
 
-        var tree = ReadRoot(buffer, size, false);
+        var tree = ReadRoot(buffer, size, false, out _);
         if (tree.RequiresScan)
         {
             return false;
