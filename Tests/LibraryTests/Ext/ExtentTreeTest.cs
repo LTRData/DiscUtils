@@ -1220,6 +1220,90 @@ public partial class ExtentTreeTest
     }
 
     [Theory]
+    [InlineData(2, 0)]
+    [InlineData(5, 0)]
+    [InlineData(5, 2)]
+    [InlineData(5, 3)]
+    public async Task IndexWalkChecksUnselectedEdgesAgainstEveryActiveIndex(int depth, int target)
+    {
+        var image = Tree(depth);
+        var lastIndex = (Child + depth - 2) * Block;
+        // The extra key lies beyond EOF, but the entire containing node must be valid.
+        Header(image, lastIndex, 1, 2, Capacity);
+        Index(image, lastIndex + 24, 1, Child + target);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        await CheckByteRunFailure(fs, raw, 1, [], "Cyclic extent index", Enumerable.Range(Child, depth - 1).ToArray());
+
+        Write16(image, lastIndex + 2, 1);
+        await CheckReads(fs, 0, 1, [0x31]);
+        using var reopened = new ExtFileSystem(raw);
+        await CheckReads(reopened, 0, 1, [0x31]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IndexWalkReplacesAncestryWhenResumingAtSibling(bool cycle)
+    {
+        var image = Tree(3);
+        Write32(image, Inode + 4, 2 * Block);
+        Header(image, Root, 3, 2, 4);
+        const int right = Child + 3;
+        Index(image, Root + 24, 1, right);
+        Header(image, right * Block, 2, 2, Capacity);
+        Index(image, (right * Block) + 12, 1, right + 1);
+        // Only the current index is active here. The old branch's second slot is stale.
+        Index(image, (right * Block) + 24, 2, cycle ? right : Child + 1);
+        Header(image, (right + 1) * Block, 1, 1, Capacity);
+        Index(image, ((right + 1) * Block) + 12, 1, right + 2);
+        Header(image, (right + 2) * Block, 0, 1, Capacity);
+        Leaf(image, ((right + 2) * Block) + 12, 1, Data + 1);
+
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+        raw.Visited.Clear();
+        Assert.Equal(new StreamExtent(0, Block), file.Extents.First());
+        Assert.DoesNotContain(right, raw.Visited);
+        using (var walk = file.Extents.GetEnumerator())
+        {
+            Assert.True(walk.MoveNext());
+            raw.Visited.Clear();
+            if (cycle)
+            {
+                Assert.Equal("Cyclic extent index", Assert.Throws<IOException>(() => walk.MoveNext()).Message);
+                Assert.True(raw.Visited.SetEquals([right]));
+            }
+            else
+            {
+                Assert.True(walk.MoveNext());
+                Assert.Equal(new StreamExtent(Block, Block), walk.Current);
+                Assert.False(walk.MoveNext());
+                Assert.True(raw.Visited.SetEquals(Enumerable.Range(right, 3)));
+            }
+        }
+
+        Write16(image, (right * Block) + 2, 1);
+        Assert.Equal(2, file.Extents.Count());
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(3, 0)]
+    public async Task IndexWalkRequiresExpectedChildDepthOnEveryRead(int depth, int wrongDepth)
+    {
+        var image = Tree(depth);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, 0, 1, [0x31]);
+        Write16(image, (Child * Block) + 6, wrongDepth);
+        await CheckByteRunFailure(fs, raw, 1, [], "Invalid extent tree depth", Child);
+        Write16(image, (Child * Block) + 6, depth - 1);
+        await CheckReads(fs, 0, 1, [0x31]);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(5)]

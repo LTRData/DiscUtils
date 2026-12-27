@@ -159,18 +159,24 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             throw new IOException("Invalid extent tree depth");
         }
 
-        return root.Header.Depth == 0
-            ? new ExtentCursor(root.Extents, first, blocks, uint.MaxValue, indexed: false)
-            : new ExtentCursor(EnumerateIndex(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0));
+        if (root.Header.Depth == 0)
+        {
+            return new ExtentCursor(root.Extents, first, blocks, uint.MaxValue, indexed: false);
+        }
+
+        // Only external indexes need cycle checks. Exactly one slot per index
+        // level also determines the expected child depth during descent.
+        var path = root.Header.Depth == 1 ? Array.Empty<long>() : new long[root.Header.Depth - 1];
+        return new ExtentCursor(EnumerateIndex(root.Index, first, blocks, uint.MaxValue, path, 0));
     }
 
     // Visit each mapped run once in logical order. The next index key bounds the
     // entire preceding subtree, including a final run that starts before EOF.
-    private IEnumerator<Extent> EnumerateIndex(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
+    private IEnumerator<Extent> EnumerateIndex(ExtentIndex[] entries, long first, long blocks, uint limit, long[] path, int level)
     {
-        for (var i = 0; i < node.Index.Length; i++)
+        for (var i = 0; i < entries.Length; i++)
         {
-            var index = node.Index[i];
+            var index = entries[i];
             if (index.FirstLogicalBlock >= limit)
             {
                 throw new IOException("Extent index exceeds its parent range");
@@ -181,17 +187,28 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
                 yield break;
             }
 
-            var end = i + 1 < node.Index.Length ? Math.Min(limit, node.Index[i + 1].FirstLogicalBlock) : limit;
+            var end = i + 1 < entries.Length ? Math.Min(limit, entries[i + 1].FirstLogicalBlock) : limit;
             if (end <= first)
             {
                 continue;
             }
 
-            path[depth] = index.LeafPhysicalBlock;
-            var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
+            var childDepth = path.Length - level;
+            ExtentBlock child;
+            if (childDepth == 0)
+            {
+                child = LoadExtentBlock(index, 0, default);
+            }
+            else
+            {
+                // Include the current index but exclude stale slots from earlier branches.
+                path[level] = index.LeafPhysicalBlock;
+                child = LoadExtentBlock(index, childDepth, path.AsSpan(0, level + 1));
+            }
+
             foreach (var extent in child.Header.Depth == 0
                 ? new ExtentCursor(child.Extents, first, blocks, end, indexed: true)
-                : new ExtentCursor(EnumerateIndex(child, first, blocks, end, path, depth + 1)))
+                : new ExtentCursor(EnumerateIndex(child.Index, first, blocks, end, path, level + 1)))
             {
                 yield return extent;
             }
