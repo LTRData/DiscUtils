@@ -151,7 +151,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
     }
 
-    private IEnumerable<Extent> EnumerateExtents(long first, long blocks)
+    private ExtentCursor EnumerateExtents(long first, long blocks)
     {
         var root = _inode.Extents;
         if (root.Header.Depth > ExtentBlock.MaxMappingDepth)
@@ -160,13 +160,13 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         }
 
         return root.Header.Depth == 0
-            ? EnumerateLeaf(root.Extents, first, blocks, uint.MaxValue, indexed: false)
-            : EnumerateIndex(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0);
+            ? new ExtentCursor(root.Extents, first, blocks, uint.MaxValue, indexed: false)
+            : new ExtentCursor(EnumerateIndex(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0));
     }
 
     // Visit each mapped run once in logical order. The next index key bounds the
     // entire preceding subtree, including a final run that starts before EOF.
-    private IEnumerable<Extent> EnumerateIndex(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
+    private IEnumerator<Extent> EnumerateIndex(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
     {
         for (var i = 0; i < node.Index.Length; i++)
         {
@@ -189,44 +189,84 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
             path[depth] = index.LeafPhysicalBlock;
             var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
-            var extents = child.Header.Depth == 0
-                ? EnumerateLeaf(child.Extents, first, blocks, end, indexed: true)
-                : EnumerateIndex(child, first, blocks, end, path, depth + 1);
-            foreach (var extent in extents)
+            foreach (var extent in child.Header.Depth == 0
+                ? new ExtentCursor(child.Extents, first, blocks, end, indexed: true)
+                : new ExtentCursor(EnumerateIndex(child, first, blocks, end, path, depth + 1)))
             {
                 yield return extent;
             }
         }
     }
 
-    private static IEnumerable<Extent> EnumerateLeaf(Extent[] entries, long first, long blocks, uint limit, bool indexed)
+    // Each consumer owns one walk. A leaf needs only its array and bounds, while
+    // an index owns the recursive iterator that keeps its ancestor path alive.
+    private struct ExtentCursor : IDisposable
     {
-        // A rightmost child can inherit the same limit as the root, but only
-        // the root may describe an empty extent tree.
-        if (indexed && entries.Length == 0)
+        private readonly IEnumerator<Extent> _index;
+        private readonly Extent[] _entries;
+        private readonly long _first;
+        private readonly long _blocks;
+        private readonly uint _limit;
+        private int _next;
+
+        internal ExtentCursor(IEnumerator<Extent> index)
         {
-            throw new IOException("Empty indexed extent leaf");
+            _index = index;
         }
 
-        foreach (var extent in entries)
+        internal ExtentCursor(Extent[] entries, long first, long blocks, uint limit, bool indexed)
         {
-            if (extent.FirstLogicalBlock >= blocks)
+            // A rightmost child can inherit the same limit as the root, but only
+            // the root may describe an empty extent tree.
+            if (indexed && entries.Length == 0)
             {
-                yield break;
+                throw new IOException("Empty indexed extent leaf");
             }
 
-            // Local ranges are valid. Check the inherited boundary only when the walk
-            // reaches this run, before exposing even a clipped part of it.
-            if (extent.LogicalEnd > limit)
-            {
-                throw new IOException("Invalid allocation extent range");
-            }
-
-            if (extent.LogicalEnd > first)
-            {
-                yield return extent;
-            }
+            _entries = entries;
+            _first = first;
+            _blocks = blocks;
+            _limit = limit;
         }
+
+        public readonly ExtentCursor GetEnumerator() => this;
+
+        public readonly Extent Current => _entries == null ? _index.Current : _entries[_next - 1];
+
+        public bool MoveNext()
+        {
+            if (_entries == null)
+            {
+                // A default cursor represents an empty byte request.
+                return _index != null && _index.MoveNext();
+            }
+
+            while (_next < _entries.Length)
+            {
+                var extent = _entries[_next];
+                if (extent.FirstLogicalBlock >= _blocks)
+                {
+                    return false;
+                }
+
+                // Check the inherited boundary only on a visited run, before
+                // exposing even a clipped part of it.
+                if (extent.LogicalEnd > _limit)
+                {
+                    throw new IOException("Invalid allocation extent range");
+                }
+
+                _next++;
+                if (extent.LogicalEnd > _first)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public readonly void Dispose() => _index?.Dispose();
     }
 
     // Partition the requested byte interval at initialized runs. Gaps and unwritten
@@ -251,12 +291,12 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
     private ByteRuns MapRuns(long pos, long end, long blockSize)
     {
         var extents = EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize));
-        return new ByteRuns(extents.GetEnumerator(), pos, end, blockSize);
+        return new ByteRuns(extents, pos, end, blockSize);
     }
 
     // Single-use cursor. Each read owns one extent walk, including across asynchronous
     // transfers. The default value represents an empty request with no walk to dispose.
-    private struct ByteRuns(IEnumerator<Extent> extents, long position, long end, long blockSize) : IDisposable
+    private struct ByteRuns(ExtentCursor extents, long position, long end, long blockSize) : IDisposable
     {
         private bool _pendingData;
 
@@ -268,7 +308,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             // Resume the selected walk even after copying the last byte. An ancestor
             // can still report an invalid inherited index boundary on its next step.
-            while (_pendingData || (extents != null && extents.MoveNext()))
+            while (_pendingData || extents.MoveNext())
             {
                 var extent = extents.Current;
                 if (extent.IsUnwritten)
@@ -328,7 +368,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             }
         }
 
-        public readonly void Dispose() => extents?.Dispose();
+        public readonly void Dispose() => extents.Dispose();
     }
 
     public override int Read(long pos, byte[] buffer, int offset, int count)

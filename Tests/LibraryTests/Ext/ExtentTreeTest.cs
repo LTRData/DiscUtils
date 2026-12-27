@@ -1222,6 +1222,115 @@ public partial class ExtentTreeTest
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
+    [InlineData(5)]
+    public void LeafCursorKeepsLogicalWalksIndependent(int depth)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        Write32(image, Inode + 4, (4 * Block) + 1);
+        for (var level = 0; level < depth; level++)
+        {
+            var node = level == 0 ? Root : (Child + level - 1) * Block;
+            Write32(image, node + 12, 1);
+        }
+
+        Header(image, leaf, 0, 3, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 12, 1, Data);
+        Leaf(image, leaf + 24, 3, Data + 1);
+        Leaf(image, leaf + 36, 4, 18);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+        raw.Visited.Clear();
+        Assert.Empty(file.GetExtentsInRange(0, Block));
+        Assert.Equal(0, file.ReadByte());
+        Assert.Empty(raw.Visited);
+
+        var expected = new StreamExtent[] { new(Block, Block), new(3 * Block, Block), new(4 * Block, 1) };
+        var sequence = file.Extents;
+        using var first = sequence.GetEnumerator();
+        using (var second = sequence.GetEnumerator())
+        {
+            Assert.Empty(raw.Visited);
+            Assert.True(first.MoveNext());
+            Assert.Equal(expected[0], first.Current);
+            Assert.True(first.MoveNext());
+            Assert.Equal(expected[1], first.Current);
+            Assert.True(second.MoveNext());
+            Assert.Equal(expected[0], second.Current);
+            Assert.Equal(expected[1], first.Current);
+        }
+
+        Assert.Equal(expected, sequence);
+        Assert.True(first.MoveNext());
+        Assert.Equal(expected[2], first.Current);
+        Assert.False(first.MoveNext());
+        Assert.False(first.MoveNext());
+        Assert.Equal(1, file.Position);
+    }
+
+#if NETCOREAPP
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(5)]
+    public async Task LeafCursorRetainsDecodedEntriesAcrossSuspension(int depth)
+    {
+        var image = Tree(depth);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        Write32(image, Inode + 4, 4 * Block);
+        Header(image, leaf, 0, 2, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 24, 2, Data + 1);
+        image[(Data + 1) * Block] = 0x52;
+        using var raw = new PausedPayloadImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        var bytes = Enumerable.Repeat((byte)0xcc, 4 * Block).ToArray();
+        var read = file.ReadAsync(bytes.AsMemory());
+        Assert.False(read.IsCompleted);
+        Assert.Equal(Data * Block, raw.Position);
+        Assert.Equal(0xcc, bytes[0]);
+        Assert.Equal(0, file.Position);
+
+        // Only a new external walk should observe the changed on-disk pointer.
+        Write32(image, leaf + 32, Blocks);
+        raw.Resume();
+        Assert.Equal(bytes.Length, await read);
+        Assert.Equal(0x31, bytes[0]);
+        Assert.Equal(0x52, bytes[2 * Block]);
+        Assert.All(bytes[Block..(2 * Block)], value => Assert.Equal(0, value));
+        Assert.All(bytes[(3 * Block)..], value => Assert.Equal(0, value));
+
+        file.Position = 2 * Block;
+        if (depth != 0)
+        {
+            Assert.Throws<IOException>(() => file.ReadByte());
+            Assert.Equal(2 * Block, file.Position);
+        }
+
+        Write32(image, leaf + 32, Data);
+        Assert.Equal(depth == 0 ? 0x52 : 0x31, file.ReadByte());
+        using var reopened = new ExtFileSystem(new MemoryStream(image, writable: false));
+        await CheckReads(reopened, 2 * Block, 1, [0x31]);
+    }
+
+    private sealed class PausedPayloadImage(byte[] image) : MemoryStream(image, writable: false)
+    {
+        private readonly TaskCompletionSource<bool> _resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal void Resume() => _resume.SetResult(true);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await _resume.Task.ConfigureAwait(false);
+            return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+    }
+#endif
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
     [InlineData(2)]
     public async Task LeafIterationPreservesMixedRunsAtEveryDepth(int depth)
     {
