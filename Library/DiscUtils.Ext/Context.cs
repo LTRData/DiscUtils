@@ -37,6 +37,8 @@ internal class Context : VfsContext
     // One directory view per mount. Successful probes replace the entire snapshot.
     internal Directory.ProbeSnapshot LastProbe { get; set; }
 
+    internal ExtentsFileBuffer.LeafVisit LastExtentLeaf { get; set; }
+
     internal VerityBuffer.Visit LastVerityVisit { get; set; }
 
     public SuperBlock SuperBlock { get; set; }

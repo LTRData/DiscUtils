@@ -455,6 +455,35 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         return null;
     }
 
+    // Each indexed inode decode creates a distinct nonempty root index array. Its identity
+    // survives copies of the inode struct without retaining the file or its mapping delegate.
+    internal readonly struct LeafKey(ExtentIndex[] root, ExtentIndex index, uint? seed)
+    {
+        private ExtentIndex[] Root { get; } = root;
+        private long Block { get; } = index.LeafPhysicalBlock;
+        private uint First { get; } = index.FirstLogicalBlock;
+        private uint? Seed { get; } = seed;
+
+        internal bool Matches(LeafKey other)
+            => Root == other.Root && Block == other.Block && First == other.First && Seed == other.Seed;
+    }
+
+    internal sealed class LeafSnapshot(LeafKey key, byte[] bytes, ExtentBlock leaf)
+    {
+        internal ExtentBlock Leaf { get; } = leaf;
+
+        internal bool Matches(LeafKey current, ReadOnlySpan<byte> fresh)
+            => key.Matches(current) && fresh.SequenceEqual(bytes);
+    }
+
+    // One resident leaf per mount. The last qualifying key is only an admission hint.
+    internal sealed class LeafVisit(LeafKey key, LeafSnapshot resident)
+    {
+        internal LeafSnapshot Resident { get; } = resident;
+
+        internal bool IsRepeat(LeafKey current) => key.Matches(current);
+    }
+
     private ExtentBlock LoadExtentBlock(ExtentIndex idxEntry, int expectedDepth, ReadOnlySpan<long> path)
     {
         var blockSize = _context.SuperBlock.BlockSize;
@@ -473,10 +502,37 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         {
             _context.RawStream.ReadExactly(buffer);
 
-            var subBlock = new ExtentBlock();
             uint? checksumSeed = _context.SuperBlock.HasMetadataChecksum ? _inode.ChecksumSeed : null;
+            // Index validation depends on the active ancestry. Only a leaf's local
+            // checks are reusable. The walker still enforces the current parent limit.
+            var eligible = expectedDepth == 0 && blockSize <= 4096 && _validateBlock == null
+                && _inode.ValidateMapping != null && _inode.FileType == UnixFileType.Regular
+                && (_inode.Flags & (InodeFlags.Verity | InodeFlags.Encrypted)) == 0;
+            var previous = eligible ? _context.LastExtentLeaf : null;
+            var key = eligible ? new LeafKey(_inode.Extents.Index, idxEntry, checksumSeed) : default;
+            if (previous?.Resident is LeafSnapshot resident && resident.Matches(key, buffer))
+            {
+                if (!previous.IsRepeat(key))
+                {
+                    _context.LastExtentLeaf = new LeafVisit(key, resident);
+                }
+
+                return resident.Leaf;
+            }
+
+            var subBlock = new ExtentBlock();
             subBlock.ReadFrom(buffer, expectedDepth, idxEntry.FirstLogicalBlock, checksumSeed);
             subBlock.ValidateEntries(_context.SuperBlock, path, _inode.ValidateMapping);
+
+            // Admit on a second successful visit. Never overwrite an array that a
+            // suspended enumeration may still be using, even after eviction.
+            if (eligible && subBlock.Header.Entries >= 32)
+            {
+                var snapshot = previous != null && previous.IsRepeat(key)
+                    ? new LeafSnapshot(key, buffer.ToArray(), subBlock)
+                    : previous?.Resident;
+                _context.LastExtentLeaf = new LeafVisit(key, snapshot);
+            }
 
             return subBlock;
         }
