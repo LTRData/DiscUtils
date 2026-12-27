@@ -1104,6 +1104,114 @@ public partial class ExtentTreeTest
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task LeafIterationPreservesMixedRunsAtEveryDepth(int depth)
+    {
+        var image = Tree(depth);
+        const int length = (4 * Block) + 2;
+        Write32(image, Inode + 4, length);
+        var leaf = depth == 0 ? Root : (Child + depth - 1) * Block;
+        Header(image, leaf, 0, 4, depth == 0 ? 4 : Capacity);
+        Leaf(image, leaf + 12, 0, Data);
+        Leaf(image, leaf + 24, 1, Data + 1);
+        Leaf(image, leaf + 36, 3, 18);
+        Write16(image, leaf + 40, 0x8001);
+        Leaf(image, leaf + 48, 4, 19);
+        image[(Data + 1) * Block] = 0x42;
+        image[18 * Block] = 0xee;
+        image[19 * Block] = 0x43;
+
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+        file.Position = 17;
+        raw.Visited.Clear();
+        var logical = new StreamExtent[] { new(0, Block), new(Block, Block), new(4 * Block, 2) };
+        Assert.Equal(logical, file.Extents);
+        Assert.Equal(depth, raw.Visited.Count);
+        Assert.Equal(new StreamExtent[] { new(Block - 1, 1), new(Block, Block), new(4 * Block, 2) },
+            file.GetExtentsInRange(Block - 1, long.MaxValue));
+        Assert.Empty(file.GetExtentsInRange(2 * Block, 2 * Block));
+        Assert.Equal(17, file.Position);
+        Assert.Equal(new StreamExtent[] { new(Data * Block, Block), new((Data + 1) * Block, Block),
+            new(18 * Block, Block), new(19 * Block, 2) }, fs.PathToExtents("tree"));
+        Assert.Equal(new long[] { Data, Data + 1, 18, 19 }, fs.PathToClusters("tree").Select(c => c.Offset));
+        Assert.Equal(4, fs.GetAllocatedClustersCount("tree"));
+
+        var expected = new byte[length];
+        expected[0] = 0x31;
+        expected[1] = 0x32;
+        expected[Block] = 0x42;
+        expected[4 * Block] = 0x43;
+        await CheckReads(fs, 0, length + 1, expected);
+        Assert.DoesNotContain(18, raw.Visited);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeafIterationRejectsOnlyVisitedEmptyChildren(bool right)
+    {
+        var image = Tree(1);
+        Write32(image, Inode + 4, 2 * Block);
+        Header(image, Root, 1, 2, 4);
+        Index(image, Root + 24, 1, Child + 1);
+        Header(image, (Child + 1) * Block, 0, 1, Capacity);
+        Leaf(image, ((Child + 1) * Block) + 12, 1, Data + 1);
+        var damaged = right ? Child + 1 : Child;
+        var count = (damaged * Block) + 2;
+        Write16(image, count, 0);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        raw.Visited.Clear();
+        Assert.Single(file.GetExtentsInRange(right ? 0 : Block, Block));
+        Assert.DoesNotContain(damaged, raw.Visited);
+        var sequence = file.Extents;
+        using var walk = sequence.GetEnumerator();
+        if (right)
+        {
+            Assert.True(walk.MoveNext());
+            Assert.Equal(new StreamExtent(0, Block), walk.Current);
+            Assert.DoesNotContain(damaged, raw.Visited);
+        }
+
+        Assert.Contains("Empty indexed extent leaf", Assert.Throws<IOException>(() => walk.MoveNext()).Message);
+        Assert.Throws<IOException>(() => fs.GetAllocatedClustersCount("tree"));
+        Write16(image, count, 1);
+        Assert.Equal(new StreamExtent[] { new(0, Block), new(Block, Block) }, sequence);
+        Assert.Equal(2, fs.GetAllocatedClustersCount("tree"));
+    }
+
+    [Fact]
+    public void LeafIterationKeepsSuspendedEntriesIndependentOfFreshValidation()
+    {
+        var image = Tree(1);
+        Write32(image, Inode + 4, 2 * Block);
+        Header(image, Child * Block, 0, 2, Capacity);
+        var second = (Child * Block) + 24;
+        Leaf(image, second, 1, Data + 1);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        var sequence = fs.PathToExtents("tree");
+        using var original = sequence.GetEnumerator();
+        Assert.True(original.MoveNext());
+        Write32(image, second + 8, Blocks);
+        Assert.Throws<IOException>(() => sequence.First());
+        Write32(image, second + 8, 18);
+        using var repaired = sequence.GetEnumerator();
+        Assert.True(repaired.MoveNext());
+        Assert.True(original.MoveNext());
+        Assert.Equal(new StreamExtent((Data + 1) * Block, Block), original.Current);
+        Assert.True(repaired.MoveNext());
+        Assert.Equal(new StreamExtent(18 * Block, Block), repaired.Current);
+        Assert.False(original.MoveNext());
+        Assert.False(repaired.MoveNext());
+    }
+
     [Fact]
     public void EmptyLeafIsSparseButEmptyIndexIsInvalid()
     {

@@ -160,51 +160,56 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
             throw new IOException("Invalid extent tree depth");
         }
 
-        return EnumerateExtents(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0);
+        return root.Header.Depth == 0
+            ? EnumerateLeaf(root.Extents, first, blocks, uint.MaxValue, indexed: false)
+            : EnumerateIndex(root, first, blocks, uint.MaxValue, new long[root.Header.Depth], 0);
     }
 
     // Visit each mapped run once in logical order. The next index key bounds the
     // entire preceding subtree, including a final run that starts before EOF.
-    private IEnumerable<Extent> EnumerateExtents(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
+    private IEnumerable<Extent> EnumerateIndex(ExtentBlock node, long first, long blocks, uint limit, long[] path, int depth)
     {
-        if (node.Index != null)
+        for (var i = 0; i < node.Index.Length; i++)
         {
-            for (var i = 0; i < node.Index.Length; i++)
+            var index = node.Index[i];
+            if (index.FirstLogicalBlock >= limit)
             {
-                var index = node.Index[i];
-                if (index.FirstLogicalBlock >= limit)
-                {
-                    throw new IOException("Extent index exceeds its parent range");
-                }
-
-                if (index.FirstLogicalBlock >= blocks)
-                {
-                    yield break;
-                }
-
-                var end = i + 1 < node.Index.Length ? Math.Min(limit, node.Index[i + 1].FirstLogicalBlock) : limit;
-                if (end <= first)
-                {
-                    continue;
-                }
-
-                path[depth] = index.LeafPhysicalBlock;
-                var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
-                foreach (var extent in EnumerateExtents(child, first, blocks, end, path, depth + 1))
-                {
-                    yield return extent;
-                }
+                throw new IOException("Extent index exceeds its parent range");
             }
 
-            yield break;
-        }
+            if (index.FirstLogicalBlock >= blocks)
+            {
+                yield break;
+            }
 
-        if (depth != 0 && node.Extents.Length == 0)
+            var end = i + 1 < node.Index.Length ? Math.Min(limit, node.Index[i + 1].FirstLogicalBlock) : limit;
+            if (end <= first)
+            {
+                continue;
+            }
+
+            path[depth] = index.LeafPhysicalBlock;
+            var child = LoadExtentBlock(index, node.Header.Depth - 1, path.AsSpan(0, depth + 1));
+            var extents = child.Header.Depth == 0
+                ? EnumerateLeaf(child.Extents, first, blocks, end, indexed: true)
+                : EnumerateIndex(child, first, blocks, end, path, depth + 1);
+            foreach (var extent in extents)
+            {
+                yield return extent;
+            }
+        }
+    }
+
+    private static IEnumerable<Extent> EnumerateLeaf(Extent[] entries, long first, long blocks, uint limit, bool indexed)
+    {
+        // A rightmost child can inherit the same limit as the root, but only
+        // the root may describe an empty extent tree.
+        if (indexed && entries.Length == 0)
         {
             throw new IOException("Empty indexed extent leaf");
         }
 
-        foreach (var extent in node.Extents)
+        foreach (var extent in entries)
         {
             if (extent.FirstLogicalBlock >= blocks)
             {
