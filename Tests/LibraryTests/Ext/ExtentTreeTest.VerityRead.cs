@@ -1,7 +1,9 @@
 using DiscUtils.Ext;
+using DiscUtils.Vfs;
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -336,6 +338,123 @@ public partial class ExtentTreeTest
         Assert.Equal(expected * 2, source.TreeReads);
     }
 
+    // Observe admission independently of timing. A warmed path still requires every transfer.
+    private static object? VerityVisit(ExtFileSystem fs, bool resident = false)
+    {
+        const BindingFlags Internal = BindingFlags.Instance | BindingFlags.NonPublic;
+        var vfs = typeof(VfsFileSystemFacade).GetField("_wrapped", Internal)?.GetValue(fs)
+            ?? throw new MissingFieldException("_wrapped");
+        var context = vfs.GetType().GetProperty("Context", Internal)?.GetValue(vfs)
+            ?? throw new MissingMemberException("Context");
+        var property = context.GetType().GetProperty("LastVerityVisit", Internal)
+            ?? throw new MissingMemberException("LastVerityVisit");
+        var visit = property.GetValue(context);
+        return resident ? visit?.GetType().GetProperty("Resident", Internal)?.GetValue(visit) : visit;
+    }
+
+    [Fact]
+    public async Task VerityAdmitsOnlyConsecutiveSuccessfulVisitsAcrossAliases()
+    {
+        var image = MerkleImage(17409);
+        Write32(image, (DirectoryBlock * VerityBlock) + 12, 11);
+        Write16(image, VerityRoot - 14, 2);
+        using var source = new CountedVerityImage(image);
+        using var fs = new ExtFileSystem(source);
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        using var alias = fs.OpenRawFile(["ok"u8.ToArray()]);
+        var bytes = new byte[2];
+        Assert.Equal(0, file.ReadByte());
+        var first = VerityVisit(fs);
+        Assert.NotNull(first);
+        Assert.Null(VerityVisit(fs, true));
+        file.Position = 1023;
+        Assert.Equal(2, file.Read(bytes, 0, 2));
+        Assert.Same(first, VerityVisit(fs));
+        alias.Position = 15360;
+        Assert.Equal(1, await alias.ReadAsync(bytes, 0, 1));
+        var resident = VerityVisit(fs, true);
+        Assert.NotNull(resident);
+        Assert.Equal(6, source.TreeReads);
+
+        foreach (var position in new[] { 16384, 0, 17408 })
+        {
+            file.Position = position;
+            Assert.Equal(position % 251, file.ReadByte());
+            Assert.Same(resident, VerityVisit(fs, true));
+        }
+
+        var pending = VerityVisit(fs);
+        Assert.Equal(-1, file.ReadByte());
+        alias.Position = 16384;
+        image[VerityData + 16385] ^= 1;
+        await Assert.ThrowsAsync<IOException>(() => alias.ReadAsync(bytes, 0, 1));
+        Assert.Same(pending, VerityVisit(fs));
+        image[VerityData + 16385] ^= 1;
+        Assert.Equal(16384 % 251, alias.ReadByte());
+        var replacement = VerityVisit(fs, true);
+        Assert.NotNull(replacement);
+        Assert.NotSame(resident, replacement);
+        file.Position = 17408;
+        Assert.Equal(1, await file.ReadAsync(bytes, 0, 2));
+        Assert.Same(replacement, VerityVisit(fs, true));
+        Assert.Equal(18, source.TreeReads);
+        using var other = new ExtFileSystem(new MemoryStream(image, false));
+        using var reopened = other.OpenRawFile(["tree"u8.ToArray()]);
+        Assert.Equal(0, reopened.ReadByte());
+        Assert.Null(VerityVisit(other, true));
+        Assert.Same(replacement, VerityVisit(fs, true));
+    }
+
+    [Theory]
+    [InlineData(10, 1024, false)]
+    [InlineData(10, 1025, true)]
+    [InlineData(15, 32769, true)]
+    [InlineData(16, 65537, false)]
+    public void VerityLimitsResidentTreeBytes(int log, int size, bool eligible)
+    {
+        var image = size == Block ? VerityImage() : MerkleImage(size, 1, 0, log, Math.Max(12, log), zeros: true);
+        using var fs = new ExtFileSystem(new MemoryStream(image, false));
+        using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.True(file.ReadByte() >= 0);
+            Assert.Equal(eligible, VerityVisit(fs) != null);
+            Assert.Equal(eligible && i > 0, VerityVisit(fs, true) != null);
+        }
+    }
+
+    [Theory]
+    [InlineData(VerityTree, "level 1")]
+    [InlineData(VerityTree + 1023, "level 1")]
+    [InlineData(VerityTree + 2048, "level 0")]
+    [InlineData(VerityTree + 3071, "level 0")]
+    [InlineData(VerityData + 16390, "data digest")]
+    [InlineData(VerityData + 16391, "padding after EOF")]
+    public async Task VerityWarmPathRequiresFreshCompleteUnits(int damage, string failure)
+    {
+        var image = MerkleImage(16391);
+        using var fs = new ExtFileSystem(new MemoryStream(image, false));
+        using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
+        const int Position = 16384;
+        file.Position = Position;
+        Assert.Equal(Position % 251, file.ReadByte());
+        Assert.Equal((Position + 1) % 251, file.ReadByte());
+        var resident = VerityVisit(fs, true);
+        Assert.NotNull(resident);
+        image[damage] ^= 1;
+        file.Position = Position;
+        var bytes = new byte[] { 77 };
+        Assert.Contains(failure, Assert.Throws<IOException>(() => file.Read(bytes, 0, 1)).Message);
+        Assert.Equal(Position, file.Position);
+        Assert.Contains(failure, (await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 0, 1))).Message);
+        Assert.Equal(Position, file.Position);
+        Assert.Equal(77, bytes[0]);
+        Assert.Same(resident, VerityVisit(fs, true));
+        image[damage] ^= 1;
+        Assert.Equal(Position % 251, file.ReadByte());
+        Assert.Same(resident, VerityVisit(fs, true));
+    }
+
     private sealed class CountedVerityImage(byte[] image) : MemoryStream(image, writable: false)
     {
         internal int TreeReads { get; private set; }
@@ -357,16 +476,31 @@ public partial class ExtentTreeTest
 
 #if NETCOREAPP
     [Theory]
-    [InlineData(VerityTree)]
-    [InlineData(VerityTree + Block)]
-    [InlineData(VerityData)]
-    [InlineData(VerityData + 16385)]
-    public async Task VerityAsyncTransfersRespectCancellationAndRetry(int fault)
+    [InlineData(VerityTree, false)]
+    [InlineData(VerityTree + Block, false)]
+    [InlineData(VerityData, false)]
+    [InlineData(VerityData + 16385, false)]
+    [InlineData(VerityTree, true)]
+    [InlineData(VerityTree + Block, true)]
+    [InlineData(VerityData, true)]
+    [InlineData(VerityData + 16385, true)]
+    public async Task VerityAsyncTransfersRespectCancellationAndRetry(int fault, bool warm)
     {
         using var source = new ShortVerityImage(MerkleImage());
         using var fs = new ExtFileSystem(source);
         using var file = fs.OpenFile("tree", FileMode.Open, FileAccess.Read);
         var position = fault == VerityData + 16385 ? 16384 : 1;
+        if (warm)
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                file.Position = position;
+                Assert.Equal(position % 251, file.ReadByte());
+            }
+
+            Assert.NotNull(VerityVisit(fs, true));
+        }
+
         file.Position = position;
         var bytes = new byte[] { 77 };
         source.AsyncOnly = true;

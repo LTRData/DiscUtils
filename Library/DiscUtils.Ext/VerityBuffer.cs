@@ -12,8 +12,41 @@ namespace DiscUtils.Ext;
 
 /// <summary>Verify requested data against the recorded root. Allocation and sparse coverage
 /// remain projections of the visible file, independent of the hidden Merkle tree.</summary>
-internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor descriptor) : DiscUtils.Streams.Buffer
+internal sealed class VerityBuffer(Context context, ExtentsFileBuffer storage, VerityDescriptor descriptor) : DiscUtils.Streams.Buffer
 {
+    // A single mount-wide observation. Keep the resident path through a first miss,
+    // without retaining earlier visits or the file that supplied the descriptor.
+    internal sealed class Visit(VerityDescriptor descriptor, long block, Snapshot resident)
+    {
+        internal Snapshot Resident { get; } = resident;
+
+        internal bool IsRepeat(VerityDescriptor other, long bottom)
+            => descriptor == other && block == bottom;
+    }
+
+    internal sealed class Snapshot(VerityDescriptor descriptor, long block, byte[] units)
+    {
+        internal int FirstSharedLevel(VerityDescriptor other, long bottom, int fanout)
+        {
+            if (descriptor != other)
+            {
+                return int.MaxValue;
+            }
+
+            var level = 0;
+            for (var previous = block; previous != bottom; previous /= fanout)
+            {
+                bottom /= fanout;
+                level++;
+            }
+
+            return level;
+        }
+
+        internal bool MatchesUnit(int level, ReadOnlySpan<byte> fresh)
+            => fresh.SequenceEqual(units.AsSpan(level * fresh.Length, fresh.Length));
+    }
+
     public override bool CanRead => true;
 
     public override bool CanWrite => false;
@@ -87,6 +120,9 @@ internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor d
         var width = descriptor.Root.Length;
         var fanout = unit / width;
         var depth = descriptor.Levels.Length;
+        var eligible = depth > 0 && depth <= 32768 / unit && pos / unit == (end - 1) / unit;
+        var previous = eligible ? context.LastVerityVisit : null;
+        var shared = previous?.Resident?.FirstSharedLevel(descriptor, pos / unit / fanout, fanout) ?? int.MaxValue;
         var path = new long[depth];
         var cached = new long[depth];
         var prefix = descriptor.Salt.IsEmpty ? 0 : width * 2;
@@ -127,8 +163,8 @@ internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor d
                     index /= fanout;
                 }
 
-                // Keep one verified block per level for this ascending read. The cached
-                // bytes themselves supply child hashes, never a proof for a later reread.
+                // Multi-unit reads retain their own ascending path in scratch. For a single
+                // unit, compare fresh blocks from the root down, including unused slots.
                 var expected = descriptor.Root;
                 for (var level = depth - 1; level >= 0; level--)
                 {
@@ -140,9 +176,14 @@ internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor d
                     {
                         var address = checked(descriptor.Levels.Span[level] + (block * unit));
                         yield return (storage.PrepareVerityRead(address, bytes, true), bytes);
-                        if (!Matches(hash, scratch, offset, prefix, expected.Span))
+                        if (level < shared || !previous.Resident.MatchesUnit(level, bytes.Span))
                         {
-                            throw new IOException($"Invalid ext verity tree digest at level {level}, block {block}");
+                            // A changed ancestor invalidates reuse for every descendant.
+                            shared = int.MaxValue;
+                            if (!Matches(hash, scratch, offset, prefix, expected.Span))
+                            {
+                                throw new IOException($"Invalid ext verity tree digest at level {level}, block {block}");
+                            }
                         }
 
                         cached[level] = block;
@@ -166,7 +207,14 @@ internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor d
                 }
 
                 var next = Math.Min(end, start + unit);
+                // Stage before copying, publish only when the driver has completed the copy.
+                var visit = eligible ? NextVisit(previous, path[0] / fanout, shared == 0, scratch, prefix) : null;
                 yield return (null, data.Slice((int)(pos - start), (int)(next - pos)));
+                if (visit != null)
+                {
+                    context.LastVerityVisit = visit;
+                }
+
                 pos = next;
             }
         }
@@ -174,6 +222,29 @@ internal sealed class VerityBuffer(ExtentsFileBuffer storage, VerityDescriptor d
         {
             ArrayPool<byte>.Shared.Return(scratch, clearArray: true);
         }
+    }
+
+    private Visit NextVisit(Visit previous, long bottom, bool hit, byte[] scratch, int prefix)
+    {
+        if (previous == null || !previous.IsRepeat(descriptor, bottom))
+        {
+            return new Visit(descriptor, bottom, previous?.Resident);
+        }
+
+        if (hit)
+        {
+            return previous;
+        }
+
+        var unit = descriptor.UnitSize;
+        var depth = descriptor.Levels.Length;
+        var units = new byte[depth * unit];
+        for (var level = 0; level < depth; level++)
+        {
+            Array.Copy(scratch, (level * (prefix + unit)) + prefix, units, level * unit, unit);
+        }
+
+        return new Visit(descriptor, bottom, new Snapshot(descriptor, bottom, units));
     }
 
     private bool Matches(HashAlgorithm hash, byte[] scratch, int offset, int prefix, ReadOnlySpan<byte> expected)

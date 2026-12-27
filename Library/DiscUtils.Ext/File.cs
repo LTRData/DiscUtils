@@ -115,7 +115,7 @@ internal class File : IVfsFile
                     throw new IOException("Invalid ext verity file without extent storage");
                 }
 
-                _verityContent = new VerityBuffer(extents, extents.ValidateVerityMetadata());
+                _verityContent = new VerityBuffer(Context, extents, extents.ValidateVerityMetadata());
             }
 
             return _verityContent ?? ContentBuffer;
