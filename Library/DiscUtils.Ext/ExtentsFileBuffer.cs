@@ -24,7 +24,6 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
@@ -232,7 +231,7 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
 
     // Partition the requested byte interval at initialized runs. Gaps and unwritten
     // allocations both read as zeroes, but only gaps disappear from physical mappings.
-    private IEnumerable<(long? Offset, int Count)> ReadRuns(long pos, int count)
+    private ByteRuns ReadRuns(long pos, int count)
     {
         if (pos < 0)
         {
@@ -242,39 +241,94 @@ internal class ExtentsFileBuffer : Buffer, IFileBuffer
         var blockSize = GetBlockSize();
         if (count == 0 || pos >= _inode.FileSize)
         {
-            return [];
+            return default;
         }
 
         return MapRuns(pos, pos + Math.Min(count, _inode.FileSize - pos), blockSize);
     }
 
     // Only bounded verity reads can request runs past logical EOF.
-    private IEnumerable<(long? Offset, int Count)> MapRuns(long pos, long end, long blockSize)
+    private ByteRuns MapRuns(long pos, long end, long blockSize)
     {
-        foreach (var extent in EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize)))
+        var extents = EnumerateExtents(pos / blockSize, MathUtilities.Ceil(end, blockSize));
+        return new ByteRuns(extents.GetEnumerator(), pos, end, blockSize);
+    }
+
+    // Single-use cursor. Each read owns one extent walk, including across asynchronous
+    // transfers. The default value represents an empty request with no walk to dispose.
+    private struct ByteRuns(IEnumerator<Extent> extents, long position, long end, long blockSize) : IDisposable
+    {
+        private bool _pendingData;
+
+        public (long? Offset, int Count) Current { get; private set; }
+
+        public readonly ByteRuns GetEnumerator() => this;
+
+        public bool MoveNext()
         {
-            if (extent.IsUnwritten)
+            // Resume the selected walk even after copying the last byte. An ancestor
+            // can still report an invalid inherited index boundary on its next step.
+            while (_pendingData || (extents != null && extents.MoveNext()))
             {
-                continue;
+                var extent = extents.Current;
+                if (extent.IsUnwritten)
+                {
+                    continue;
+                }
+
+                var start = extent.FirstLogicalBlock * blockSize;
+                if (position < start)
+                {
+                    // Hold this extent while the caller clears the preceding gap.
+                    _pendingData = true;
+                    Current = (null, (int)(start - position));
+                    position = start;
+                    return true;
+                }
+
+                _pendingData = false;
+                var offset = ((long)extent.FirstPhysicalBlock * blockSize) + (position - start);
+                var next = Math.Min(end, start + (extent.NumBlocks * blockSize));
+                Current = (offset, (int)(next - position));
+                position = next;
+                return true;
             }
 
-            var start = extent.FirstLogicalBlock * blockSize;
-            if (pos < start)
+            if (position < end)
             {
-                yield return (null, (int)(start - pos));
-                pos = start;
+                Current = (null, (int)(end - position));
+                position = end;
+                return true;
             }
 
-            var offset = ((long)extent.FirstPhysicalBlock * blockSize) + (pos - start);
-            var next = Math.Min(end, start + (extent.NumBlocks * blockSize));
-            yield return (offset, (int)(next - pos));
-            pos = next;
+            return false;
         }
 
-        if (pos < end)
+        // A verity transfer must fit in one run. Complete validation before exposing it.
+        internal (long? Offset, int Count) Single()
         {
-            yield return (null, (int)(end - pos));
+            try
+            {
+                if (!MoveNext())
+                {
+                    throw new InvalidOperationException("Sequence contains no elements");
+                }
+
+                var run = Current;
+                if (MoveNext())
+                {
+                    throw new InvalidOperationException("Sequence contains more than one element");
+                }
+
+                return run;
+            }
+            finally
+            {
+                Dispose();
+            }
         }
+
+        public readonly void Dispose() => extents?.Dispose();
     }
 
     public override int Read(long pos, byte[] buffer, int offset, int count)

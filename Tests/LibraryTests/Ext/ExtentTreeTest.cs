@@ -1105,6 +1105,121 @@ public partial class ExtentTreeTest
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ByteRunsLeavePendingZeroesUntouchedOnLaterFailure(bool unwritten)
+    {
+        var image = Tree(1);
+        Write32(image, Inode + 4, 4 * Block);
+        Header(image, Root, 1, 2, 4);
+        Index(image, Root + 24, 3, Child + 1);
+        if (unwritten)
+        {
+            Header(image, Child * Block, 0, 2, Capacity);
+            Leaf(image, (Child * Block) + 24, 1, 18);
+            Write16(image, (Child * Block) + 28, 0x8001);
+            image[18 * Block] = 0xee;
+        }
+
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        await CheckReads(fs, Block, 2 * Block, new byte[2 * Block]);
+        Assert.DoesNotContain(Child + 1, raw.Visited);
+
+        var expected = new byte[4 * Block];
+        expected[0] = 0x31;
+        expected[1] = 0x32;
+        await CheckByteRunFailure(fs, raw, expected.Length, expected.Take(Block).ToArray(), "Invalid extent header magic",
+            Child, Data, Child + 1);
+
+        Header(image, (Child + 1) * Block, 0, 1, Capacity);
+        Leaf(image, ((Child + 1) * Block) + 12, 3, 19);
+        image[19 * Block] = 0x52;
+        expected[3 * Block] = 0x52;
+        await CheckReads(fs, 1, expected.Length, expected.Skip(1).ToArray());
+        using var reopened = new ExtFileSystem(new MemoryStream(image, writable: false));
+        await CheckReads(reopened, 0, expected.Length, expected);
+    }
+
+    [Fact]
+    public async Task ByteRunsValidateInheritedKeyAfterCopyingLastByte()
+    {
+        var image = Tree(2);
+        Header(image, Root, 2, 2, 4);
+        Index(image, Root + 24, 1, Child + 2);
+        Header(image, Child * Block, 1, 2, Capacity);
+        Index(image, (Child * Block) + 24, 1, Child + 3);
+        using var raw = new TracedImage(image);
+        using var fs = new ExtFileSystem(raw);
+        await CheckByteRunFailure(fs, raw, 1, [0x31], "Extent index exceeds its parent range",
+            Child, Child + 1, Data);
+
+        Write16(image, (Child * Block) + 2, 1);
+        await CheckReads(fs, 0, 1, [0x31]);
+        using var reopened = new ExtFileSystem(new MemoryStream(image, writable: false));
+        await CheckReads(reopened, 0, 1, [0x31]);
+    }
+
+    [Fact]
+    public async Task ByteRunsResumeDataAfterLeadingGapAndAdjacentUnwrittenBlocks()
+    {
+        var image = Tree(0);
+        const int length = (5 * Block) + 3;
+        Write32(image, Inode + 4, length);
+        Header(image, Root, 0, 4, 4);
+        Leaf(image, Root + 12, 1, 18);
+        Write16(image, Root + 16, 0x8001);
+        Leaf(image, Root + 24, 2, 19);
+        Write16(image, Root + 28, 0x8001);
+        Leaf(image, Root + 36, 3, Data);
+        Leaf(image, Root + 48, 4, Data + 1);
+        image[18 * Block] = 0xee;
+        image[19 * Block] = 0xff;
+        image[(Data + 1) * Block] = 0x53;
+        using var fs = new ExtFileSystem(new MemoryStream(image, writable: false));
+        var expected = new byte[length];
+        expected[3 * Block] = 0x31;
+        expected[(3 * Block) + 1] = 0x32;
+        expected[4 * Block] = 0x53;
+        await CheckReads(fs, 0, length + 1, expected);
+        await CheckReads(fs, (3 * Block) - 1, 2, [0, 0x31]);
+    }
+
+    private static async Task CheckByteRunFailure(ExtFileSystem fs, TracedImage raw, int count,
+        byte[] prefix, string message, params int[] blocks)
+    {
+        using var file = fs.OpenRawFile(["tree"u8.ToArray()]);
+        var bytes = new byte[count + 2];
+        var expected = Enumerable.Repeat((byte)0xcc, bytes.Length).ToArray();
+        prefix.CopyTo(expected, 1);
+
+        void Reset()
+        {
+            raw.Visited.Clear();
+            bytes.AsSpan().Fill(0xcc);
+        }
+
+        void Verify(IOException error)
+        {
+            Assert.Contains(message, error.Message);
+            Assert.Equal(0, file.Position);
+            Assert.Equal(expected, bytes);
+            Assert.True(raw.Visited.SetEquals(blocks));
+        }
+
+        Reset();
+        Verify(Assert.Throws<IOException>(() => file.Read(bytes, 1, count)));
+        Reset();
+        Verify(await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes, 1, count)));
+#if NETCOREAPP
+        Reset();
+        Verify(Assert.Throws<IOException>(() => file.Read(bytes.AsSpan(1, count))));
+        Reset();
+        Verify(await Assert.ThrowsAsync<IOException>(() => file.ReadAsync(bytes.AsMemory(1, count)).AsTask()));
+#endif
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
