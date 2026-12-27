@@ -138,26 +138,95 @@ internal sealed class SecurityDescriptor : IByteArraySerializable, IDiagnosticTr
             newAcl = new RawAcl(parentAcl.Revision, parentAcl.Count);
             foreach (var ace in parentAcl)
             {
-                if ((ace.AceFlags & inheritTest) != 0)
+                // [MS-DTYP] 2.5.3.4.4. A directory can carry an object-only ACE for files
+                // further down the tree even though the ACE does not apply to the directory.
+                var effective = (ace.AceFlags & inheritTest) != 0;
+                var propagate = isContainer && (ace.AceFlags & AceFlags.NoPropagateInherit) == 0
+                    && (ace.AceFlags & (AceFlags.ObjectInherit | AceFlags.ContainerInherit)) != 0;
+                if (effective || propagate)
                 {
                     var newAce = ace.Copy();
-
-                    var newFlags = ace.AceFlags;
-                    if ((newFlags & AceFlags.NoPropagateInherit) != 0)
+                    var newFlags = ace.AceFlags & ~AceFlags.InheritOnly;
+                    if (!propagate)
                     {
-                        newFlags &=
-                            ~(AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.NoPropagateInherit);
+                        newFlags &= ~AceFlags.InheritanceFlags;
+                    }
+                    else if (!effective)
+                    {
+                        newFlags |= AceFlags.InheritOnly;
                     }
 
-                    newFlags &= ~AceFlags.InheritOnly;
                     newFlags |= AceFlags.Inherited;
 
                     newAce.AceFlags = newFlags;
-                    newAcl.InsertAce(newAcl.Count, newAce);
+                    AddInheritedAce(newAcl, newAce, isContainer);
                 }
+            }
+
+            // Splitting generic ACEs can exceed the 16-bit AclSize field ([MS-DTYP] 2.4.5).
+            if (newAcl.BinaryLength > ushort.MaxValue)
+            {
+                throw new IOException("Inherited ACL exceeds the maximum NTFS ACL size.");
             }
         }
 
         return newAcl;
+    }
+
+    private static void AddInheritedAce(RawAcl acl, GenericAce ace, bool isContainer)
+    {
+        GenericAce inheritable = null;
+        if (ace is KnownAce known && (ace.AceFlags & AceFlags.InheritOnly) == 0)
+        {
+            var mapped = MapGenericFileRights(known.AccessMask);
+            if (isContainer && mapped != known.AccessMask
+                && (ace.AceFlags & (AceFlags.ObjectInherit | AceFlags.ContainerInherit)) != 0)
+            {
+                // Win32 ACE Inheritance Rules: keep the generic mask for later generations.
+                inheritable = ace.Copy();
+                inheritable.AceFlags |= AceFlags.InheritOnly;
+                known.AceFlags &= ~AceFlags.InheritanceFlags;
+            }
+
+            known.AccessMask = mapped;
+        }
+
+        acl.InsertAce(acl.Count, ace);
+        if (inheritable != null)
+        {
+            acl.InsertAce(acl.Count, inheritable);
+        }
+    }
+
+    // [MS-DTYP] 2.4.3 and the Win32 generic mapping for files and directories.
+    private static int MapGenericFileRights(int mask)
+    {
+        const int GenericRead = unchecked((int)0x80000000);
+        const int GenericWrite = 0x40000000;
+        const int GenericExecute = 0x20000000;
+        const int GenericAll = 0x10000000;
+
+        var result = mask & ~(GenericRead | GenericWrite | GenericExecute | GenericAll);
+        if ((mask & GenericRead) != 0)
+        {
+            result |= 0x00120089; // FILE_GENERIC_READ
+        }
+
+        if ((mask & GenericWrite) != 0)
+        {
+            result |= 0x00120116; // FILE_GENERIC_WRITE
+        }
+
+        if ((mask & GenericExecute) != 0)
+        {
+            result |= 0x001200A0; // FILE_GENERIC_EXECUTE
+        }
+
+        if ((mask & GenericAll) != 0)
+        {
+            result |= 0x001F01FF; // FILE_ALL_ACCESS
+        }
+
+        return result;
     }
 }

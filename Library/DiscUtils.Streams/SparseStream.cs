@@ -39,8 +39,17 @@ namespace DiscUtils.Streams;
 /// aren't stored.  The unstored parts are implicitly zero-byte ranges.</remarks>
 public abstract class SparseStream : CompatibilityStream
 {
+    /// <summary>
+    /// Occurs when disposal of a supporting stream starts, while the stream can still be used.
+    /// </summary>
+    /// <remarks>Raised at most once, even if the stream is disposed repeatedly. Only the wrappers returned by
+    /// <see cref="FromStream(Stream, Ownership)"/>, its overload and <see cref="ReadOnly"/> raise this event.</remarks>
     public event EventHandler? Disposing;
 
+    /// <summary>
+    /// Occurs when the first attempt to dispose a supporting stream ends, whether or not it succeeded.
+    /// </summary>
+    /// <remarks>Raised at most once, by the same streams as <see cref="Disposing"/>.</remarks>
     public event EventHandler? Disposed;
 
     /// <summary>
@@ -278,6 +287,7 @@ public abstract class SparseStream : CompatibilityStream
     {
         private readonly Ownership _ownsWrapped;
         private SparseStream _wrapped;
+        private bool _disposeStarted;
 
         public SparseReadOnlyWrapperStream(SparseStream wrapped, Ownership ownsWrapped)
         {
@@ -394,9 +404,17 @@ public abstract class SparseStream : CompatibilityStream
 
         protected override void Dispose(bool disposing)
         {
+            // Handlers may use this stream, so they only run for the first call. Cleanup depends on
+            // _wrapped instead, which lets a later call retry after the wrapped stream has failed.
+            var raiseEvents = !_disposeStarted;
+            _disposeStarted = true;
+
             try
             {
-                Disposing?.Invoke(this, EventArgs.Empty);
+                if (raiseEvents)
+                {
+                    Disposing?.Invoke(this, EventArgs.Empty);
+                }
 
                 if (disposing && _wrapped != null)
                 {
@@ -416,7 +434,7 @@ public abstract class SparseStream : CompatibilityStream
             {
                 base.Dispose(disposing);
 
-                if (disposing)
+                if (disposing && raiseEvents)
                 {
                     Disposed?.Invoke(this, EventArgs.Empty);
                 }
@@ -429,6 +447,7 @@ public abstract class SparseStream : CompatibilityStream
         private readonly List<StreamExtent>? _extents;
         private readonly Ownership _ownsWrapped;
         private Stream _wrapped;
+        private bool _disposeStarted;
 
         public SparseWrapperStream(Stream wrapped, Ownership ownsWrapped, IEnumerable<StreamExtent>? extents)
         {
@@ -630,9 +649,17 @@ public abstract class SparseStream : CompatibilityStream
 
         protected override void Dispose(bool disposing)
         {
+            // Handlers may use this stream, so they only run for the first call. Cleanup depends on
+            // _wrapped instead, which lets a later call retry after the wrapped stream has failed.
+            var raiseEvents = !_disposeStarted;
+            _disposeStarted = true;
+
             try
             {
-                Disposing?.Invoke(this, EventArgs.Empty);
+                if (raiseEvents)
+                {
+                    Disposing?.Invoke(this, EventArgs.Empty);
+                }
 
                 if (disposing && _wrapped != null)
                 {
@@ -652,7 +679,7 @@ public abstract class SparseStream : CompatibilityStream
             {
                 base.Dispose(disposing);
 
-                if (disposing)
+                if (disposing && raiseEvents)
                 {
                     Disposed?.Invoke(this, EventArgs.Empty);
                 }

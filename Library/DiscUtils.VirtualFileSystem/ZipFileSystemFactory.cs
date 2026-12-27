@@ -21,10 +21,10 @@
 //
 
 using System.Collections.Generic;
-using DiscUtils;
 using DiscUtils.Vfs;
-using DiscUtils.VirtualFileSystem;
 using LTRData.Extensions.Buffers;
+
+namespace DiscUtils.VirtualFileSystem;
 
 [VfsFileSystemFactory]
 internal class ZipFileSystemFactory : VfsFileSystemFactory

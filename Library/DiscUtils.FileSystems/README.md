@@ -27,7 +27,7 @@ Direct package dependencies are listed below; their own dependencies are restore
 | [LTRData.DiscUtils.ReFs](https://www.nuget.org/packages/LTRData.DiscUtils.ReFs) | Managed .NET support for reading ReFS 3.x filesystems (experimental, read-only). |
 | [LTRData.DiscUtils.SquashFs](https://www.nuget.org/packages/LTRData.DiscUtils.SquashFs) | Managed .NET support for reading SquashFS filesystems and building new compressed SquashFS images. |
 | [LTRData.DiscUtils.Swap](https://www.nuget.org/packages/LTRData.DiscUtils.Swap) | Managed .NET detection and header inspection for Linux swap areas through DiscUtils filesystem discovery. |
-| [LTRData.DiscUtils.VirtualFileSystem](https://www.nuget.org/packages/LTRData.DiscUtils.VirtualFileSystem) | Composable .NET virtual filesystem trees, TAR and ZIP filesystem readers, and a TAR image builder through DiscUtils abstractions. |
+| [LTRData.DiscUtils.VirtualFileSystem](https://www.nuget.org/packages/LTRData.DiscUtils.VirtualFileSystem) | Composable .NET virtual filesystem trees, TAR, ZIP and CAB filesystem readers, and a TAR image builder through DiscUtils abstractions. |
 | [LTRData.DiscUtils.Xfs](https://www.nuget.org/packages/LTRData.DiscUtils.Xfs) | Managed .NET support for reading XFS filesystems, including file contents and filesystem metadata. |
 
 ## Registration

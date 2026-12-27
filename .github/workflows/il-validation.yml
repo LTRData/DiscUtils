@@ -17,6 +17,8 @@ on:
       - 'Tests/NativeAotValidation/**'
       - 'Tests/NativeAotValidationProbe/**'
       - 'tools/Invoke-IlValidation.sh'
+      - 'tools/Compare-IlVerifyDiagnostics/**'
+      - 'tools/Test-IlVerify*.sh'
 
 permissions:
   contents: read
@@ -48,16 +50,21 @@ jobs:
       - name: Validate net10.0
         id: net10
         timeout-minutes: 25
-        run: bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/ILVerify/net10.0 --ilverify
+        run: bash tools/Invoke-IlValidation.sh net10.0 linux-x64 TestResults/ILVerify/net10.0 --ilverify-baseline
       - name: Validate net11.0
         if: ${{ !cancelled() && (steps.net10.outcome == 'success' || steps.net10.outcome == 'failure') }}
         timeout-minutes: 25
-        run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/ILVerify/net11.0 --ilverify
+        run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/ILVerify/net11.0 --ilverify-baseline
+      - name: Test comparator
+        if: ${{ !cancelled() && (steps.net10.outcome == 'success' || steps.net10.outcome == 'failure') }}
+        run: bash tools/Test-IlVerifyComparator.sh
       - name: Summarize validation
         if: ${{ !cancelled() }}
         run: |
           for summary in TestResults/ILVerify/*/summary.txt; do
-            if [[ -f "$summary" ]]; then
+            if [[ -f "${summary%.txt}.md" ]]; then
+              cat "${summary%.txt}.md" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ -f "$summary" ]]; then
               echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
               cat "$summary" >> "$GITHUB_STEP_SUMMARY"
               echo '~~~' >> "$GITHUB_STEP_SUMMARY"
@@ -70,6 +77,30 @@ jobs:
           name: ilverify-${{ github.run_id }}-${{ github.run_attempt }}
           path: TestResults/ILVerify/
           if-no-files-found: warn
+          retention-days: 7
+
+  historical-comparison:
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.101
+      - name: Check the before and after results for PR 148
+        run: bash tools/Test-IlVerifyHistory.sh TestResults-ILVerifyHistory
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: ilverify-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults-ILVerifyHistory/
           retention-days: 7
 
   historical-probe:

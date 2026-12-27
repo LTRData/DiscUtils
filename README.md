@@ -26,7 +26,7 @@ DiscUtils is organized into focused packages so applications can reference the s
 | [LTRData.DiscUtils.Transports](Library/DiscUtils.Transports/README.md) | iSCSI, NFS, local-file transport and optical-disc detection |
 | [LTRData.DiscUtils.Core](Library/DiscUtils.Core/README.md) | Common disk/filesystem abstractions, RAW disks, partitioning, volumes and discovery infrastructure |
 | [LTRData.DiscUtils.Streams](Library/DiscUtils.Streams/README.md) | Sparse streams, buffers, allocation extents and stream composition |
-| [LTRData.DiscUtils.VirtualFileSystem](Library/DiscUtils.VirtualFileSystem/README.md) | Composable filesystem trees, TAR/ZIP readers and a TAR builder |
+| [LTRData.DiscUtils.VirtualFileSystem](Library/DiscUtils.VirtualFileSystem/README.md) | Composable filesystem trees, TAR/ZIP/CAB readers and a TAR builder |
 | [LTRData.DiscUtils.Net](Library/DiscUtils.Net/README.md) | DNS, multicast DNS and service discovery |
 
 Each package directory has its own README with capabilities, usage notes and installation instructions. The meta-package READMEs list their exact direct dependencies and registration scope. Individual format packages are linked in the tables below and available on [NuGet](https://www.nuget.org/packages?q=LTRData.DiscUtils).
@@ -71,6 +71,7 @@ These adapters expose archive entries through the common filesystem API.
 | Format | Read | Create | Modify existing | Notes |
 | --- | :---: | :---: | :---: | --- |
 | [TAR](Library/DiscUtils.VirtualFileSystem/README.md) | Yes | Yes | No | TarFileSystem reads archives; TarFileSystemBuilder creates new ones; the filesystem view skips symbolic links |
+| [CAB](Library/DiscUtils.VirtualFileSystem/README.md) | Yes | No | No | CabFileSystem provides a read-only view of single Microsoft Cabinet files with uncompressed, MSZIP or LZX data; opened file content is decompressed into memory |
 | [ZIP](Library/DiscUtils.VirtualFileSystem/README.md) | Yes | No | No | ZipFileSystem provides a read-only view; opened file content is decompressed into memory |
 
 ### Disk and image formats
