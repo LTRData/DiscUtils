@@ -1,5 +1,3 @@
-using System;
-using System.Globalization;
 using System.IO;
 
 namespace LibraryTests.Corpus;
@@ -11,29 +9,6 @@ internal readonly record struct CorpusLimits(int DirectoryEntries, int ReaderSec
 
     // Task.Wait(TimeSpan) requires a timeout representable as signed milliseconds.
     private const int MaxTimeoutSeconds = int.MaxValue / 1000;
-
-    internal static CorpusLimits FromEnvironment()
-        => new(
-            Read("DISCUTILS_CORPUS_MAX_DIRECTORY_ENTRIES", Default.DirectoryEntries, int.MaxValue),
-            Read("DISCUTILS_CORPUS_READER_BUDGET_SECONDS", Default.ReaderSeconds, MaxTimeoutSeconds),
-            Read("DISCUTILS_CORPUS_LISTING_TIMEOUT_SECONDS", Default.ListingSeconds, MaxTimeoutSeconds));
-
-    private static int Read(string variable, int fallback, int maximum)
-    {
-        var text = Environment.GetEnvironmentVariable(variable);
-        if (string.IsNullOrEmpty(text))
-        {
-            return fallback;
-        }
-
-        if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) ||
-            value <= 0 || value > maximum)
-        {
-            throw new InvalidDataException($"Invalid {variable} resource limit");
-        }
-
-        return value;
-    }
 
     internal void Validate()
     {

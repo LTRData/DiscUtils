@@ -20,7 +20,6 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         }
     }
 
-    private readonly string? _trace = Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_TRACE");
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly TimeSpan _budget = TimeSpan.FromSeconds(limits.ReaderSeconds);
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
@@ -44,14 +43,6 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
         _stopped = budgetFirst || _clock.Elapsed >= _budget;
         report.Fail(_stopped ? "budget" : "timeout", path, operation);
         return false;
-    }
-
-    private void Trace(string operation, string path)
-    {
-        if (!string.IsNullOrEmpty(_trace))
-        {
-            File.WriteAllText(_trace, $"{operation} {path}");
-        }
     }
 
     /// <summary>Ext uses IOException for both unsupported features and validation failures.
@@ -112,7 +103,6 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
     internal bool Open(bool refused, bool retry = false)
     {
         var operation = retry ? "reopen" : "open";
-        Trace(operation, "/");
         if (!retry)
         {
             report.Field("mount").Available++;
@@ -180,7 +170,6 @@ internal sealed class CorpusSession(CorpusReport report, Func<CorpusSession.Imag
             return false;
         }
 
-        Trace(operation, path);
         var image = _image ?? throw new InvalidOperationException("No image after successful open");
         if (errno != null)
         {

@@ -78,7 +78,7 @@ public class CorpusComparisonTests
     {
         using var output = new StringWriter();
         var report = new CorpusReport(output);
-        CorpusComparison.Compare(report, () => new StringReader(text), open, extReference, requestedLimits: limits ?? CorpusLimits.Default);
+        CorpusComparison.Compare(report, () => new StringReader(text), open, extReference, limits ?? CorpusLimits.Default);
         var rows = output.ToString();
         Assert.Contains($"result\t/\tdifferences={differences} ", rows);
         Assert.Equal(differences, report.Count);
@@ -1235,6 +1235,15 @@ public class CorpusComparisonTests
         Assert.Contains("unobserved\t/sparse\thole reads require process isolation", rows);
         Assert.Contains("mapping-read-probe available=1 attempted=0 compared=0 matched=0", rows);
         Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", rows);
+
+        // A capped mapping is not a mapping error, but its samples still require isolation.
+        var capped = Compare(Root + "\n" + """
+            {"path":"/sparse","type":"file","size":3,"errors":{"FS_IOC_FIEMAP":"OVER_65536_EXTENTS"},"content":{"holes":[[1,1]]}}
+            """, () => new(new Reader("sparse")), 0, extReference: true);
+
+        Assert.Contains("unobserved\t/sparse\thole reads require process isolation", capped);
+        Assert.DoesNotContain("mapping-read-probe", capped);
+        Assert.Contains("hole-sample available=1 attempted=0 compared=0 matched=0", capped);
     }
 
     [Fact]

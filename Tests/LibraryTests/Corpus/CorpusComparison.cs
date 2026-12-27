@@ -18,7 +18,7 @@ namespace LibraryTests.Corpus;
 /// Only a complete listing on both sides can establish absence. Never descend into an unexpected
 /// or unresolved subtree.</summary>
 internal sealed class CorpusComparison(CorpusReport report, CorpusSession session, bool extReference,
-    CorpusNames names, CorpusLimits limits, Action<string, string, long[], bool>? isolatedProbe)
+    CorpusNames names, CorpusLimits limits)
 {
     private const int MaxDepth = 64;
     private int _absentBirthTimes;
@@ -33,11 +33,10 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
     /// An Ext reference can require Ext-specific evidence even when the reader fails to open.
     /// </summary>
     internal static void Compare(CorpusReport report, Func<TextReader> view, Func<CorpusSession.Image> open,
-        bool extReference, CorpusLimits? requestedLimits = null, Action<string, string, long[], bool>? isolatedProbe = null)
+        bool extReference, CorpusLimits limits)
     {
         try
         {
-            var limits = requestedLimits ?? CorpusLimits.FromEnvironment();
             limits.Validate();
             using var reader = view();
             var headerLine = reader.ReadLine() ?? throw new InvalidDataException("Empty view");
@@ -82,7 +81,7 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 throw new InvalidDataException("Reference header changed during comparison");
             }
 
-            new CorpusComparison(report, session, extReference, names, limits, isolatedProbe).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
+            new CorpusComparison(report, session, extReference, names, limits).Walk(walk, DatasetManifest.Str(volume, "label"), mounted);
         }
         catch (Exception ex)
         {
@@ -841,17 +840,11 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
                 report.Note("unobserved", path, "hole-sample: reference hole evidence uncertain after mapping error");
             }
 
-            // Preserve isolation even for the FIEMAP observer's extent cap.
+            // A synthetic Ext reference cannot authorize an in-process read when the
+            // original observation required a separate worker, even for a FIEMAP cap.
             if (extReference && (mappingError || Get(errors, "FS_IOC_FIEMAP") != null))
             {
-                if (isolatedProbe is null)
-                {
-                    report.Note("unobserved", path, "hole reads require process isolation after mapping error or limit");
-                }
-                else
-                {
-                    isolatedProbe(path, name, offsets, mappingError);
-                }
+                report.Note("unobserved", path, "hole reads require process isolation after mapping error or limit");
             }
             else if (mappingError)
             {

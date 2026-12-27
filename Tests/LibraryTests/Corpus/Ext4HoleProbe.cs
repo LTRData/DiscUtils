@@ -3,9 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using DiscUtils;
 #if NETCOREAPP
-using System.Globalization;
-using System.Linq;
-using DiscUtils.Ext;
 using LibraryTests.Helpers;
 #endif
 
@@ -57,23 +54,6 @@ internal static class Ext4HoleProbe
     }
 
 #if NETCOREAPP
-    internal const string Switch = "--ext4-hole-probe";
-
-    internal static void RunInChild(CorpusReport report, string fixture, string path, string name, long[] offsets, bool observeOnly)
-    {
-        var field = observeOnly ? ObservationField : "hole-sample";
-        report.Field(field).Attempted++;
-        var args = new List<string> { Switch, fixture, name };
-        if (observeOnly)
-        {
-            args.Add("observe");
-        }
-
-        args.AddRange(offsets.Select(n => n.ToString(CultureInfo.InvariantCulture)));
-        var result = ChildProcessRunner.Run(args, TimeSpan.FromSeconds(15));
-        ReportChildResult(report, path, result, observeOnly);
-    }
-
     internal static void ReportChildResult(CorpusReport report, string path, ChildProcessResult result, bool observeOnly)
     {
         var field = observeOnly ? ObservationField : "hole-sample";
@@ -98,26 +78,6 @@ internal static class Ext4HoleProbe
         {
             var kind = result.ExitCode == 1 ? "error" : "probe-failure";
             report.Fail(kind, path, $"{field} {result.Describe()}");
-        }
-    }
-
-    /// <summary>Child entry point. Reopen the read-only fixture and report the completed probe outcome.</summary>
-    internal static int Run(string[] args)
-    {
-        try
-        {
-            using var image = CorpusFixture.OpenImage("ext4", args[1], stream => new ExtFileSystem(stream, new FileSystemParameters()));
-            var observeOnly = args[3] == "observe";
-            var offsets = args.Skip(observeOnly ? 4 : 3).Select(s => long.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-            Console.WriteLine(observeOnly
-                ? "observation:" + Observe(image.FileSystem, args[2], offsets)
-                : "sample:" + Sample(image.FileSystem, args[2], offsets));
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine(ex);
-            return 1;
         }
     }
 #endif

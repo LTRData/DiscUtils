@@ -20,8 +20,6 @@ internal sealed class CorpusReport(TextWriter output)
     }
 
     private readonly Dictionary<string, Coverage> _fields = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _differences = new(StringComparer.Ordinal);
-    private readonly List<string> _examples = [];
     private readonly List<string> _verified = [];
     private readonly HashSet<string> _unsupported = new(StringComparer.Ordinal);
 
@@ -57,13 +55,6 @@ internal sealed class CorpusReport(TextWriter output)
     internal void Fail(string kind, string path, string detail)
     {
         Count++;
-        _differences.TryGetValue(kind, out var previous);
-        _differences[kind] = previous + 1;
-        if (previous < 5)
-        {
-            _examples.Add($"{kind} {path} {detail}");
-        }
-
         Note(kind, path, detail, "failure");
     }
 
@@ -118,8 +109,4 @@ internal sealed class CorpusReport(TextWriter output)
         Note("compared", "/", string.Join(",", _fields.Where(p => p.Value.Compared > 0).Select(p => p.Key).OrderBy(k => k, StringComparer.Ordinal)));
         Note("result", "/", $"differences={Count} entries={Entries} blocked={Blocked}");
     }
-
-    internal string Summary(string fixture) =>
-        $"{fixture} had {Count} differences, {Entries} view entries and {Blocked} blocked entries.\n" +
-        string.Join(", ", _differences.Select(p => $"{p.Key}={p.Value}")) + "\n" + string.Join("\n", _examples);
 }
