@@ -1249,11 +1249,13 @@ public sealed class DiskImageFile : VirtualDiskLayer
             throw new IOException("Invalid VHDX file - file signature mismatch");
         }
 
-        _freeSpace = new FreeSpaceTable(_fileStream.Length);
-
         ReadHeaders();
 
         ReplayLog();
+
+        _freeSpace = new FreeSpaceTable(_logicalStream.Length);
+        _freeSpace.Reserve(0, Sizes.OneMiB);
+        _freeSpace.Reserve((long)_header.LogOffset, _header.LogLength);
 
         ReadRegionTable();
 
@@ -1311,8 +1313,6 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private void ReplayLog()
     {
-        _freeSpace.Reserve((long)_header.LogOffset, _header.LogLength);
-
         _logicalStream = _fileStream;
 
         // If log is empty, skip.
@@ -1359,7 +1359,17 @@ public sealed class DiskImageFile : VirtualDiskLayer
                 logEntry.Replay(_logicalStream);
             }
 
-            _logicalStream.Seek((long)activeLogSequence.Head.LastFileOffset, SeekOrigin.Begin);
+            var lastFileOffset = (long)activeLogSequence.Head.LastFileOffset;
+            if (_logicalStream.Length < lastFileOffset)
+            {
+                _logicalStream.SetLength(lastFileOffset);
+            }
+        }
+
+        if (_fileStream.CanWrite)
+        {
+            _logicalStream.Flush();
+            _header.LogGuid = Guid.Empty;
         }
     }
 
@@ -1414,8 +1424,18 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private void ReadRegionTable()
     {
-        _fileStream.Position = 192 * Sizes.OneKiB;
-        _regionTable = _fileStream.ReadStruct<RegionTable>();
+        _logicalStream.Position = 192 * Sizes.OneKiB;
+        _regionTable = _logicalStream.ReadStruct<RegionTable>();
+        if (!_regionTable.IsValid)
+        {
+            _logicalStream.Position = 256 * Sizes.OneKiB;
+            _regionTable = _logicalStream.ReadStruct<RegionTable>();
+            if (!_regionTable.IsValid)
+            {
+                throw new IOException("Invalid VHDX file - no valid region tables found");
+            }
+        }
+
         foreach (var entry in _regionTable.Regions.Values)
         {
             if ((entry.Flags & RegionFlags.Required) != 0)
@@ -1432,8 +1452,6 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private void ReadHeaders()
     {
-        _freeSpace.Reserve(0, Sizes.OneMiB);
-
         _activeHeader = 0;
 
         _fileStream.Position = 64 * Sizes.OneKiB;

@@ -20,6 +20,8 @@
 // DEALINGS IN THE SOFTWARE.
 //
 
+using System;
+using System.IO;
 using DiscUtils.Streams;
 using DiscUtils.Vhdx;
 
@@ -35,5 +37,94 @@ public class LogReplayTest
         using var disk = new Disk([diskImage], Ownership.Dispose);
         Assert.True(disk.IsPartitioned);
         Assert.Equal(2, disk.Partitions.Count);
+    }
+
+    [Fact]
+    public void ReplayLogWritableClearsLogGuid()
+    {
+        using var vhdx = Helpers.Helpers.LoadTestDataFileFromGZipFile("Vhdx", "vhdx-log-replay.vhdx.gz");
+
+        var preGuid1 = ReadHeaderLogGuid(vhdx, 64 * Sizes.OneKiB);
+        var preGuid2 = ReadHeaderLogGuid(vhdx, 128 * Sizes.OneKiB);
+        Assert.True(preGuid1 != Guid.Empty || preGuid2 != Guid.Empty);
+
+        using (var diskImage = new DiskImageFile(vhdx, Ownership.None))
+        {
+            Assert.Equal(Guid.Empty, diskImage.Information.FirstHeader.LogGuid);
+            Assert.Equal(Guid.Empty, diskImage.Information.SecondHeader.LogGuid);
+        }
+
+        Assert.Equal(Guid.Empty, ReadHeaderLogGuid(vhdx, 64 * Sizes.OneKiB));
+        Assert.Equal(Guid.Empty, ReadHeaderLogGuid(vhdx, 128 * Sizes.OneKiB));
+
+        using (var diskImage = new DiskImageFile(vhdx, Ownership.None))
+        using (var disk = new Disk([diskImage], Ownership.None))
+        {
+            Assert.True(disk.IsPartitioned);
+            Assert.Equal(2, disk.Partitions.Count);
+        }
+    }
+
+    [Fact]
+    public void ReplayLogReadOnlyDoesNotModifyStream()
+    {
+        byte[] rawBytes;
+        using (var vhdx = Helpers.Helpers.LoadTestDataFileFromGZipFile("Vhdx", "vhdx-log-replay.vhdx.gz"))
+        using (var tmp = new MemoryStream())
+        {
+            vhdx.CopyTo(tmp);
+            rawBytes = tmp.ToArray();
+        }
+
+        var originalBytes = (byte[])rawBytes.Clone();
+
+        using (var readOnlyStream = new MemoryStream(rawBytes, writable: false))
+        using (var diskImage = new DiskImageFile(readOnlyStream, Ownership.None))
+        using (var disk = new Disk([diskImage], Ownership.None))
+        {
+            Assert.True(disk.IsPartitioned);
+            Assert.Equal(2, disk.Partitions.Count);
+        }
+
+        Assert.Equal(originalBytes, rawBytes);
+    }
+
+    [Fact]
+    public void RegionTableFallbackToSecondCopy()
+    {
+        using var ms = new MemoryStream();
+        using (var disk = Disk.InitializeDynamic(ms, Ownership.None, 8 * Sizes.OneMiB))
+        {
+            var sector = new byte[512];
+            sector.AsSpan().Fill(0x3C);
+            disk.Content.Position = 0;
+            disk.Content.Write(sector, 0, sector.Length);
+            disk.Content.Flush();
+        }
+
+        // Corrupt RegionTable 1 checksum at 192 KiB + 4; open should fall back to RegionTable 2 at 256 KiB.
+        ms.Position = 192 * Sizes.OneKiB + 4;
+        ms.WriteByte(0xFF);
+        ms.WriteByte(0xFF);
+
+        using (var disk = new Disk(ms, Ownership.None))
+        {
+            disk.Content.Position = 0;
+            var readBack = disk.Content.ReadExactly(512);
+            Assert.All(readBack, b => Assert.Equal(0x3C, b));
+        }
+
+        // Corrupt RegionTable 2 checksum at 256 KiB + 4 as well; open must now fail.
+        ms.Position = 256 * Sizes.OneKiB + 4;
+        ms.WriteByte(0xFF);
+        ms.WriteByte(0xFF);
+
+        Assert.Throws<IOException>(() => new DiskImageFile(ms, Ownership.None));
+    }
+
+    private static Guid ReadHeaderLogGuid(Stream stream, long headerOffset)
+    {
+        stream.Position = headerOffset + 48;
+        return new Guid(stream.ReadExactly(16));
     }
 }
