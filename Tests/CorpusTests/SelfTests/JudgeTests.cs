@@ -118,6 +118,93 @@ public sealed class JudgeTests : IDisposable
         Assert.Equal("lenient", Result(expect, [Bad], Gave([A])).Cases.Single().Answer);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void BlockedPathsAreStrictDescendantsUnderTheGuideRules(int otherFolders)
+    {
+        string[] paths = ["", "/", "/a", "/A", "/ab", "/a/", "/a/b", "/a//b", "volume", "vg", "vg/lv", "/\udc00", "/\udc00/x"];
+        var folders = new HashSet<string>(StringComparer.Ordinal);
+        Assert.False(Guide.HasAncestor(folders, "/a/b"));
+        folders.UnionWith(Enumerable.Range(0, otherFolders).Select(i => $"/other{i}"));
+        foreach (var folder in paths)
+        {
+            folders.Add(folder);
+            foreach (var path in paths)
+            {
+                Assert.Equal(folder != path && Guide.Covers(folder, path), Guide.HasAncestor(folders, path));
+            }
+
+            folders.Remove(folder);
+        }
+    }
+
+    [Fact]
+    public void BlockedDescendantsDoNotHideMissingSiblings()
+    {
+        const string expect = "'ok','cases':[{'id':'D','paths':['/dir'],'result':'reads-as-valid'}]";
+        var result = Result(expect, ["{'path':'/dir','type':'dir'}", "{'path':'/dir/file'}", "{'path':'/dir2/file'}"],
+            Gave(["{'path':'/dir','type':'dir','errors':{'readdir':'EIO'}}"]));
+
+        Assert.Equal("/dir", Assert.Single(result.Cases[0].Differences).Path);
+        Assert.Equal("/dir2/file", Assert.Single(result.Cases[1].Differences).Path);
+        Assert.Equal("missing", result.Cases[1].KindsText);
+    }
+
+    [Fact]
+    public void DuplicatePathsReportDistinctErrorsInObservationOrder()
+    {
+        const string upper = "{'path':'/A','type':'file'}";
+        const string first = "{'path':'/a','type':'file','errors':{'read':'EIO','open':'denied'}}";
+        const string second = "{'path':'/a','type':'file','errors':{'read':'short','open':'denied'}}";
+        const string other = "{'path':'/A','type':'file','errors':{'read':'other'}}";
+        var result = Result($"'ok','cases':[{CaseA}]", [A, A, upper], Gave([first, other, second]));
+
+        var owned = Assert.Single(result.Cases[0].Differences);
+        Assert.Equal("/a", owned.Path);
+        Assert.Equal("an error, and has to be read; read: EIO; open: denied; read: short", owned.What);
+        Assert.Equal("-", result.Cases[1].Case);
+        Assert.Equal("an error, and has to be read; read: other", Assert.Single(result.Cases[1].Differences).What);
+    }
+
+    [Fact]
+    public void MissingErrorHasNoDetailsFromAnotherPathOrAnEarlierAnswer()
+    {
+        const string expect = $"'ok','cases':[{FaultA},{CaseB}]";
+        const string other = "{'path':'/b','type':'file','errors':{'read':'other'}}";
+        Assert.Equal("A right []", Verdicts(expect, [Bad, B], Gave([Bad, B])).First());
+
+        var result = Result(expect, [Bad, B], Gave([A, other]));
+        Assert.Equal("no error, and has to give one", Assert.Single(result.Cases[0].Differences).What);
+        Assert.Equal("an error, and has to be read; read: other", Assert.Single(result.Cases[1].Differences).What);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ManyErrorDifferencesDoNotDecodeEveryPathForEachMessage(bool actualErrors)
+    {
+        const int count = 1024;
+        var good = Enumerable.Range(0, count).Select(i => $"{{'path':'/object-{i:D4}','type':'file'}}").ToArray();
+        var bad = Enumerable.Range(0, count).Select(i => $"{{'path':'/object-{i:D4}','type':'file','errors':{{'read':'EIO'}}}}").ToArray();
+        var answer = Gave(actualErrors ? bad : good);
+        var listing = actualErrors ? good : bad;
+
+        // Include fixture loading and the full comparison. Re-decoding 1,024 JSON path strings
+        // per difference alone would allocate more than this allowance.
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = Result("'ok','cases':[]", listing, answer);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        var differences = Assert.Single(result.Cases).Differences;
+        Assert.Equal(count, differences.Count);
+        Assert.Equal("/object-0000", differences[0].Path);
+        Assert.Equal("/object-1023", differences[^1].Path);
+        var expected = actualErrors ? "an error, and has to be read; read: EIO" : "no error, and has to give one";
+        Assert.All(differences, difference => Assert.Equal(expected, difference.What));
+        Assert.True(allocated < (32L << 20), $"Allocated {allocated} bytes for {count} differences");
+    }
+
     [Fact]
     public void TheBaselineComesBackAsItWasWritten()
     {
