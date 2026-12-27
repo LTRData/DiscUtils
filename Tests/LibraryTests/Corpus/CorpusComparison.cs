@@ -892,9 +892,11 @@ internal sealed class CorpusComparison(CorpusReport report, CorpusSession sessio
     {
         using var stream = Open(fileSystem, path, components);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[64 * 1024];
+        // Empty files and complete holes still require the open and the empty digest.
+        byte[]? buffer = null;
         foreach (var (start, end) in ranges)
         {
+            buffer ??= new byte[64 * 1024];
             stream.Position = start;
             var left = end - start;
             while (left > 0)

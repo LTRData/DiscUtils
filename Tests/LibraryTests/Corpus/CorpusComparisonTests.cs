@@ -38,10 +38,18 @@ public class CorpusComparisonTests
             _ => new() { Inode = 4, FileType = UnixFileType.Regular }
         };
 
-        public override long GetFileLength(string path) => path.StartsWith("sparse", StringComparison.Ordinal) ? 3 : 0;
+        public Func<string, Stream>? OpenContent { get; set; }
+        public long? ContentLength { get; set; }
+
+        public override long GetFileLength(string path) => ContentLength ?? (path.StartsWith("sparse", StringComparison.Ordinal) ? 3 : 0);
 
         public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
         {
+            if (OpenContent != null)
+            {
+                return SparseStream.FromStream(OpenContent(path), Ownership.Dispose);
+            }
+
             if (path is "denied" or "sparse-denied") { throw new IOException("open"); }
             if (path == "sparse-read-error")
             {
@@ -1049,6 +1057,137 @@ public class CorpusComparisonTests
         Assert.Contains("errno.readdir available=2 attempted=0 compared=0 matched=0", rows);
         Assert.Contains("errno.open available=1 attempted=0 compared=0 matched=0", rows);
         Assert.Contains("errno.read available=1 attempted=0 compared=0 matched=0", rows);
+    }
+
+    private const string EmptyDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    private sealed class DigestStream(byte[] data) : MemoryStream(data, writable: false)
+    {
+        public List<(long Position, int Count)> Requests { get; } = [];
+        public int ReadLimit { get; set; } = int.MaxValue;
+        public bool FailDispose { get; set; }
+        public int Disposals { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Requests.Add((Position, count));
+            return base.Read(buffer, offset, Math.Min(count, ReadLimit));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                Disposals++;
+                if (FailDispose)
+                {
+                    throw new IOException("digest disposal");
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("open", 0)]
+    [InlineData("dispose", 0)]
+    [InlineData("mismatch", 1)]
+    public void EmptyDigestStillObservesStreamAndContinuesAfterFailure(string failure, int compared)
+    {
+        var first = new DigestStream([]) { FailDispose = failure == "dispose" };
+        var next = new DigestStream([]);
+        var opens = new List<string>();
+        var reader = new Reader("first", "next")
+        {
+            OpenContent = path =>
+            {
+                opens.Add(path);
+                if (path == "next")
+                {
+                    return next;
+                }
+
+                return failure == "open" ? throw new IOException("digest open") : first;
+            }
+        };
+        var expected = failure == "mismatch" ? DigestA : EmptyDigest;
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/first","type":"file","size":0,"content":{"sha256":"{{{expected}}}"}}
+            {"path":"/next","type":"file","size":0,"content":{"sha256":"{{{EmptyDigest}}}"}}
+            """, () => new(reader), 1);
+        Assert.Equal(["first", "next"], opens);
+        Assert.Empty(first.Requests);
+        Assert.Empty(next.Requests);
+        Assert.Equal(failure == "open" ? 0 : 1, first.Disposals);
+        Assert.Equal(1, next.Disposals);
+        Assert.Contains($"content available=2 attempted=2 compared={compared + 1} matched=1", rows);
+        Assert.Contains("length available=2 attempted=2 compared=2 matched=2", rows);
+    }
+
+    [Fact]
+    public void StoredNameWithCompleteHoleVerifiesEmptyDigestAndMapping()
+    {
+        var image = Ext.RawNameTest.Image([255]);
+        var inode = image.AsSpan((4 * 1024) + (10 * 128), 128);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[40..], 0);
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/�","type":"file","name_raw":"ff","object":11,"size":2,"content":{"holes":[[0,2]],"sha256":"{{{EmptyDigest}}}"}}
+            """, () => new(new DiscUtils.Ext.ExtFileSystem(new MemoryStream(image, writable: false))), 0);
+        Assert.Contains("content available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("hole-map available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Contains("raw hole samples require component-aware probes", rows);
+    }
+
+    // Independent sha256sum digests of the specified number of zero bytes.
+    [Theory]
+    [InlineData(1, "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d")]
+    [InlineData(65535, "9f797b60edaf440d5831da53c35f4d4847a2f55adc64cfe887a7bcfcd9eca495")]
+    [InlineData(65536, "de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31")]
+    [InlineData(65537, "3266304f31be278d06c3bd3eb9aa3e00c59bedec0a890de466568b0b90b0e01f")]
+    public void DigestRequestsRespectBufferAndRangeEnd(int size, string digest)
+    {
+        var stream = new DigestStream(new byte[size]);
+        var reader = new Reader("data") { ContentLength = size, OpenContent = _ => stream };
+        var rows = Compare(Root + "\n" + $$$"""
+            {"path":"/data","type":"file","size":{{{size}}},"content":{"sha256":"{{{digest}}}"}}
+            """, () => new(reader), 0);
+        Assert.Contains("content available=1 attempted=1 compared=1 matched=1", rows);
+        Assert.Equal(1, stream.Disposals);
+        Assert.Equal((0L, Math.Min(size, 65536)), stream.Requests[0]);
+        Assert.Equal(size > 65536 ? 2 : 1, stream.Requests.Count);
+        if (size > 65536)
+        {
+            Assert.Equal((65536L, 1), stream.Requests[1]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DigestShortReadsRespectHolesAndPrematureEnd(bool truncated)
+    {
+        var digest = new DigestStream(truncated ? [0, 1] : [0, 1, 2, 0, 3, 0]) { ReadLimit = 1 };
+        var sample = new DigestStream(new byte[6]);
+        var opens = 0;
+        var reader = new Reader("data") { ContentLength = 6, OpenContent = _ => ++opens == 1 ? digest : sample };
+        var rows = Compare(Root + "\n" + """
+            {"path":"/data","type":"file","size":6,"content":{"holes":[[0,1],[3,1],[5,1]],"sha256":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"}}
+            """, () => new(reader), truncated ? 1 : 0);
+        Assert.Equal(2, opens);
+        Assert.Equal(1, digest.Disposals);
+        Assert.Equal(1, sample.Disposals);
+        Assert.Contains("hole-sample available=1 attempted=1 compared=1 matched=1", rows);
+        if (truncated)
+        {
+            Assert.Equal([(1L, 2), (2L, 1)], digest.Requests);
+            Assert.Contains("the stream ended at 2, before 3", rows);
+            Assert.Contains("content available=1 attempted=1 compared=0 matched=0", rows);
+        }
+        else
+        {
+            Assert.Equal([(1L, 2), (2L, 1), (4L, 1)], digest.Requests);
+            Assert.Contains("content available=1 attempted=1 compared=1 matched=1", rows);
+        }
     }
 
     [Fact]
