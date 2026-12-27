@@ -150,34 +150,91 @@ public sealed class Chunk
         return _file.WriteAsync(_sectorBitmap, cancellationToken);
     }
 
-    internal PayloadBlockStatus AllocateSpaceForBlock(int block)
+    internal void ClearBlockBitmap(int block)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var data = LoadSectorBitmap();
+        Array.Clear(data, offset, bytesPerBlock);
+        WriteBlockBitmap(block);
+    }
+
+    internal async ValueTask ClearBlockBitmapAsync(int block, CancellationToken cancellationToken)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var data = await LoadSectorBitmapAsync(cancellationToken).ConfigureAwait(false);
+        Array.Clear(data, offset, bytesPerBlock);
+        await WriteBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal void MarkBlockFullyPresent(int block)
+    {
+        var blockEntry = new BatEntry(_batData, block * 8);
+        if (blockEntry.PayloadBlockStatus == PayloadBlockStatus.PartiallyPresent)
+        {
+            blockEntry.PayloadBlockStatus = PayloadBlockStatus.FullyPresent;
+            blockEntry.WriteTo(_batData, block * 8);
+
+            _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
+            _bat.Write(_batData, 0, _batData.Length);
+        }
+    }
+
+    internal async ValueTask MarkBlockFullyPresentAsync(int block, CancellationToken cancellationToken)
+    {
+        var blockEntry = new BatEntry(_batData, block * 8);
+        if (blockEntry.PayloadBlockStatus == PayloadBlockStatus.PartiallyPresent)
+        {
+            blockEntry.PayloadBlockStatus = PayloadBlockStatus.FullyPresent;
+            blockEntry.WriteTo(_batData, block * 8);
+
+            _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
+            await _bat.WriteAsync(_batData, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    internal PayloadBlockStatus AllocateSpaceForBlock(int block, bool isFullBlockWrite = false)
     {
         var dataModified = false;
 
         var blockEntry = new BatEntry(_batData, block * 8);
+        var oldStatus = blockEntry.PayloadBlockStatus;
+        var hasParent = (_fileParameters.Flags & FileParametersFlags.HasParent) != 0;
+
+        var targetStatus = (!isFullBlockWrite && hasParent && oldStatus == PayloadBlockStatus.NotPresent)
+            ? PayloadBlockStatus.PartiallyPresent
+            : PayloadBlockStatus.FullyPresent;
+
+        var needZeroDataBlock = targetStatus == PayloadBlockStatus.FullyPresent && !isFullBlockWrite;
+
         if (blockEntry.FileOffsetMB == 0)
         {
-            blockEntry.FileOffsetMB = AllocateSpace((int)_fileParameters.BlockSize, false) / Sizes.OneMiB;
+            blockEntry.FileOffsetMB = AllocateSpace((int)_fileParameters.BlockSize, needZeroDataBlock) / Sizes.OneMiB;
             dataModified = true;
         }
+        else if (needZeroDataBlock
+                 && oldStatus is not PayloadBlockStatus.FullyPresent
+                 and not PayloadBlockStatus.PartiallyPresent)
+        {
+            _file.Position = blockEntry.FileOffsetMB * Sizes.OneMiB;
+            _file.Clear((int)_fileParameters.BlockSize);
+        }
 
-        if (blockEntry.PayloadBlockStatus is not PayloadBlockStatus.FullyPresent
+        if (oldStatus is not PayloadBlockStatus.FullyPresent
             and not PayloadBlockStatus.PartiallyPresent)
         {
-            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0)
+            if (targetStatus == PayloadBlockStatus.PartiallyPresent)
             {
                 if (!HasSectorBitmap)
                 {
                     SectorBitmapPos = AllocateSpace((int)Sizes.OneMiB, true);
                 }
 
-                blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
-            }
-            else
-            {
-                blockEntry.PayloadBlockStatus = PayloadBlockStatus.FullyPresent;
+                ClearBlockBitmap(block);
             }
 
+            blockEntry.PayloadBlockStatus = targetStatus;
             dataModified = true;
         }
 
@@ -192,34 +249,47 @@ public sealed class Chunk
         return blockEntry.PayloadBlockStatus;
     }
 
-    internal async ValueTask<PayloadBlockStatus> AllocateSpaceForBlockAsync(int block, CancellationToken cancellationToken)
+    internal async ValueTask<PayloadBlockStatus> AllocateSpaceForBlockAsync(int block, CancellationToken cancellationToken, bool isFullBlockWrite = false)
     {
         var dataModified = false;
 
         var blockEntry = new BatEntry(_batData, block * 8);
+        var oldStatus = blockEntry.PayloadBlockStatus;
+        var hasParent = (_fileParameters.Flags & FileParametersFlags.HasParent) != 0;
+
+        var targetStatus = (!isFullBlockWrite && hasParent && oldStatus == PayloadBlockStatus.NotPresent)
+            ? PayloadBlockStatus.PartiallyPresent
+            : PayloadBlockStatus.FullyPresent;
+
+        var needZeroDataBlock = targetStatus == PayloadBlockStatus.FullyPresent && !isFullBlockWrite;
+
         if (blockEntry.FileOffsetMB == 0)
         {
-            blockEntry.FileOffsetMB = await AllocateSpaceAsync((int)_fileParameters.BlockSize, zero: false, cancellationToken).ConfigureAwait(false) / Sizes.OneMiB;
+            blockEntry.FileOffsetMB = await AllocateSpaceAsync((int)_fileParameters.BlockSize, zero: needZeroDataBlock, cancellationToken).ConfigureAwait(false) / Sizes.OneMiB;
             dataModified = true;
         }
+        else if (needZeroDataBlock
+                 && oldStatus is not PayloadBlockStatus.FullyPresent
+                 and not PayloadBlockStatus.PartiallyPresent)
+        {
+            _file.Position = blockEntry.FileOffsetMB * Sizes.OneMiB;
+            await _file.ClearAsync((int)_fileParameters.BlockSize, cancellationToken).ConfigureAwait(false);
+        }
 
-        if (blockEntry.PayloadBlockStatus is not PayloadBlockStatus.FullyPresent
+        if (oldStatus is not PayloadBlockStatus.FullyPresent
             and not PayloadBlockStatus.PartiallyPresent)
         {
-            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0)
+            if (targetStatus == PayloadBlockStatus.PartiallyPresent)
             {
                 if (!HasSectorBitmap)
                 {
                     SectorBitmapPos = await AllocateSpaceAsync((int)Sizes.OneMiB, zero: true, cancellationToken).ConfigureAwait(true);
                 }
 
-                blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
-            }
-            else
-            {
-                blockEntry.PayloadBlockStatus = PayloadBlockStatus.FullyPresent;
+                await ClearBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
             }
 
+            blockEntry.PayloadBlockStatus = targetStatus;
             dataModified = true;
         }
 

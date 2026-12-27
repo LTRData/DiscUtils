@@ -442,24 +442,33 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toWrite = Math.Min(blockBytesRemaining, count - totalWritten);
+            var isFullBlockWrite = blockOffset == 0 && toWrite == _fileParameters.BlockSize;
+
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus is not PayloadBlockStatus.FullyPresent and not PayloadBlockStatus.PartiallyPresent)
             {
-                blockStatus = chunk.AllocateSpaceForBlock(blockIndex);
+                blockStatus = chunk.AllocateSpaceForBlock(blockIndex, isFullBlockWrite);
             }
 
-            var toWrite = Math.Min(blockBytesRemaining, count - totalWritten);
             _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
             _fileStream.Write(buffer, offset + totalWritten, toWrite);
 
             if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
-                var bitmap = chunk.GetBlockBitmap(blockIndex);
-                var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
-
-                if (changed)
+                if (isFullBlockWrite)
                 {
-                    chunk.WriteBlockBitmap(blockIndex);
+                    chunk.MarkBlockFullyPresent(blockIndex);
+                }
+                else
+                {
+                    var bitmap = chunk.GetBlockBitmap(blockIndex);
+                    var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
+
+                    if (changed)
+                    {
+                        chunk.WriteBlockBitmap(blockIndex);
+                    }
                 }
             }
 
@@ -492,24 +501,33 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toWrite = Math.Min(blockBytesRemaining, buffer.Length - totalWritten);
+            var isFullBlockWrite = blockOffset == 0 && toWrite == _fileParameters.BlockSize;
+
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus is not PayloadBlockStatus.FullyPresent and not PayloadBlockStatus.PartiallyPresent)
             {
-                blockStatus = await chunk.AllocateSpaceForBlockAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+                blockStatus = await chunk.AllocateSpaceForBlockAsync(blockIndex, cancellationToken, isFullBlockWrite).ConfigureAwait(false);
             }
 
-            var toWrite = Math.Min(blockBytesRemaining, buffer.Length - totalWritten);
             _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
             await _fileStream.WriteAsync(buffer.Slice(totalWritten, toWrite), cancellationToken).ConfigureAwait(false);
 
             if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
-                var bitmap = await chunk.GetBlockBitmapAsync(blockIndex, cancellationToken).ConfigureAwait(false);
-                var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
-
-                if (changed)
+                if (isFullBlockWrite)
                 {
-                    await chunk.WriteBlockBitmapAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+                    await chunk.MarkBlockFullyPresentAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    var bitmap = await chunk.GetBlockBitmapAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+                    var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
+
+                    if (changed)
+                    {
+                        await chunk.WriteBlockBitmapAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -542,24 +560,33 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toWrite = Math.Min(blockBytesRemaining, buffer.Length - totalWritten);
+            var isFullBlockWrite = blockOffset == 0 && toWrite == _fileParameters.BlockSize;
+
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus is not PayloadBlockStatus.FullyPresent and not PayloadBlockStatus.PartiallyPresent)
             {
-                blockStatus = chunk.AllocateSpaceForBlock(blockIndex);
+                blockStatus = chunk.AllocateSpaceForBlock(blockIndex, isFullBlockWrite);
             }
 
-            var toWrite = Math.Min(blockBytesRemaining, buffer.Length - totalWritten);
             _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
             _fileStream.Write(buffer.Slice(totalWritten, toWrite));
 
             if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
-                var bitmap = chunk.GetBlockBitmap(blockIndex);
-                var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
-
-                if (changed)
+                if (isFullBlockWrite)
                 {
-                    chunk.WriteBlockBitmap(blockIndex);
+                    chunk.MarkBlockFullyPresent(blockIndex);
+                }
+                else
+                {
+                    var bitmap = chunk.GetBlockBitmap(blockIndex);
+                    var changed = bitmap.MarkBitsAllocated(sectorIndex, (int)(toWrite / _metadata.LogicalSectorSize));
+
+                    if (changed)
+                    {
+                        chunk.WriteBlockBitmap(blockIndex);
+                    }
                 }
             }
 
