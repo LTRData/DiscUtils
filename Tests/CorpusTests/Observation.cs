@@ -52,6 +52,7 @@ public sealed class Observation
     private readonly int _limit;
     private JsonObject? _current;
     private int _count;
+    private bool _mountStarted;
     private long _progress = Environment.TickCount64;
 
     internal Observation(ICorpusFormat format, Fixture fixture, IEnumerable<ReadEvent> skip, TextWriter output)
@@ -164,7 +165,8 @@ public sealed class Observation
     /// <summary>Opens the volume. False: the reader refuses it.</summary>
     internal bool TryOpen<T>(Func<T> open, [MaybeNullWhen(false)] out T reader)
     {
-        Begin(Mount, VolumePath);
+        Progress();
+        BeginMount();
         try
         {
             reader = open();
@@ -203,7 +205,23 @@ public sealed class Observation
     internal void Report(string kind, string operation, string path, string what) =>
         Write($"! {HalfPairs.ToJson(new ReadEvent(kind, operation, path, what))}");
 
+    private void BeginMount()
+    {
+        if (!_mountStarted)
+        {
+            _mountStarted = true;
+            WriteRecord($"@ {Mount} {HalfPairs.ToJson(VolumePath)}");
+        }
+    }
+
     internal void Write(string line)
+    {
+        // Direct ICorpusFormat adapters can publish a volume without using Observation.TryOpen.
+        BeginMount();
+        WriteRecord(line);
+    }
+
+    private void WriteRecord(string line)
     {
         // The watchdog writes too.
         lock (_output)

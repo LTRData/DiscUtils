@@ -19,6 +19,11 @@ internal sealed class SelfTestFormat : CorpusFormat<string>
     protected override Func<string> Opening(Fixture fixture, FixtureDisks disks)
     {
         var what = fixture.NeedMountOption("do");
+        if (what.StartsWith("wire-", StringComparison.Ordinal))
+        {
+            WorkerProtocolTests.Emit(what);
+        }
+
         return () =>
         {
             if (what == "hang-open")

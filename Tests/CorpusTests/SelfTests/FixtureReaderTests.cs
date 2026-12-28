@@ -43,6 +43,8 @@ public sealed class FixtureReaderTests : IDisposable
     public async Task AHangIsEndedAndLeftOutTheSecondTime()
     {
         var answer = await Read("hang");
+        Assert.Equal([WorkerStop.Idle, WorkerStop.Completed], answer.History.Select(a => a.Stop));
+        Assert.Equal([0, 1], answer.History.Select(a => a.SkipKeys));
 
         Assert.True(answer.IsComplete);
         Assert.Equal(2, answer.Attempts);
@@ -65,6 +67,7 @@ public sealed class FixtureReaderTests : IDisposable
     public async Task AStackOverflowIsACrash()
     {
         var answer = await Read("overflow");
+        Assert.Equal([WorkerStop.Crash, WorkerStop.Completed], answer.History.Select(a => a.Stop));
 
         Assert.True(answer.IsComplete);
         Assert.Equal(2, answer.Attempts);
@@ -76,6 +79,7 @@ public sealed class FixtureReaderTests : IDisposable
     public async Task TooMuchMemoryIsAnErrorOfTheObject()
     {
         var answer = await Read("memory");
+        Assert.Equal(WorkerStop.Memory, Assert.Single(answer.History).Stop);
 
         Assert.True(answer.IsComplete);
         Assert.Equal(1, answer.Attempts);

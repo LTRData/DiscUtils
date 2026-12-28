@@ -57,11 +57,14 @@ public sealed record CaseVerdict(string Case, Verdict Verdict, IReadOnlyList<str
 /// <param name="Attempts">How many child processes it took to read it.</param>
 public sealed record FixtureResult(Fixture Fixture, bool Opened, string? OpenError, IReadOnlyList<CaseVerdict> Cases, IReadOnlyList<ReadEvent> Events, int Attempts)
 {
+    internal IReadOnlyList<WorkerAttempt> History { get; init; } = [];
+
     private const int DifferencesShown = 10;
 
     /// <summary>Fails when a case is worse, better or other than the list of known failures says.</summary>
     public void AssertMatchesBaseline(Baseline baseline)
     {
+        Xunit.Assert.True(!Events.Any(e => e.Kind == Judge.Timeout), $"{Fixture.Name}: worker reading budget exhausted.");
         var changes = baseline.Compare(this);
         Xunit.Assert.True(changes.Count == 0, Describe(changes));
     }
@@ -132,7 +135,7 @@ internal static partial class Judge
             && (fixture.Open == ExpectOpen.Refuses || corrected.Count > 1);
         var openError = answer.OpenError ?? (refused ? "it gives no object" : null);
 
-        FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts);
+        FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts) { History = answer.History };
 
         // A reader that hangs or dies while it opens the volume has no answer at all. That is never the refusal that is asked for.
         if (answer.Events.FirstOrDefault(e => e.Operation == Observation.Mount) is { } end)

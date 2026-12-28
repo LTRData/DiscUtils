@@ -70,11 +70,13 @@ public abstract class CorpusFormat<TReader> : ICorpusFormat
     {
         if (into.TryOpen(Opening(fixture, disks), out var reader))
         {
+            using var owner = reader as IDisposable;
             Observe(reader, fixture, into);
         }
     }
 
     /// <summary>
+    /// The returned call transfers ownership of a disposable reader to this format for the duration of observation.
     /// Works out what the reader is given, and returns the call that opens the volume. An exception of that call alone is a refusal.
     /// </summary>
     protected abstract Func<TReader> Opening(Fixture fixture, FixtureDisks disks);

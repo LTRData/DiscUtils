@@ -65,10 +65,14 @@ public static class CorpusWorker
     internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null)
     {
         var into = new Observation(format, fixture, skip, output);
-        using var disks = FixtureDisks.Open(fixture);
-        watch?.Invoke(into);
-        format.Read(fixture, disks, into);
-        into.WriteCurrent();
+        using (var disks = FixtureDisks.Open(fixture))
+        {
+            watch?.Invoke(into);
+            format.Read(fixture, disks, into);
+            into.WriteCurrent();
+        }
+
+        // A cleanup failure must leave the transcript unfinished.
         into.Write(Observation.Done);
     }
 
