@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using DiscUtils;
 using DiscUtils.Streams;
@@ -21,21 +22,59 @@ public sealed class FixtureDisks : IDisposable
     public IReadOnlyList<VirtualDisk> Of(string role) => [.. _disks.Where(d => d.Role == role).Select(d => d.Disk)];
 
     /// <summary>Opens the images of a fixture.</summary>
-    public static FixtureDisks Open(Fixture fixture)
+    /// <exception cref="AggregateException">Opening failed and cleanup also failed. The opening error comes first.</exception>
+    public static FixtureDisks Open(Fixture fixture) => Open(fixture.Images, fixture.Set.OpenFile);
+
+    internal static FixtureDisks Open(IReadOnlyList<FixtureImage> images, Func<string, Stream> openFile)
     {
         var disks = new FixtureDisks();
+        IDisposable? pending = null;
         try
         {
-            foreach (var image in fixture.Images)
+            foreach (var image in images)
             {
-                disks._disks.Add((image.Role, new DiscUtils.Vhdx.Disk(fixture.Set.OpenFile(image.File), Ownership.Dispose)));
+                // Keep the stream until construction succeeds, then the owning disk until registration succeeds.
+                var stream = openFile(image.File);
+                pending = stream;
+                var disk = new DiscUtils.Vhdx.Disk(stream, Ownership.Dispose);
+                pending = disk;
+                disks._disks.Add((image.Role, disk));
+                pending = null;
             }
 
             return disks;
         }
-        catch
+        catch (Exception openingError)
         {
-            disks.Dispose();
+            List<Exception>? errors = null;
+            void Close(IDisposable owner)
+            {
+                try
+                {
+                    owner.Dispose();
+                }
+                catch (Exception closeError)
+                {
+                    errors ??= [openingError];
+                    errors.Add(closeError);
+                }
+            }
+
+            if (pending is not null)
+            {
+                Close(pending);
+            }
+
+            foreach (var (_, disk) in disks._disks)
+            {
+                Close(disk);
+            }
+
+            if (errors is not null)
+            {
+                throw new AggregateException(errors);
+            }
+
             throw;
         }
     }
