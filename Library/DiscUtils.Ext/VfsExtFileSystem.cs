@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -35,6 +36,8 @@ namespace DiscUtils.Ext;
 internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry, File, Directory, Context>,
     IUnixFileSystem, IClusterBasedFileSystem
 {
+    private const int MaxStackInodeBytes = 1024;
+
     public override bool IsCaseSensitive => true;
 
     internal const IncompatibleFeatures SupportedIncompatibleFeatures =
@@ -835,14 +838,29 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
     {
         var superBlock = Context.SuperBlock;
         Context.RawStream.Position = GetInodeOffset(inodeNum, false);
-        Span<byte> data = stackalloc byte[superBlock.HasInodeChecksum ? superBlock.InodeSize : Inode.HeaderSize];
-        Context.RawStream.ReadExactly(data);
-        if (superBlock.HasInodeChecksum)
-        {
-            Inode.ValidateMetadata(data, superBlock, inodeNum, out _);
-        }
+        var length = superBlock.HasInodeChecksum ? superBlock.InodeSize : Inode.HeaderSize;
+        byte[] rented = null;
+        var data = length <= MaxStackInodeBytes
+            ? stackalloc byte[length]
+            : (rented = ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length);
 
-        return Inode.TypeFromMode(Inode.ReadHeader(data, superBlock, inodeNum).Mode);
+        try
+        {
+            Context.RawStream.ReadExactly(data);
+            if (superBlock.HasInodeChecksum)
+            {
+                Inode.ValidateMetadata(data, superBlock, inodeNum, out _);
+            }
+
+            return Inode.TypeFromMode(Inode.ReadHeader(data, superBlock, inodeNum).Mode);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            }
+        }
     }
 
     // Only direct superblock references bypass namespace reservations.
@@ -870,10 +888,27 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         }
 
         Context.RawStream.Position = GetInodeOffset(inodeNum, role is InodeRole.Root or InodeRole.Journal or InodeRole.Orphan);
-        Span<byte> inodeData = stackalloc byte[superBlock.InodeSize];
-        Context.RawStream.ReadExactly(inodeData);
+        var length = superBlock.InodeSize;
+        byte[] rented = null;
+        var inodeData = length <= MaxStackInodeBytes
+            ? stackalloc byte[length]
+            : (rented = ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length);
 
-        var inode = new Inode(inodeData, superBlock, inodeNum, capture, out body, attributeOwner);
+        Inode inode;
+        try
+        {
+            Context.RawStream.ReadExactly(inodeData);
+            // The decoder copies retained inline data and captured attributes before returning.
+            inode = new Inode(inodeData, superBlock, inodeNum, capture, out body, attributeOwner);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+            }
+        }
+
         if ((role == InodeRole.Root && inode.FileType != UnixFileType.Directory)
             || (role == InodeRole.Journal && inode.FileType != UnixFileType.Regular))
         {

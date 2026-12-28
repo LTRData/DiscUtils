@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using DiscUtils;
 using DiscUtils.Ext;
 
@@ -10,7 +11,7 @@ namespace LibraryTests.Ext;
 public class InodeChecksumTest
 {
     private const int Block = 1024;
-    private const int Table = 4 * Block;
+    private const int TableBlock = 4;
     private const uint FileNumber = 11;
     private const uint OtherNumber = 12;
 
@@ -21,6 +22,8 @@ public class InodeChecksumTest
     [InlineData(256, 32, true, 0x12345678u)]
     [InlineData(512, 128, false, 0u)]
     [InlineData(1024, 4, true, 0x89abcdefu)]
+    [InlineData(2048, 32, true, 0x12345678u)]
+    [InlineData(32768, 32, false, 0u)]
     public void ReadsValidInodesAndHardLinks(int size, int extraSize, bool explicitSeed, uint seed)
     {
         var image = CreateImage(size, extraSize, explicitSeed, seed);
@@ -49,6 +52,8 @@ public class InodeChecksumTest
     [InlineData(256, 32, 255)] // Bytes beyond declared fields
     [InlineData(512, 128, 511)]
     [InlineData(1024, 4, 1023)]
+    [InlineData(2048, 32, 2047)]
+    [InlineData(32768, 32, 32767)]
     [InlineData(256, 4, 100)] // Generation
     [InlineData(256, 4, 0)] // Mode
     public void BadInodeRefusesTypeAndMetadataWithoutBlockingNameListing(int size, int extraSize, int field)
@@ -100,11 +105,12 @@ public class InodeChecksumTest
     }
 
     [Theory]
-    [InlineData(2)]
-    [InlineData(132)]
-    public void InvalidExtraSizeRejectsLazyClassification(int extraSize)
+    [InlineData(256, 2)]
+    [InlineData(256, 132)]
+    [InlineData(2048, 2)]
+    [InlineData(2048, 1924)]
+    public void InvalidExtraSizeRejectsLazyClassification(int size, int extraSize)
     {
-        const int size = 256;
         var image = CreateImage(size, 32, false, 0);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(Offset(FileNumber, size) + 128), (ushort)extraSize);
         using var raw = new MemoryStream(image, writable: false);
@@ -160,6 +166,123 @@ public class InodeChecksumTest
         Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
     }
 
+    [Theory]
+    [InlineData(1024, true, 0u, 1024)]
+    [InlineData(2048, true, 0u, 2048)]
+    [InlineData(32768, true, 0u, 32768)]
+    [InlineData(32768, false, 0u, 36)]
+    [InlineData(32768, true, 1u, 36)]
+    public void FragmentedInodeReadsKeepTypeAndFullRetriesIndependent(int size, bool checksum, uint creator, int prefix)
+    {
+        var image = CreateImage(size, 32, checksum, 0x12345678, checksum, creator);
+        var start = Offset(FileNumber, size);
+        using var raw = new IndirectFileReadTest.LimitedImage(image) { Maximum = 31 };
+        using var fs = new ExtFileSystem(raw);
+        CheckNames(fs);
+
+        raw.StopAt = start + 31;
+        Assert.Throws<EndOfStreamException>(() => fs.FileExists("alias"));
+        raw.StopAt = long.MaxValue;
+        Assert.True(fs.FileExists("alias"));
+        Assert.Equal(start + prefix, raw.Position);
+
+        // A successful type read survives a failed full read, without caching a partial inode.
+        raw.StopAt = start + 31;
+        raw.Seeks = 0;
+        Assert.True(fs.FileExists("alias"));
+        Assert.Equal(0, raw.Seeks);
+        Assert.Throws<EndOfStreamException>(() => fs.GetUnixFileInfo("alias"));
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
+        raw.StopAt = long.MaxValue;
+        Assert.Equal((long)FileNumber, fs.GetUnixFileInfo("alias").Inode);
+        Assert.Equal(start + size, raw.Position);
+        Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
+    }
+
+    [Fact]
+    public async Task InlineBytesAndCapturedValuesOutliveLargeInodeReads()
+    {
+        const int size = 2048;
+        const uint seed = 0x12345678;
+        var image = CreateImage(size, 32, true, seed);
+        var inode = image.AsSpan(Offset(FileNumber, size), size);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], 64);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[28..], 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[32..], 0x10000000);
+        inode.Slice(40, 60).Fill(0x61);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[160..], 0xea020000);
+        InodeAttributeTest.Entry(inode[164..], 7, "data"u8, size - 164 - 8, 4);
+        InodeAttributeTest.Entry(inode[184..], 1, "key"u8, size - 164 - 4, 4);
+        "tailattr"u8.CopyTo(inode[^8..]);
+        UpdateChecksum(inode, FileNumber, seed);
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        using var file = fs.OpenRawFile(["alias"u8.ToArray()]);
+        var entry = fs.GetExtendedAttributeNamesNoFollow("file").Single(item => item.NameIndex == 1);
+        Assert.Empty(fs.GetExtendedAttributeNamesNoFollow("other"));
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
+        Assert.Equal("attr"u8.ToArray(), fs.GetExtendedAttribute(entry));
+        var bytes = new byte[64];
+        Assert.Equal(bytes.Length, await file.ReadAsync(bytes, 0, bytes.Length));
+        Assert.Equal(Enumerable.Repeat((byte)0x61, 60).Concat("tail"u8.ToArray()), bytes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LargeInodeFailureLeavesTypeAndSiblingUsable(bool badAttribute)
+    {
+        const int size = 2048;
+        const uint seed = 0x12345678;
+        var image = CreateImage(size, 32, true, seed);
+        var inode = image.AsSpan(Offset(FileNumber, size), size);
+        var original = inode.ToArray();
+        if (badAttribute)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(inode[160..], 0xea020000);
+            InodeAttributeTest.Entry(inode[164..], 1, "key"u8, size - 164 - 4, 8);
+        }
+        else
+        {
+            // A numerically valid direct block overlaps the inode table.
+            BinaryPrimitives.WriteUInt32LittleEndian(inode[40..], TableBlock);
+        }
+
+        UpdateChecksum(inode, FileNumber, seed);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.FileExists("file"));
+        var error = Assert.Throws<IOException>(() => fs.GetExtendedAttributeNamesNoFollow("file"));
+        Assert.Contains(badAttribute ? "invalid value range" : "overlaps reserved metadata", error.Message);
+        Assert.Throws<IOException>(() => fs.GetUnixFileInfo("alias"));
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("other"));
+
+        original.CopyTo(inode);
+        Assert.Empty(fs.GetExtendedAttributeNamesNoFollow("alias"));
+        Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
+    }
+
+    [Fact]
+    public void FastLinkSurvivesLargeTargetInodeRead()
+    {
+        const int size = 2048;
+        const uint seed = 0x12345678;
+        var image = CreateImage(size, 32, true, seed);
+        var inode = image.AsSpan(Offset(FileNumber, size), size);
+        BinaryPrimitives.WriteUInt16LittleEndian(inode, 0xa1ff);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], 5);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[28..], 0);
+        "other"u8.CopyTo(inode[40..]);
+        UpdateChecksum(inode, FileNumber, seed);
+
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal("other", fs.ReadLink("file"));
+        Assert.Equal(new byte[] { 0x22 }, fs.ReadAllBytes("alias"));
+        Assert.Equal("other"u8.ToArray(), fs.ReadRawLink(["file"u8.ToArray()]));
+    }
+
     private static void CheckNames(DiscFileSystem fs)
     {
         Assert.Equal(new[] { "alias", "file", "other" },
@@ -170,23 +293,26 @@ public class InodeChecksumTest
     private static void AssertChecksumError(Func<object> action, uint number)
         => Assert.Equal($"Invalid ext inode checksum for inode {number}", Assert.Throws<IOException>(() => action()).Message);
 
-    private static int Offset(uint number, int size) => Table + ((int)number - 1) * size;
+    private static int Offset(uint number, int size)
+        => (TableBlock * Math.Max(Block, size)) + (((int)number - 1) * size);
 
     internal static byte[] CreateImage(int size, int extraSize, bool explicitSeed, uint seed,
         bool metadataChecksum = true, uint creatorOs = 0)
     {
-        var image = new byte[32 * Block];
-        var header = SpaceAccountingTests.Header(0, 32, 8192, 16);
+        // Keep the table in blocks 4 through 19 even with one inode per block.
+        var blockSize = Math.Max(Block, size);
+        var image = new byte[32 * blockSize];
+        var header = SpaceAccountingTests.Header(DiscUtils.Streams.MathUtilities.Log2(blockSize / Block), 32, 8192, 16);
         BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(88), (ushort)size);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(72), creatorOs);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(96), explicitSeed ? 0x2002u : 2u);
         "0123456789ABCDEF"u8.CopyTo(header.AsSpan(104, 16));
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x270), seed);
         var effectiveSeed = explicitSeed ? seed : SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, header.AsSpan(104, 16));
-        var descriptor = image.AsSpan(2 * Block, 32);
+        var descriptor = image.AsSpan(Math.Max(2 * Block, blockSize), 32);
         BinaryPrimitives.WriteUInt32LittleEndian(descriptor, 3);
         BinaryPrimitives.WriteUInt32LittleEndian(descriptor[4..], 20);
-        BinaryPrimitives.WriteUInt32LittleEndian(descriptor[8..], Table / Block);
+        BinaryPrimitives.WriteUInt32LittleEndian(descriptor[8..], TableBlock);
         if (metadataChecksum)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(100), 0x400);
@@ -196,20 +322,20 @@ public class InodeChecksumTest
         }
 
         header.AsSpan().CopyTo(image.AsSpan(Block));
-        MakeInode(2, 0x41ed, 24, Block, 2);
+        MakeInode(2, 0x41ed, 24, (uint)blockSize, 2);
         MakeInode(FileNumber, 0x81a4, 25, 1, 2);
         MakeInode(OtherNumber, 0x81a4, 26, 1, 1);
-        var directory = image.AsSpan(24 * Block, Block);
+        var directory = image.AsSpan(24 * blockSize, blockSize);
         WriteEntry(directory, FileNumber, 12, "file"u8);
         WriteEntry(directory[12..], FileNumber, 16, "alias"u8);
-        WriteEntry(directory[28..], OtherNumber, (ushort)(Block - 28 - (metadataChecksum ? 12 : 0)), "other"u8);
+        WriteEntry(directory[28..], OtherNumber, (ushort)(blockSize - 28 - (metadataChecksum ? 12 : 0)), "other"u8);
         if (metadataChecksum)
         {
             DirectoryChecksumTest.Protect(directory, effectiveSeed, 2, 0x12340002);
         }
 
-        image[25 * Block] = 0x11;
-        image[26 * Block] = 0x22;
+        image[25 * blockSize] = 0x11;
+        image[26 * blockSize] = 0x22;
         return image;
 
         void MakeInode(uint number, ushort mode, uint dataBlock, uint length, ushort links)
@@ -218,7 +344,7 @@ public class InodeChecksumTest
             BinaryPrimitives.WriteUInt16LittleEndian(inode, mode);
             BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], length);
             BinaryPrimitives.WriteUInt16LittleEndian(inode[26..], links);
-            BinaryPrimitives.WriteUInt32LittleEndian(inode[28..], 2);
+            BinaryPrimitives.WriteUInt32LittleEndian(inode[28..], (uint)(blockSize / 512));
             BinaryPrimitives.WriteUInt32LittleEndian(inode[40..], dataBlock);
             BinaryPrimitives.WriteUInt32LittleEndian(inode[100..], 0x12340000u + number);
             if (size > 128)
