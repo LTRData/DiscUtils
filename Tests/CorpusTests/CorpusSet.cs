@@ -23,11 +23,14 @@ public sealed class CorpusSet
         Format = format;
         ManifestFolder = manifestFolder;
         ImagesFolder = imagesFolder ?? manifestFolder;
-        _fixtures = new(() => FindFixtures(only ?? []));
+        Selection = only ?? [];
+        _fixtures = new(() => FindFixtures(Selection));
     }
 
     /// <summary>The name of the format.</summary>
     public string Format { get; }
+
+    internal IReadOnlyCollection<string> Selection { get; }
 
     /// <summary>Holds &lt;fixture&gt;.manifest.json.</summary>
     public string ManifestFolder { get; }

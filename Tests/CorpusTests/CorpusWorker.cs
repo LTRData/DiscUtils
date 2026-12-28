@@ -13,7 +13,11 @@ namespace CorpusTests;
 /// <param name="Idle">How long the reader may go without getting on.</param>
 /// <param name="Total">How long the child may read. The parent kills it before that, if there still is one.</param>
 /// <param name="Skip">The operations that ended an earlier child.</param>
-internal sealed record WorkerOrder(TimeSpan Idle, TimeSpan Total, IReadOnlyList<ReadEvent> Skip);
+internal sealed record WorkerOrder(TimeSpan Idle, TimeSpan Total, IReadOnlyList<ReadEvent> Skip)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Diagnostics { get; init; }
+}
 
 /// <summary>
 /// The child process that reads one fixture, so that a reader that hangs or dies costs an object and not the test run. It writes to its
@@ -52,7 +56,7 @@ public static class CorpusWorker
                 .Single(f => f.Name == formatName);
             using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             Console.SetOut(TextWriter.Null);
-            Read(format, CorpusSet.Locate(formatName)!.Load(fixtureName), order.Skip, output, into => Watch(into, order));
+            Read(format, CorpusSet.Locate(formatName)!.Load(fixtureName), order.Skip, output, into => Watch(into, order), order.Diagnostics);
             return 0;
         }
         catch (Exception e)
@@ -62,13 +66,18 @@ public static class CorpusWorker
         }
     }
 
-    internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null)
+    internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null, bool diagnostics = false)
     {
-        var into = new Observation(format, fixture, skip, output);
+        var into = new Observation(format, fixture, skip, output) { Diagnostics = diagnostics ? new() : null };
         using var disks = FixtureDisks.Open(fixture);
         watch?.Invoke(into);
         format.Read(fixture, disks, into);
         into.WriteCurrent();
+        if (into.Diagnostics is { } counters)
+        {
+            into.Write(OperationDiagnostics.Prefix + HalfPairs.ToJson(counters));
+        }
+
         into.Write(Observation.Done);
     }
 

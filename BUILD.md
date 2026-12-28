@@ -83,6 +83,7 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS_<FORMAT>_IMAGES` | The folder with the listings and images, when they are not beside the manifests. |
 | `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
+| `DISCUTILS_CORPUS_DIAGNOSTICS` | Set to `1` with `DISCUTILS_CORPUS_REPORT` for the optional [diagnostic report](#corpus-diagnostics). |
 | `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
 | `DISCUTILS_CORPUS_BASELINE` | `write`: write `known-failures.tsv` from this run instead of comparing with it. |
 | `DISCUTILS_CORPUS_INPROCESS` | `1`: read in the test process, for a debugger. A hang or crash then ends the run. |
@@ -92,6 +93,18 @@ dotnet test Tests/CorpusTests.SquashFs/CorpusTests.SquashFs.csproj -c Release -f
 ```
 
 A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With `DISCUTILS_CORPUS_ONLY` only the lines of those fixtures change.
+
+### Corpus diagnostics
+
+Use a fresh report folder for each run. With both report variables set, the runner writes `diagnostics.jsonl` beside the usual files. This is supplementary evidence. Verdicts and baseline comparison use the same rules in both modes.
+
+* **run** gives schema version 1, run identifier, format, runtime, selection scope and execution mode.
+* **fixture** records each selected name once in ordinal order, including unmatched requests, missing files, cancelled work and failures. Check the stage, answer availability, reader opening, effective opening after format policy, completion, gaps, rows and distinct visible paths separately. A completed answer may include skips. An effective refusal can also arise from an empty volume list.
+* **attempt** preserves each pass in order. `Starts` counts intact operation markers. The last marker is the last operation announced. A retry skips the operation and path from each earlier terminating event. An interrupted attempt can lack totals, even with usable rows. A done marker and the process exit are recorded independently. Debugger mode has no child exit.
+* **case** retains the comparison branch, verdict, kinds, coverage reasons and baseline change. A strict or lenient answer names the branch used for comparison. Either can yield a wrong verdict. A dash identifies an unassigned row.
+* **end** reconciles selection, states, attempts, cases and complete answers and indicates whether this run wrote the regular reports. Require matching run identifiers and a footer before using a report. A started run invalidates its old companion and publishes a replacement after closing the temporary file, even when every reader task faults. Discovery failure before startup or process termination may leave no current report.
+
+Worker totals count operation calls, returns, exceptions, skips and explicit failures. Counts of hints, alternate hole sets and hole probes describe the observation procedure. They cannot establish field equality, filesystem recovery or complete verification of sparse data. The report retains up to eight sampled operations per fixture with at most 16 KiB of encoded examples. Check omission counts and truncation flags before interpreting paths or messages. Treat these reports as local diagnostic data since they can contain filenames and exception text.
 
 ### Baseline and hosted verification
 

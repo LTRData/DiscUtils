@@ -136,8 +136,25 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
             {
                 into.Content(line, () => fs.OpenFile(fsPath, FileMode.Open, FileAccess.Read));
             }
-            else if ((string?)line["type"] == "dir" && !links.Contains(path) && entered.Add(path) && CanEnter(path, into))
+            else if ((string?)line["type"] == "dir")
             {
+                if (links.Contains(path))
+                {
+                    into.Diagnostics?.Count("expectedLink");
+                    continue;
+                }
+
+                if (!entered.Add(path))
+                {
+                    into.Diagnostics?.Count("alreadyEntered");
+                    continue;
+                }
+
+                if (!CanEnter(path, into))
+                {
+                    continue;
+                }
+
                 foreach (var name in Names(fs, fsPath, line, into).AsEnumerable().Reverse())
                 {
                     // A slash cannot be in a name. It is written so that the path is no other object's, and never right.
@@ -165,7 +182,7 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
     {
         var names = new List<string>();
         var folder = Below(fsPath);
-        into.Step("readdir", line, () =>
+        var listed = into.Step("readdir", line, () =>
         {
             foreach (var entry in fs.GetFileSystemEntries(fsPath))
             {
@@ -183,6 +200,11 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
                 names.Add(name);
             }
         });
+        if (!listed && names.Count > 0)
+        {
+            into.Diagnostics?.Count("partialDirectory");
+        }
+
         return names;
     }
 

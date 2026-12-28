@@ -123,14 +123,31 @@ internal static partial class Judge
 
     public static string PathOf(JsonObject line) => Guide.Str(line["path"]);
 
-    public static FixtureResult Of(ICorpusFormat format, Fixture fixture, Answer answer)
+    public static FixtureResult Of(ICorpusFormat format, Fixture fixture, Answer answer) =>
+        Evaluate(format, fixture, answer, null);
+
+    internal static FixtureResult Evaluate(ICorpusFormat format, Fixture fixture, Answer answer, FixtureDiagnostics? diagnostics)
     {
         var gaps = format.GapsOf(fixture);
+        if (diagnostics is not null)
+        {
+            diagnostics.Gaps = gaps;
+        }
+
         var (expect, listing, hidden, unseen) = Prepare(format, gaps, fixture.Expect, fixture.ReadListing());
         var corrected = Guide.Corrected(expect, listing);
         var refused = !answer.Opened || format.EmptyMeansRefused && answer.IsComplete && answer.Lines.Count == 1
             && (fixture.Open == ExpectOpen.Refuses || corrected.Count > 1);
         var openError = answer.OpenError ?? (refused ? "it gives no object" : null);
+
+        if (diagnostics is not null)
+        {
+            diagnostics.HiddenPaths = hidden.Count;
+            diagnostics.UnseenCases = unseen.Count;
+            diagnostics.ReferenceRows = corrected.Count - 1;
+            diagnostics.ReferenceLimitRows = corrected.Skip(1).Count(line => line["errors"] is not null && Guide.MayFail(line).Limit);
+            diagnostics.EffectiveOpen = !refused;
+        }
 
         FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts);
 
@@ -178,6 +195,17 @@ internal static partial class Judge
             .Select(w => w.Field == "errors" ? w with { What = w.What + ErrorsOf(w.Path) } : w)
             .ToList();
 
+        if (diagnostics is not null)
+        {
+            diagnostics.VisibleRows = mine.Count - 1;
+            diagnostics.HiddenActualRows = Math.Max(0, answer.Lines.Count - mine.Count);
+            diagnostics.DistinctPaths = read.Count;
+            diagnostics.UnreadPaths = unread.Count;
+            diagnostics.BlockedPaths = answer.IsComplete ? unread.Count : unread.Count(path => Guide.HasAncestor(closed, path));
+            diagnostics.EndedPaths = ended.Count;
+            diagnostics.SuppressedDifferences = check.Wrong.Count - differences.Count;
+        }
+
         var entries = expect["cases"]!.AsArray();
         var events = answer.Events.Select(e => (Event: e, Owners: Guide.Owners(entries, e.Path))).ToList();
         var verdicts = new List<CaseVerdict>();
@@ -186,9 +214,18 @@ internal static partial class Judge
             var own = differences.Where(w => w.Cases.Contains(known.Id)).ToList();
             var happened = events.Where(e => e.Owners.Contains(known.Id)).Select(e => e.Event).ToList();
             var verdict = VerdictOf(happened, own);
-            var isOpen = refused && fixture.Open == ExpectOpen.Refuses && known.Result != CaseResult.Refuses
-                || unseen.Contains(known.Id)
-                || (known.WholeVolume ? !answer.IsComplete && unread.Count > 0 : unread.Any(path => known.Paths.Any(p => Guide.Covers(p, path))));
+            var refusal = refused && fixture.Open == ExpectOpen.Refuses && known.Result != CaseResult.Refuses;
+            var hiddenOnly = unseen.Contains(known.Id);
+            var affected = (diagnostics is not null || !refusal && !hiddenOnly) &&
+                (known.WholeVolume ? unread.Count > 0 : unread.Any(path => known.Paths.Any(p => Guide.Covers(p, path))));
+            var isOpen = refusal || hiddenOnly || affected && (!known.WholeVolume || !answer.IsComplete);
+            if (diagnostics is not null)
+            {
+                var blocked = affected && (answer.IsComplete || diagnostics.BlockedPaths > 0 && (known.WholeVolume ||
+                    unread.Any(path => known.Paths.Any(p => Guide.Covers(p, path)) && Guide.HasAncestor(closed, path))));
+                diagnostics.Coverage[known.Id] = new(refusal, hiddenOnly, affected, blocked, !answer.IsComplete);
+            }
+
             if (verdict == Verdict.Right && isOpen)
             {
                 verdict = Verdict.NotTested;

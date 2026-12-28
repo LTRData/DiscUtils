@@ -42,7 +42,13 @@ public sealed class FixtureReaderTests : IDisposable
     [Fact]
     public async Task AHangIsEndedAndLeftOutTheSecondTime()
     {
-        var answer = await Read("hang");
+        var trace = new FixtureDiagnostics();
+        var answer = await Read("hang", diagnostics: trace);
+        Assert.Equal("hang", trace.Attempts[0].Stop);
+        Assert.Null(trace.Attempts[0].Totals);
+        Assert.Equal("/b", trace.Attempts[0].EndPath);
+        Assert.Equal(1, trace.Attempts[1].SkipKeys);
+        Assert.Equal(2, trace.Attempts[1].Totals!.Operations["read"].Skipped);
 
         Assert.True(answer.IsComplete);
         Assert.Equal(2, answer.Attempts);
@@ -54,7 +60,10 @@ public sealed class FixtureReaderTests : IDisposable
     [Fact]
     public async Task AHangOfTheOpeningIsNotTriedAgain()
     {
-        var answer = await Read("hang-open");
+        var trace = new FixtureDiagnostics();
+        var answer = await Read("hang-open", diagnostics: trace);
+        Assert.Equal("mount", trace.StopReason);
+        Assert.Null(Assert.Single(trace.Attempts).Totals);
 
         Assert.False(answer.IsComplete);
         Assert.Equal(1, answer.Attempts);
@@ -64,7 +73,10 @@ public sealed class FixtureReaderTests : IDisposable
     [Fact]
     public async Task AStackOverflowIsACrash()
     {
-        var answer = await Read("overflow");
+        var trace = new FixtureDiagnostics();
+        var answer = await Read("overflow", diagnostics: trace);
+        Assert.Equal("crash", trace.Attempts[0].Stop);
+        Assert.True(trace.Attempts[1].Done);
 
         Assert.True(answer.IsComplete);
         Assert.Equal(2, answer.Attempts);
@@ -75,7 +87,9 @@ public sealed class FixtureReaderTests : IDisposable
     [Fact]
     public async Task TooMuchMemoryIsAnErrorOfTheObject()
     {
-        var answer = await Read("memory");
+        var trace = new FixtureDiagnostics();
+        var answer = await Read("memory", diagnostics: trace);
+        Assert.Equal(1, Assert.Single(trace.Attempts).Events["memory"]);
 
         Assert.True(answer.IsComplete);
         Assert.Equal(1, answer.Attempts);
@@ -86,7 +100,10 @@ public sealed class FixtureReaderTests : IDisposable
     [Fact]
     public async Task AReaderThatGetsOnForeverIsNoHang()
     {
-        var answer = await Read("slow", Limits with { Budget = TimeSpan.FromSeconds(12) });
+        var trace = new FixtureDiagnostics();
+        var answer = await Read("slow", Limits with { Budget = TimeSpan.FromSeconds(12) }, trace);
+        Assert.Equal("timeout", trace.StopReason);
+        Assert.Null(Assert.Single(trace.Attempts).Totals);
 
         Assert.False(answer.IsComplete);
         Assert.Equal(1, answer.Attempts);
@@ -112,9 +129,9 @@ public sealed class FixtureReaderTests : IDisposable
         Assert.True(more.HeapBytes > Limits.HeapBytes);
     }
 
-    private Task<Answer> Read(string what, ReaderLimits? limits = null)
+    private Task<Answer> Read(string what, ReaderLimits? limits = null, FixtureDiagnostics? diagnostics = null)
     {
         _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume], $"'do={what}'");
-        return FixtureReader.Read(new SelfTestFormat(), _made.Set(), "a", limits ?? Limits, CancellationToken.None);
+        return FixtureReader.ReadAsync(new SelfTestFormat(), _made.Set(), "a", limits ?? Limits, CancellationToken.None, diagnostics);
     }
 }

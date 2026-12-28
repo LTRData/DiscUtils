@@ -23,6 +23,8 @@ public sealed class CorpusRun<TFormat> : IDisposable
     private readonly CancellationTokenSource _cancel = new();
     private readonly string? _baselineFile = CorpusTests.Baseline.FileOf(typeof(TFormat).Assembly);
     private readonly FileStream? _baselineLock;
+    private CorpusDiagnostics? _diagnostics;
+    private Exception? _diagnosticError;
     private Task _reading = Task.CompletedTask;
 
     /// <summary>Made by xunit for the class of a format's tests.</summary>
@@ -57,24 +59,64 @@ public sealed class CorpusRun<TFormat> : IDisposable
         var results = _results.IsValueCreated
             ? Set.Fixtures.Select(f => _results.Value[f].Task).Where(t => t.IsCompletedSuccessfully).Select(t => t.Result).ToList()
             : [];
+        bool written;
+        try
+        {
+            written = Report(results);
+        }
+        catch (Exception primary)
+        {
+            try
+            {
+                WriteDiagnostics(results, false);
+            }
+            catch (Exception secondary)
+            {
+                throw new AggregateException(primary, secondary);
+            }
+
+            throw;
+        }
+
+        WriteDiagnostics(results, written);
+    }
+
+    private void WriteDiagnostics(List<FixtureResult> results, bool written)
+    {
+        if (_diagnosticError is not null)
+        {
+            throw new IOException("Could not start corpus diagnostics.", _diagnosticError);
+        }
+
+        _diagnostics?.Write(results, Baseline, written);
+    }
+
+    private static string? ReportFolder => Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_REPORT") is { Length: > 0 } folder
+        ? Path.Combine(folder, Format.Name, $"net{Environment.Version.ToString(2)}") : null;
+
+    private bool Report(List<FixtureResult> results)
+    {
         if (results.Count == 0)
         {
-            return;
+            return false;
         }
 
         // A narrowed run says nothing about the other fixtures; a full one drops those that are gone.
         var kept = CorpusSet.IsNarrowed ? Baseline.Fixtures : Set.Fixtures;
         var after = Baseline.With(results, kept.ToHashSet(StringComparer.Ordinal));
-        if (Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_REPORT") is { Length: > 0 } folder)
+        var folder = ReportFolder;
+        if (folder is not null)
         {
             // Two frameworks can run at the same time.
-            CorpusReport.Write(Path.Combine(folder, Format.Name, $"net{Environment.Version.ToString(2)}"), Format, results, Baseline, after);
+            CorpusReport.Write(folder, Format, results, Baseline, after);
         }
 
         if (WritesBaseline)
         {
             after.Write(_baselineFile!);
         }
+
+        return folder is not null;
     }
 
     private Dictionary<string, TaskCompletionSource<FixtureResult>> Start()
@@ -82,6 +124,18 @@ public sealed class CorpusRun<TFormat> : IDisposable
         var results = Set.Fixtures.ToDictionary(f => f, _ => new TaskCompletionSource<FixtureResult>(TaskCreationOptions.RunContinuationsAsynchronously));
         var here = Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_INPROCESS") == "1";
         var waiting = new Queue<string>(Set.Fixtures);
+        if (Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_DIAGNOSTICS") == "1" && ReportFolder is { } folder)
+        {
+            try
+            {
+                _diagnostics = new(folder, Set, here);
+            }
+            catch (Exception e)
+            {
+                // Preserve reader results and surface the independent report failure during cleanup.
+                _diagnosticError = e;
+            }
+        }
 
         async Task ReadOnes()
         {
@@ -96,17 +150,31 @@ public sealed class CorpusRun<TFormat> : IDisposable
                     }
                 }
 
+                var trace = _diagnostics?[fixture];
                 try
                 {
+                    trace?.State = "load";
                     var loaded = Set.Load(fixture);
+                    trace?.State = "waiting";
                     using var room = await Room.For(loaded, _cancel.Token).ConfigureAwait(false);
+                    trace?.State = "read";
                     var answer = here
-                        ? FixtureReader.ReadHere(Format, Set, fixture)
-                        : await FixtureReader.Read(Format, Set, fixture, ReaderLimits.Default, _cancel.Token).ConfigureAwait(false);
-                    results[fixture].SetResult(Judge.Of(Format, loaded, answer));
+                        ? FixtureReader.ReadInProcess(Format, Set, fixture, trace)
+                        : await FixtureReader.ReadAsync(Format, Set, fixture, ReaderLimits.Default, _cancel.Token, trace).ConfigureAwait(false);
+                    if (trace is not null)
+                    {
+                        trace.Opened = answer.Opened;
+                        trace.Complete = answer.IsComplete;
+                        trace.State = "judge";
+                    }
+
+                    var result = Judge.Evaluate(Format, loaded, answer, trace);
+                    trace?.State = "judged";
+                    results[fixture].SetResult(result);
                 }
                 catch (Exception e)
                 {
+                    trace?.Fail(e, e is OperationCanceledException && _cancel.IsCancellationRequested);
                     results[fixture].SetException(e);
                 }
             }

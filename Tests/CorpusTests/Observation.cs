@@ -50,6 +50,7 @@ public sealed class Observation
     private readonly ILookup<string, ExpectedObject> _expectedByPath;
     private readonly Lazy<ILookup<string, ExpectedObject>> _expectedByFolder;
     private readonly int _limit;
+    internal OperationDiagnostics? Diagnostics { get; init; }
     private JsonObject? _current;
     private int _count;
     private long _progress = Environment.TickCount64;
@@ -100,21 +101,45 @@ public sealed class Observation
     public bool Step(string operation, JsonObject line, Action action)
     {
         var path = line == Volume ? VolumePath : Judge.PathOf(line);
+        var counts = Diagnostics?.For(operation);
+        var row = _count;
         if (_skip.TryGetValue((operation, path), out var reason))
         {
-            Fail(line, operation, reason);
+            if (counts is not null)
+            {
+                counts.Skipped++;
+                Diagnostics?.Sample(row, operation, path, "skip", reason);
+            }
+
+            SetError(line, operation, reason);
             return false;
+        }
+
+        if (counts is not null)
+        {
+            counts.Entered++;
         }
 
         Begin(operation, path);
         try
         {
             action();
+            if (counts is not null)
+            {
+                counts.Returned++;
+            }
+
             return true;
         }
         catch (Exception e)
         {
-            Fail(line, operation, Text(e));
+            if (counts is not null)
+            {
+                counts.Threw++;
+                Diagnostics?.Sample(row, operation, path, "exception", e.Message, e);
+            }
+
+            SetError(line, operation, Text(e));
             if (e is OutOfMemoryException)
             {
                 Report("memory", operation, path, e.Message);
@@ -130,6 +155,17 @@ public sealed class Observation
 
     /// <summary>Gives the object an error at an operation.</summary>
     public void Fail(JsonObject line, string operation, string what)
+    {
+        if (Diagnostics is { } diagnostics)
+        {
+            diagnostics.For(operation).ManualFailures++;
+            diagnostics.Sample(_count, operation, line == Volume ? VolumePath : Judge.PathOf(line), "manual", what);
+        }
+
+        SetError(line, operation, what);
+    }
+
+    private static void SetError(JsonObject line, string operation, string what)
     {
         if (line["errors"] is not JsonObject errors)
         {
@@ -164,14 +200,31 @@ public sealed class Observation
     /// <summary>Opens the volume. False: the reader refuses it.</summary>
     internal bool TryOpen<T>(Func<T> open, [MaybeNullWhen(false)] out T reader)
     {
+        var counts = Diagnostics?.For(Mount);
+        if (counts is not null)
+        {
+            counts.Entered++;
+        }
+
         Begin(Mount, VolumePath);
         try
         {
             reader = open();
+            if (counts is not null)
+            {
+                counts.Returned++;
+            }
+
             return true;
         }
         catch (Exception e)
         {
+            if (counts is not null)
+            {
+                counts.Threw++;
+                Diagnostics?.Sample(0, Mount, VolumePath, "exception", e.Message, e);
+            }
+
             Report(e is OutOfMemoryException ? "memory" : "refused", Mount, VolumePath, Text(e));
             reader = default;
             return false;
@@ -200,8 +253,11 @@ public sealed class Observation
         return $"{{\"path\":{HalfPairs.ToJson(Judge.PathOf(line))}{(rest.Count > 0 ? "," : "")}{text[1..]}";
     }
 
-    internal void Report(string kind, string operation, string path, string what) =>
+    internal void Report(string kind, string operation, string path, string what)
+    {
+        Diagnostics?.Count(kind);
         Write($"! {HalfPairs.ToJson(new ReadEvent(kind, operation, path, what))}");
+    }
 
     internal void Write(string line)
     {
@@ -285,6 +341,7 @@ public sealed class Observation
         var contents = ContentsOf(line, size);
         if (contents.Count == 0)
         {
+            Diagnostics?.Count(size > UnknownContentLimit ? "unknownCapped" : "unknown");
             return new() { ["sha256"] = HashOutside(stream, Math.Min(size, UnknownContentLimit), []) };
         }
 
@@ -305,6 +362,7 @@ public sealed class Observation
         var result = new JsonObject { ["sha256"] = hashes[0]!["sha256"]!.DeepClone() };
         if (hashes.Count > 1)
         {
+            Diagnostics?.Count("alternateHoles");
             result["by_holes"] = hashes;
         }
 
@@ -316,7 +374,9 @@ public sealed class Observation
     {
         // Where names cannot be compared the object is none of the listing's by name: then it can be any of its folder with the same size.
         var path = Judge.PathOf(line);
-        var objects = _expectedByPath.Contains(path)
+        var exact = _expectedByPath.Contains(path);
+        Diagnostics?.Count(exact ? "exactPath" : "folderSizeSearch");
+        var objects = exact
             ? _expectedByPath[path]
             : _expectedByFolder.Value[FolderOf(path)].Where(e => e.Size == size);
         return [.. objects.Select(e => e.Content).OfType<JsonObject>().DistinctBy(content => (content["holes"]?.ToJsonString() ?? "[]", string.Join(',', Undefined(content))))];
@@ -356,6 +416,7 @@ public sealed class Observation
                 Progress();
                 if (read <= 0)
                 {
+                    Diagnostics?.Count("earlyEof");
                     return "the content ends early";
                 }
 
@@ -376,6 +437,7 @@ public sealed class Observation
         var buffer = new byte[HoleSample];
         foreach (var (offset, length) in holes.Where(hole => hole.Offset < size).Take(HolesSampled))
         {
+            Diagnostics?.Count("holesProbed");
             var end = length > size - offset ? size : offset + length;
             foreach (var start in new[] { offset, Math.Max(offset, end - HoleSample) }.Distinct())
             {
@@ -385,6 +447,7 @@ public sealed class Observation
                 Progress();
                 if (sample[..read].IndexOfAnyExcept((byte)0) is >= 0 and var index)
                 {
+                    Diagnostics?.Count("nonzeroHole");
                     return start + index;
                 }
             }

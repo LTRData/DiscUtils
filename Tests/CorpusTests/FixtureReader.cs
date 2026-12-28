@@ -57,36 +57,70 @@ internal static class FixtureReader
     /// <summary>
     /// Reads a fixture. When the child hangs or dies, another one leaves out the operation that did it, and reads the rest, while there is time.
     /// </summary>
-    public static async Task<Answer> Read(ICorpusFormat format, CorpusSet set, string fixture, ReaderLimits limits, CancellationToken cancel)
+    public static Task<Answer> Read(ICorpusFormat format, CorpusSet set, string fixture, ReaderLimits limits, CancellationToken cancel) =>
+        ReadAsync(format, set, fixture, limits, cancel, null);
+
+    internal static async Task<Answer> ReadAsync(ICorpusFormat format, CorpusSet set, string fixture, ReaderLimits limits,
+        CancellationToken cancel, FixtureDiagnostics? diagnostics)
     {
         limits = limits.For(set.Load(fixture).ListingBytes);
+        if (diagnostics is not null)
+        {
+            diagnostics.Limits = limits;
+        }
+
         var ends = new List<ReadEvent>();
         var clock = new Stopwatch();
         for (var attempt = 1; ; attempt++)
         {
-            var (output, end) = await RunChild(format, set, fixture, ends, limits, clock, cancel).ConfigureAwait(false);
+            var trace = diagnostics?.Begin(ends.Count);
+            var (output, end) = await RunChild(format, set, fixture, ends, limits, clock, cancel, diagnostics, trace).ConfigureAwait(false);
             if (end is null)
             {
+                if (diagnostics is not null)
+                {
+                    diagnostics.StopReason = "done";
+                }
+
                 return ToAnswer(output, ends, true, attempt);
             }
 
             ends.Add(end);
+            trace?.End(end);
+
             if (end.Operation == Observation.Mount || end.Kind == Judge.Timeout || clock.Elapsed >= limits.Budget || attempt == MaxAttempts)
             {
+                if (diagnostics is not null)
+                {
+                    diagnostics.StopReason = end.Operation == Observation.Mount ? "mount"
+                        : end.Kind == Judge.Timeout ? "timeout"
+                        : clock.Elapsed >= limits.Budget ? "budget" : "attemptLimit";
+                }
+
                 return ToAnswer(output, ends, false, attempt);
             }
         }
     }
 
     /// <summary>Reads a fixture in this process, for a debugger. A hang hangs, and a crash ends the test run.</summary>
-    public static Answer ReadHere(ICorpusFormat format, CorpusSet set, string fixture)
+    public static Answer ReadHere(ICorpusFormat format, CorpusSet set, string fixture) =>
+        ReadInProcess(format, set, fixture, null);
+
+    internal static Answer ReadInProcess(ICorpusFormat format, CorpusSet set, string fixture, FixtureDiagnostics? diagnostics)
     {
+        var trace = diagnostics?.Begin(0);
         using var writer = new StringWriter();
-        CorpusWorker.Read(format, set.Load(fixture), [], writer);
-        var output = new Output();
+        var output = new Output(trace);
+        CorpusWorker.Read(format, set.Load(fixture), [], writer, diagnostics: trace is not null);
         foreach (var line in writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             output.Take(line);
+        }
+
+        output.Finish(diagnostics);
+        if (diagnostics is not null)
+        {
+            diagnostics.StopReason = "done";
         }
 
         return ToAnswer(output, [], true, 1);
@@ -100,7 +134,7 @@ internal static class FixtureReader
     }
 
     /// <summary>What a child wrote.</summary>
-    private sealed class Output
+    internal sealed class Output(AttemptDiagnostics? trace)
     {
         public List<JsonObject> Lines { get; } = [];
 
@@ -110,6 +144,26 @@ internal static class FixtureReader
         public string? Place { get; private set; }
 
         public bool IsDone { get; private set; }
+
+        internal void Finish(FixtureDiagnostics? diagnostics)
+        {
+            if (trace is not null)
+            {
+                trace.Rows = Lines.Count;
+                trace.Done = IsDone;
+                if (IsDone)
+                {
+                    trace.Stop = "done";
+                }
+
+                foreach (var item in Events)
+                {
+                    trace.Events[item.Kind] = trace.Events.GetValueOrDefault(item.Kind) + 1;
+                }
+
+                diagnostics?.Finish(trace, Place);
+            }
+        }
 
         public void Take(string line)
         {
@@ -122,7 +176,15 @@ internal static class FixtureReader
             switch (line[0])
             {
                 case '@':
+                    if (trace is not null)
+                    {
+                        trace.Starts++;
+                    }
+
                     Place = line;
+                    break;
+                case '%':
+                    trace?.TakeSummary(line.Length <= 32772 ? line[..^1] : string.Empty);
                     break;
                 case '{':
                     Lines.Add(JsonNode.Parse(line)!.AsObject());
@@ -132,6 +194,11 @@ internal static class FixtureReader
                     break;
                 default:
                     IsDone |= line.TrimEnd() == Observation.Done;
+                    if (trace is not null)
+                    {
+                        trace.Done = IsDone;
+                    }
+
                     break;
             }
         }
@@ -139,13 +206,14 @@ internal static class FixtureReader
 
     /// <summary>Runs one child. End is what ended it before it was done, or null.</summary>
     private static async Task<(Output Output, ReadEvent? End)> RunChild(
-        ICorpusFormat format, CorpusSet set, string fixture, IReadOnlyList<ReadEvent> skip, ReaderLimits limits, Stopwatch clock, CancellationToken cancel)
+        ICorpusFormat format, CorpusSet set, string fixture, IReadOnlyList<ReadEvent> skip, ReaderLimits limits, Stopwatch clock, CancellationToken cancel,
+        FixtureDiagnostics? diagnostics, AttemptDiagnostics? trace)
     {
         using var process = new Process { StartInfo = StartInfo(format, set, fixture, limits) };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         process.Start();
         timeout.CancelAfter(limits.Start);
-        var reading = ReadOutput(process.StandardOutput, () =>
+        var reading = ReadOutput(process.StandardOutput, trace, () =>
         {
             clock.Start();
             timeout.CancelAfter(Later(limits.Budget - clock.Elapsed));
@@ -154,7 +222,7 @@ internal static class FixtureReader
         var timedOut = false;
         try
         {
-            await WriteOrder(process, new(limits.Idle, limits.Budget + TimeSpan.FromSeconds(30), skip)).ConfigureAwait(false);
+            await WriteOrder(process, new(limits.Idle, limits.Budget + TimeSpan.FromSeconds(30), skip) { Diagnostics = trace is not null }).ConfigureAwait(false);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -171,10 +239,21 @@ internal static class FixtureReader
             }
 
             clock.Stop();
+            if (trace is not null)
+            {
+                trace.ExitCode = process.ExitCode;
+                trace.TimedOut = timedOut;
+            }
+        }
+
+        if (trace is not null && cancel.IsCancellationRequested && reading.IsCompletedSuccessfully)
+        {
+            (await reading.ConfigureAwait(false)).Finish(diagnostics);
         }
 
         cancel.ThrowIfCancellationRequested();
         var output = await reading.ConfigureAwait(false);
+        output.Finish(diagnostics);
         var said = await errors.ConfigureAwait(false);
         if (output.IsDone)
         {
@@ -183,6 +262,11 @@ internal static class FixtureReader
 
         if (process.ExitCode == CorpusWorker.Failed || output.Place is null)
         {
+            if (trace is not null)
+            {
+                trace.Stop = timedOut ? "startupTimeout" : "workerFailure";
+            }
+
             var how = timedOut ? string.Create(CultureInfo.InvariantCulture, $"did not start in {limits.Start.TotalSeconds:0} s") : $"failed (exit code {process.ExitCode})";
             throw new InvalidOperationException($"{fixture}: the child process {how}.\n{said}");
         }
@@ -211,9 +295,9 @@ internal static class FixtureReader
         }
     }
 
-    private static async Task<Output> ReadOutput(StreamReader reader, Action onFirstLine)
+    private static async Task<Output> ReadOutput(StreamReader reader, AttemptDiagnostics? trace, Action onFirstLine)
     {
-        var output = new Output();
+        var output = new Output(trace);
         var isFirst = true;
         while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
         {
