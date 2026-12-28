@@ -4,7 +4,7 @@
   "runtimeIdentifier": "linux-x64",
   "verifierVersion": "11.0.0",
   "sdkVersion": "11.0.101",
-  "sourceRevision": "89b69e53409fe1efaf1d9c53e27b8efa928257ff",
+  "sourceRevision": "0bc671673b7deda24fbc72c87c9029762447cca0",
   "assemblies": [
     "DiscUtils",
     "DiscUtils.BootConfig",
@@ -322,6 +322,15 @@
       "detail": "Cannot change initonly field outside its .ctor.",
       "offsets": [
         "0x00000000"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Core",
+      "code": "InitOnly",
+      "method": "DiscUtils.Internal.Crc32LittleEndian::ComputeRaw([DiscUtils.Core]DiscUtils.Internal.Crc32Algorithm, uint32, [S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
+      "detail": "Cannot change initonly field outside its .ctor.",
+      "offsets": [
+        "0x00000058"
       ]
     },
     {
@@ -899,6 +908,145 @@
     },
     {
       "assembly": "DiscUtils.Ext",
+      "code": "InitOnly",
+      "method": "DiscUtils.Ext.InodeAttributes::ValidateTable([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, uint32, [DiscUtils.Ext]DiscUtils.Ext.SuperBlock, bool, uint8[], [S.P.CoreLib]System.Nullable`1<System.ValueTuple`2<int32,int32>>&)",
+      "detail": "Cannot change initonly field outside its .ctor.",
+      "offsets": [
+        "0x0000017D"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "InitOnly",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::Lookup(string, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+LookupPolicy, uint8[][])",
+      "detail": "Cannot change initonly field outside its .ctor.",
+      "offsets": [
+        "0x00000100",
+        "0x00000133"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "InitOnly",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::Snapshot([S.P.CoreLib]System.Collections.Generic.IReadOnlyList`1<uint8[]>)",
+      "detail": "Cannot change initonly field outside its .ctor.",
+      "offsets": [
+        "0x000000A3"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "ReturnPtrToStack",
+      "method": "DiscUtils.Ext.Directory::LeafRecords([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, uint32)",
+      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
+      "offsets": [
+        "0x0000002E",
+        "0x0000007C"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "ReturnPtrToStack",
+      "method": "DiscUtils.Ext.Directory::LookupBytes([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, [S.P.CoreLib]System.Span`1<uint8>, bool&)",
+      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
+      "offsets": [
+        "0x00000010",
+        "0x0000001F"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "ReturnPtrToStack",
+      "method": "DiscUtils.Ext.Directory::ReadLeaf(uint8[], int32, uint32)",
+      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
+      "offsets": [
+        "0x00000027"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "StackUnexpected",
+      "method": "DiscUtils.Ext.InodeAttributes::ValidateTable([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, uint32, [DiscUtils.Ext]DiscUtils.Ext.SuperBlock, bool, uint8[], [S.P.CoreLib]System.Nullable`1<System.ValueTuple`2<int32,int32>>&)",
+      "detail": "[found address of '[DiscUtils.Ext]<PrivateImplementationDetails>+__StaticArrayInitTypeSize=5'][expected Native Int] Unexpected type on the stack.",
+      "offsets": [
+        "0x00000183"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "StackUnexpected",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::Lookup(string, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+LookupPolicy, uint8[][])",
+      "detail": "[found address of '[DiscUtils.Ext]<PrivateImplementationDetails>+__StaticArrayInitTypeSize=3'][expected Native Int] Unexpected type on the stack.",
+      "offsets": [
+        "0x00000139"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "StackUnexpected",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::Lookup(string, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+LookupPolicy, uint8[][])",
+      "detail": "[found address of Int16][expected Native Int] Unexpected type on the stack.",
+      "offsets": [
+        "0x00000106"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "StackUnexpected",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::Snapshot([S.P.CoreLib]System.Collections.Generic.IReadOnlyList`1<uint8[]>)",
+      "detail": "[found address of Int16][expected Native Int] Unexpected type on the stack.",
+      "offsets": [
+        "0x000000A9"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.BlockGroup::ValidateChecksum([DiscUtils.Ext]DiscUtils.Ext.SuperBlock, int32, [S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x0000002F"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.Casefold::FoldRemaining([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, [S.P.CoreLib]System.Span`1<uint8>, int32&)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x0000000B"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.Directory::FoldHash([DiscUtils.Ext]DiscUtils.Ext.Htree, [S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000006"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.Directory::FoldKey([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, bool&)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000006"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.DirectoryHash::Compute([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, int32, uint32[])",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x0000003E",
+        "0x0000005A"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
       "code": "Unverifiable",
       "method": "DiscUtils.Ext.ExtFileSystem::Detect([S.P.CoreLib]System.IO.Stream)",
       "detail": "Instruction cannot be verified.",
@@ -909,28 +1057,65 @@
     {
       "assembly": "DiscUtils.Ext",
       "code": "Unverifiable",
-      "method": "DiscUtils.Ext.ExtentsFileBuffer::LoadExtentBlock([DiscUtils.Ext]DiscUtils.Ext.ExtentIndex)",
+      "method": "DiscUtils.Ext.ExtentsFileBuffer::LoadExtentBlock([DiscUtils.Ext]DiscUtils.Ext.ExtentIndex, int32, [S.P.CoreLib]System.ReadOnlySpan`1<int64>)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x0000003B"
+        "0x00000053"
       ]
     },
     {
       "assembly": "DiscUtils.Ext",
       "code": "Unverifiable",
-      "method": "DiscUtils.Ext.FileBuffer::Read(int64, [S.P.CoreLib]System.Span`1<uint8>)",
+      "method": "DiscUtils.Ext.ExtentsFileBuffer::ValidateVerityMetadata()",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000041"
+        "0x0000003E"
       ]
     },
     {
       "assembly": "DiscUtils.Ext",
       "code": "Unverifiable",
-      "method": "DiscUtils.Ext.FileBuffer::Read(int64, uint8[], int32, int32)",
+      "method": "DiscUtils.Ext.Htree::ChecksumMatches([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, int32, uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x0000003C"
+        "0x00000013"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.Inode::ValidateMetadata([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, [DiscUtils.Ext]DiscUtils.Ext.SuperBlock, uint32, int32&)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000088"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.InodeAttributes::ChecksumMatches([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, uint32, int64)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000002",
+        "0x00000034"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.OrphanFile::ChecksumMatches([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, uint32, int64)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000002"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.VerityDescriptor::Validate([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, int64, int64, int64, int64)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000108"
       ]
     },
     {
@@ -939,16 +1124,34 @@
       "method": "DiscUtils.Ext.VfsExtFileSystem::.ctor([S.P.CoreLib]System.IO.Stream, [DiscUtils.Core]DiscUtils.FileSystemParameters)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000029"
+        "0x00000066"
       ]
     },
     {
       "assembly": "DiscUtils.Ext",
       "code": "Unverifiable",
-      "method": "DiscUtils.Ext.VfsExtFileSystem::GetInode(uint32)",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::GetInode(uint32, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+InodeRole, bool, [DiscUtils.Ext]DiscUtils.Ext.InodeAttributes&, uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000097"
+        "0x00000057"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::GetMultiMountProtectionInfo()",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000071"
+      ]
+    },
+    {
+      "assembly": "DiscUtils.Ext",
+      "code": "Unverifiable",
+      "method": "DiscUtils.Ext.VfsExtFileSystem::ReadInodeType(uint32)",
+      "detail": "Instruction cannot be verified.",
+      "offsets": [
+        "0x00000039"
       ]
     },
     {
