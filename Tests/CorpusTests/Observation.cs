@@ -230,6 +230,7 @@ public sealed class Observation
             JsonObject? content = null;
             if (line["content"] is JsonObject given && given.ToJsonString() is var text && !contents.TryGetValue(text, out content))
             {
+                ValidateHoles(given, path);
                 contents[text] = content = given.DeepClone().AsObject();
             }
 
@@ -322,11 +323,29 @@ public sealed class Observation
         return [.. objects.Select(e => e.Content).OfType<JsonObject>().DistinctBy(content => (content["holes"]?.ToJsonString() ?? "[]", string.Join(',', Undefined(content))))];
     }
 
+    // Check each distinct listing value before opening the reader. A bad reference is not a reader error.
+    private static void ValidateHoles(JsonObject content, string path)
+    {
+        if (content["holes"] is not { } value)
+        {
+            return;
+        }
+
+        if (value is not JsonArray holes || holes.Any(hole => hole is not JsonArray { Count: 2 } pair
+            || pair[0] is not JsonValue offset || !offset.TryGetValue<long>(out var at) || at < 0
+            || pair[1] is not JsonValue length || !length.TryGetValue<long>(out var count) || count < 0))
+        {
+            throw new InvalidDataException($"Invalid hole range for {path}.");
+        }
+    }
+
     private string HashOf(Stream stream, long size, JsonObject content)
     {
         var holes = Pairs(content["holes"] as JsonArray ?? []);
-        return HashOutside(stream, size, [.. holes.Concat(Undefined(content)).Order()])
-            is var hash && NotZero(stream, size, holes) is { } offset ? string.Create(CultureInfo.InvariantCulture, $"the byte at {offset} in a hole is not zero") : hash;
+        var hash = HashOutside(stream, size, [.. holes.Concat(Undefined(content)).Order()]);
+
+        // A short sample invalidates this layout. Other answers may leave the same bytes undefined.
+        return HoleMismatch(stream, size, holes) ?? hash;
     }
 
     private static IEnumerable<(long Offset, long Length)> Undefined(JsonObject content) => (content["ranges"] as JsonArray ?? [])
@@ -370,22 +389,32 @@ public sealed class Observation
         return Convert.ToHexStringLower(digest.GetHashAndReset());
     }
 
-    /// <summary>The offset of a byte that is not zero at the start or the end of a hole, or null.</summary>
-    private long? NotZero(Stream stream, long size, List<(long Offset, long Length)> holes)
+    /// <summary>The first nonzero byte or premature end of a sampled hole, or null if every sample matched.</summary>
+    private string? HoleMismatch(Stream stream, long size, List<(long Offset, long Length)> holes)
     {
         var buffer = new byte[HoleSample];
-        foreach (var (offset, length) in holes.Where(hole => hole.Offset < size).Take(HolesSampled))
+        foreach (var (offset, length) in holes.Where(hole => hole.Length > 0 && hole.Offset < size).Take(HolesSampled))
         {
             var end = length > size - offset ? size : offset + length;
             foreach (var start in new[] { offset, Math.Max(offset, end - HoleSample) }.Distinct())
             {
                 stream.Position = start;
+                if (stream.Position != start)
+                {
+                    throw new IOException($"Could not position the stream at {start} for a hole sample.");
+                }
+
                 var sample = buffer.AsSpan(0, (int)Math.Min(HoleSample, end - start));
                 var read = stream.ReadAtLeast(sample, sample.Length, throwOnEndOfStream: false);
                 Progress();
                 if (sample[..read].IndexOfAnyExcept((byte)0) is >= 0 and var index)
                 {
-                    return start + index;
+                    return string.Create(CultureInfo.InvariantCulture, $"the byte at {start + index} in a hole is not zero");
+                }
+
+                if (read != sample.Length)
+                {
+                    return string.Create(CultureInfo.InvariantCulture, $"the stream ends early in a hole at {start + read} (read {read} of {sample.Length} bytes)");
                 }
             }
         }

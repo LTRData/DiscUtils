@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -78,6 +79,156 @@ public sealed class ObservationTests : IDisposable
         Assert.Equal("2001-02-03T04:05:06.000000000Z", (string?)listing[1]["atime"]);
         Assert.Equal("@-99999999999.000000000", (string?)listing[1]["btime"]);
         Assert.Equal("2001-02-03T04:05:06.123456700Z", Observation.Time(new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc).AddTicks(1234567)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void AShortZeroPrefixDoesNotProveTheHole(int available)
+    {
+        var stream = new SampleStream(new byte[available], fragment: 1);
+        var line = Hash(stream, "{'sha256':'?','holes':[[0,4]]}", size: 4);
+
+        Assert.Null(line["errors"]);
+        Assert.Equal($"the stream ends early in a hole at {available} (read {available} of 4 bytes)", (string?)line["content"]!["sha256"]);
+        Assert.False(stream.CanRead);
+    }
+
+    [Fact]
+    public void AShortSampleStillReportsItsFirstNonzeroByte()
+    {
+        var line = Hash(new SampleStream([0, 0, 3], fragment: 1), "{'sha256':'?','holes':[[0,4]]}", size: 4);
+        Assert.Equal("the byte at 2 in a hole is not zero", (string?)line["content"]!["sha256"]);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(65535, 65535)]
+    [InlineData(65536, 65536)]
+    [InlineData(65537, 131072)]
+    [InlineData(150000, 131072)]
+    public void FragmentedSamplesStopAtTheLogicalEnd(int size, int expectedBytes)
+    {
+        var data = new byte[size + 1];
+        data[size] = 1;
+        var stream = new SampleStream(data, fragment: 37);
+        var line = Hash(stream, "{'sha256':'?','holes':[[0,9223372036854775807]]}", size);
+
+        Assert.Equal(Sha(""), (string?)line["content"]!["sha256"]);
+        Assert.Equal(expectedBytes, stream.BytesRead);
+        Assert.Equal<long>(size > 65536 ? [0, size - 65536L] : [0], stream.Starts);
+    }
+
+    [Fact]
+    public void AShortLastWindowReportsTheAbsoluteOffset()
+    {
+        var line = Hash(new MemoryStream(new byte[149999]), "{'sha256':'?','holes':[[0,150000]]}", size: 150000);
+        Assert.Equal("the stream ends early in a hole at 149999 (read 65535 of 65536 bytes)", (string?)line["content"]!["sha256"]);
+    }
+
+    [Fact]
+    public void EmptyAndPastEndSamplesDoNotSeek()
+    {
+        var stream = new SampleStream([0]);
+        var line = Hash(stream, "{'sha256':'?','holes':[[0,0],[0,1],[1,1],[2,1]]}");
+        Assert.Equal(Sha(""), (string?)line["content"]!["sha256"]);
+        Assert.Equal([0L], stream.Starts);
+        Assert.Equal(0, stream.EmptyReads);
+    }
+
+    [Theory]
+    [InlineData(63, true)]
+    [InlineData(64, false)]
+    public void OnlyTheFirst64NonemptyHolesAreSampled(int index, bool detected)
+    {
+        var data = new byte[65];
+        data[index] = 1;
+        var holes = string.Join(',', Enumerable.Range(0, data.Length).Select(i => $"[{i},1]"));
+        var line = Hash(new MemoryStream(data), $"{{'sha256':'?','holes':[[0,0],{holes}]}}");
+        Assert.Equal(detected ? "the byte at 63 in a hole is not zero" : Sha(""), (string?)line["content"]!["sha256"]);
+    }
+
+    [Fact]
+    public void AShortSampleDoesNotInvalidateAnAlternateUndefinedRange()
+    {
+        var line = Hash(new MemoryStream([0, 0]), "{'sha256':'?','holes':[[0,4]]}", size: 4,
+            right: "{'path':'/a','field':'content','value':{'sha256':'?','holes':[[0,2]],'ranges':[{'offset':2,'length':2,'kind':'undefined'}]}}");
+
+        Assert.Null(line["errors"]);
+        Assert.Equal(["the stream ends early in a hole at 2 (read 2 of 4 bytes)", Sha("")],
+            line["content"]!["by_holes"]!.AsArray().Select(h => (string)h!["sha256"]!));
+    }
+
+    [Theory]
+    [InlineData("[[-1,1]]")]
+    [InlineData("[[0,-1]]")]
+    [InlineData("[[0]]")]
+    [InlineData("[[0,1,2]]")]
+    public void InvalidHolePairsFailBeforeReading(string holes)
+    {
+        using var stream = new SampleStream([0]);
+        Assert.Throws<InvalidDataException>(() => Hash(stream, $"{{'sha256':'?','holes':{holes}}}"));
+        Assert.Empty(stream.Starts);
+    }
+
+    [Fact]
+    public void AFailedHoleReadIsAnOperationError()
+    {
+        var line = Hash(new ThrowingStream([0, 0], 1, 1), "{'sha256':'?','holes':[[0,2]]}");
+        Assert.StartsWith("IOException", (string?)line["errors"]!["read"], StringComparison.Ordinal);
+        Assert.Null(line["content"]);
+    }
+
+    [Theory]
+    [InlineData(false, "NotSupportedException")]
+    [InlineData(true, "IOException")]
+    public void AFailedOrInaccurateSeekCannotCertifyZeros(bool seekable, string error)
+    {
+        var line = Hash(new BadSeekStream(seekable), "{'sha256':'?','holes':[[0,2]]}");
+        Assert.StartsWith(error, (string?)line["errors"]!["read"], StringComparison.Ordinal);
+        Assert.Null(line["content"]);
+    }
+
+    private sealed class BadSeekStream(bool seekable) : MemoryStream(new byte[3])
+    {
+        public override bool CanSeek => seekable;
+
+        public override long Position
+        {
+            get => base.Position;
+            set => base.Position = CanSeek ? value + 1 : throw new NotSupportedException();
+        }
+    }
+
+    // Record requested window starts independently of the number of reads needed to fill each window.
+    private sealed class SampleStream(byte[] data, int fragment = int.MaxValue) : MemoryStream(data)
+    {
+        public List<long> Starts { get; } = [];
+        public int BytesRead { get; private set; }
+        public int EmptyReads { get; private set; }
+
+        public override long Position
+        {
+            get => base.Position;
+            set
+            {
+                Starts.Add(value);
+                base.Position = value;
+            }
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty)
+            {
+                EmptyReads++;
+            }
+
+            var read = base.Read(buffer[..Math.Min(fragment, buffer.Length)]);
+            BytesRead += read;
+            return read;
+        }
     }
 
     private JsonObject Hash(Stream stream, string content, long? size = null, string right = "")
