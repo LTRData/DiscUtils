@@ -515,7 +515,9 @@ public partial class HtreeTest
         Put32(inode, 4, (3 * 4096) - 1);
         Reject(image);
         Put32(inode, 4, 0);
-        Reject(image);
+        using var empty = new TraceStream(image, 4096);
+        Assert.Equal("Zero directory size for ext root inode 2", Assert.Throws<IOException>(() => new ExtFileSystem(empty)).Message);
+        Assert.Empty(empty.Blocks);
     }
 
     [Theory]

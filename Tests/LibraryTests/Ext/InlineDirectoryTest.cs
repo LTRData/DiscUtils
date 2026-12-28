@@ -372,6 +372,18 @@ public class InlineDirectoryTest
     }
 
     [Fact]
+    public void ZeroSizeIsInvalidEvenWithReadableInlineRootEntries()
+    {
+        var image = Image();
+        var root = Record(image, 2);
+        Record(image).CopyTo(root);
+        Put(root, 4, 0);
+        InodeChecksumTest.UpdateChecksum(root, 2, Seed);
+        using var raw = new MemoryStream(image, writable: false);
+        Assert.Contains("Zero directory size for ext root inode 2", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+    }
+
+    [Fact]
     public void InlineRootCanListAMappedChildWithoutFollowingDotEntries()
     {
         var image = Image();

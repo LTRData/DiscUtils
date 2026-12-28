@@ -118,6 +118,11 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
         Size = (TotalClusters - overhead) * superblock.BlockSize;
         AvailableSpace = free * superblock.BlockSize;
         var root = GetInode(2, InodeRole.Root);
+        if (root.FileSize == 0)
+        {
+            throw new IOException("Zero directory size for ext root inode 2");
+        }
+
         if ((superblock.CompatibleFeatures & CompatibleFeatures.OrphanFile) != 0)
         {
             // Validate stored metadata even when ORPHAN_PRESENT is clear. Neither the

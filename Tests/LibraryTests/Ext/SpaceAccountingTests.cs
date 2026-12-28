@@ -443,6 +443,7 @@ public class SpaceAccountingTests
     {
         var root = new byte[128];
         Write16(root, 0, 0x41ed);
+        Write32(root, 4, blockSize);
         Write16(root, 26, 2);
         image.Position = (long)table * blockSize + inodeSize;
         image.Write(root, 0, root.Length);

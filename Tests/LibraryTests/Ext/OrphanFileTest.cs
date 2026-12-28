@@ -324,6 +324,7 @@ public class OrphanFileTest
         using var raw = SpaceAccountingTests.CreateImage(header, descriptors, size, blocks);
         var table = new byte[size];
         Put16(table, 128, 0x41ed);
+        Put32(table, 128 + 4, size);
         Put16(table, 128 + 26, 2);
         InodeChecksumTest.UpdateChecksum(table.AsSpan(128, 128), 2, Seed);
         const int inode = 11 * 128;
@@ -365,9 +366,12 @@ public class OrphanFileTest
         image[((Data + 1) * Block) - 8] ^= 1;
         Reject(image, "Invalid ext block pointer");
         Put32(image, journal + 40, 31); // Zero journal contents must not mask required metadata errors.
+        Put32(image, Table + 256 + 4, 0);
         Put16(image, Table + 256, 0x81a4);
         Reject(image, "Invalid ext type for inode 2");
         Put16(image, Table + 256, 0x41ed);
+        Reject(image, "Zero directory size for ext root inode 2");
+        Put32(image, Table + 256 + 4, Block);
         Reject(image, "Invalid ext orphan block magic");
         image[((Data + 1) * Block) - 8] ^= 1;
         Open(image);

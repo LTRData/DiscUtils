@@ -261,6 +261,97 @@ public class InodeValidationTest
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ZeroSizeRootFailsEveryOpenBeforeReadingDirectoryData(bool checksummedExtents)
+    {
+        var image = Image(checksummedExtents);
+        Put32(image, Root + 4, 0);
+        if (checksummedExtents)
+        {
+            // One initialized extent mapping logical block zero to the original directory.
+            Put32(image, Root + 32, 0x80000);
+            Put16(image, Root + 40, 0xf30a);
+            Put16(image, Root + 42, 1);
+            Put16(image, Root + 44, 4);
+            Put16(image, Root + 56, 1);
+            Put32(image, Root + 60, 24);
+            using var damaged = new GuardedImage(image, 24 * Block);
+            Assert.StartsWith("Invalid ext inode checksum", Assert.Throws<IOException>(() => new ExtFileSystem(damaged)).Message);
+            InodeChecksumTest.UpdateChecksum(image.AsSpan(Root, 128), 2, Seed);
+        }
+        else
+        {
+            Put32(image, Block + 76, 0); // Original revision, direct block pointer.
+        }
+
+        const string reason = "Zero directory size for ext root inode 2";
+        var original = (byte[])image.Clone();
+        using var raw = new GuardedImage(image, 24 * Block);
+        Assert.Equal(reason, Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        Assert.True(raw.CanRead);
+        Assert.Equal(reason, Assert.Throws<IOException>(() => new ExtFileSystem(raw, new FileSystemParameters())).Message);
+        Assert.True(raw.CanRead);
+        Assert.Equal(0, raw.Attempts);
+
+        DiscUtils.Ext.Formats.Register();
+        using var other = new GuardedImage(image, 24 * Block);
+        var detected = FileSystemManager.DetectFileSystems(other).Single(info => info.Name == "ext");
+        Assert.Equal(reason, Assert.Throws<IOException>(() => detected.Open(other)).Message);
+        Assert.True(other.CanRead);
+        Assert.Equal(0, other.Attempts);
+        Assert.Equal(original, image);
+
+        Put32(original, Root + 4, Block);
+        if (checksummedExtents)
+        {
+            InodeChecksumTest.UpdateChecksum(original.AsSpan(Root, 128), 2, Seed);
+        }
+
+        using var restored = new MemoryStream(original, writable: false);
+        using var fs = new ExtFileSystem(restored);
+        Assert.Equal(3, fs.GetRawDirectoryEntries([]).Count());
+        Assert.True(fs.FileExists("file"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyLargeDirectoryMakesTheHighRootSizeWordEffective(bool largeDirectory)
+    {
+        var image = Image();
+        Put32(image, Block + 96, largeDirectory ? 0x4002u : 2u);
+        Put32(image, Root + 4, 0);
+        Put32(image, Root + 108, 1);
+        using var raw = new GuardedImage(image, 24 * Block);
+        if (largeDirectory)
+        {
+            using var fs = new ExtFileSystem(raw);
+            Assert.True(fs.DirectoryExists(""));
+        }
+        else
+        {
+            Assert.Equal("Zero directory size for ext root inode 2", Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        }
+
+        Assert.Equal(0, raw.Attempts);
+    }
+
+    [Fact]
+    public void ZeroBlockCountDoesNotHideAMappedRootOrRejectAnEmptyChild()
+    {
+        var image = Image();
+        Put32(image, Root + 28, 0);
+        Put16(image, FileOffset, 0x41ed);
+        Put32(image, FileOffset + 4, 0);
+        using var raw = new GuardedImage(image, 25 * Block);
+        using var fs = new ExtFileSystem(raw);
+        Assert.True(fs.DirectoryExists("file"));
+        Assert.Empty(fs.GetFileSystemEntries("file"));
+        Assert.Equal(0, raw.Attempts);
+    }
+
+    [Theory]
     [InlineData(0x41ed, 1)]
     [InlineData(0x81a4, 0)]
     public void JournalRequiresALiveRegularFileBeforeDataIo(int mode, int links)
