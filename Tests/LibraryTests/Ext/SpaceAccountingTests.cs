@@ -1,8 +1,10 @@
+using DiscUtils;
 using DiscUtils.Ext;
 using DiscUtils.Streams;
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Linq;
 
 namespace LibraryTests.Ext;
 
@@ -309,6 +311,91 @@ public class SpaceAccountingTests
         image.Write(header, 0, header.Length);
         using var reopened = new ExtFileSystem(image);
         Assert.Equal(761 * 1024, reopened.Size);
+    }
+
+    [Theory]
+    [InlineData(8, 8)]
+    [InlineData(8, 9)]
+    [InlineData(9, 8)]
+    public void TableConflictPrecedesJournalAndRootReads(int first, int second)
+    {
+        var header = Header(0, 129, 64, 16);
+        Write32(header, 76, 0); // Original revision uses 128-byte inodes.
+        Write32(header, 92, 4);
+        Write32(header, 224, 8); // Unreadable journal and root.
+        var bytes = new byte[129 * 1024];
+        header.CopyTo(bytes, 1024);
+        Write32(bytes, 2048 + 8, first);
+        Write32(bytes, 2048 + 32 + 8, second);
+        var original = (byte[])bytes.Clone();
+        const string reason = "Overlapping ext inode tables for groups 0 and 1";
+        using var raw = new MemoryStream(bytes, writable: false);
+        Assert.Equal(reason, Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        Assert.Equal(3072, raw.Position);
+        Assert.Equal(reason, Assert.Throws<IOException>(() => new ExtFileSystem(raw, new FileSystemParameters())).Message);
+        Assert.True(raw.CanRead);
+        Assert.Equal(3072, raw.Position);
+
+        DiscUtils.Ext.Formats.Register();
+        using var other = new MemoryStream(bytes, writable: false);
+        var detected = FileSystemManager.DetectFileSystems(other).Single(info => info.Name == "ext");
+        Assert.Equal(reason, Assert.Throws<IOException>(() => detected.Open(other)).Message);
+        Assert.Equal(3072, other.Position);
+        Assert.True(other.CanRead);
+        Assert.Equal(original, bytes);
+    }
+
+    [Theory]
+    [InlineData(8, 10)]
+    [InlineData(10, 8)]
+    [InlineData(8, 11)]
+    [InlineData(11, 8)]
+    public void DisjointTablesPreserveSpaceAccounting(int first, int second)
+    {
+        var header = Header(0, 129, 64, 16);
+        Write32(header, 96, 0x200);
+        var descriptors = new byte[64];
+        Write32(descriptors, 8, first);
+        Write32(descriptors, 32 + 8, second);
+        Write16(descriptors, 32 + 12, 7);
+        using var image = CreateImage(header, descriptors, 1024, 129);
+        using var fs = new ExtFileSystem(image);
+        Assert.Equal(116 * 1024, fs.Size);
+        Assert.Equal(7 * 1024, fs.AvailableSpace);
+    }
+
+    [Fact]
+    public void TableConflictUsesBothAddressWordsAndIncludesTheFinalPartialGroup()
+    {
+        const int size = 16384;
+        const int perGroup = 131072;
+        const int groups = 32769;
+        const long blocks = (1L << 32) + 134;
+        var header = Header(4, blocks, perGroup, 128);
+        Write32(header, 96, 0x280);
+        Write16(header, 254, 64);
+        var descriptors = new byte[groups * 64];
+        for (var i = 0; i < groups; i++)
+        {
+            var start = ((long)i * perGroup) + 132;
+            Write32(descriptors, (i * 64) + 8, start);
+            Write32(descriptors, (i * 64) + 40, start >> 32);
+        }
+
+        // Two one-block tables above 2^32. The last can end exactly at EOF.
+        const int previous = (groups - 2) * 64;
+        const int last = previous + 64;
+        Write32(descriptors, previous + 8, 132);
+        Write32(descriptors, previous + 40, 1);
+        Write32(descriptors, last + 8, 132);
+        using var damaged = CreateImage(header, descriptors, size, blocks);
+        Assert.Equal("Overlapping ext inode tables for groups 32767 and 32768",
+            Assert.Throws<IOException>(() => new ExtFileSystem(damaged)).Message);
+
+        Write32(descriptors, last + 8, 133); // Group zero and the penultimate table share a low word.
+        using var corrected = CreateImage(header, descriptors, size, blocks);
+        using var fs = new ExtFileSystem(corrected);
+        Assert.Equal(blocks, fs.TotalClusters);
     }
 
     [Fact]

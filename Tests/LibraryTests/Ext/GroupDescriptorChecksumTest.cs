@@ -140,6 +140,61 @@ public class GroupDescriptorChecksumTest
         Assert.Equal(TableOffset + BlockSize, image.Position);
     }
 
+    [Theory]
+    [InlineData(32, GdtChecksum)]
+    [InlineData(64, MetadataChecksum)]
+    [InlineData(512, MetadataChecksum)]
+    public void LaterDescriptorChecksumPrecedesTableOverlap(int size, int features)
+    {
+        var (header, descriptors, blocks) = CreateTable(size, features, false, 0);
+        var second = descriptors.AsSpan(size, size);
+        descriptors.AsSpan(8, 4).CopyTo(second[8..]);
+        second[18] |= 1; // INODE_UNINIT still reserves a complete table.
+        var uuid = header.AsSpan(104, 16);
+        if (features == MetadataChecksum)
+        {
+            UpdateMetadataChecksum(second, 1, SuperBlockChecksumTest.ReferenceCrc32C(uint.MaxValue, uuid));
+        }
+        else
+        {
+            UpdateLegacyChecksum(second, uuid, 1);
+        }
+
+        descriptors[^1] ^= 1;
+        using var corrupt = CreateImage(header, descriptors, blocks);
+        AssertRejected(corrupt, (descriptors.Length / size) - 1);
+        descriptors[^1] ^= 1;
+        using var image = CreateImage(header, descriptors, blocks);
+        Assert.Equal("Overlapping ext inode tables for groups 0 and 1",
+            Assert.Throws<IOException>(() => new ExtFileSystem(image)).Message);
+        Assert.Equal(TableOffset + (2 * BlockSize), image.Position);
+    }
+
+    [Theory]
+    [InlineData(0u, 24)]
+    [InlineData(7u, 28)]
+    public void BigallocTablesMayShareAClusterButNotABlock(uint cached, int overhead)
+    {
+        var image = AllocationBitmapTest.Image(64, GdtChecksum, false, 0, uninitializedGroup: 1, bigalloc: true);
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(BlockSize + 0x248), cached);
+        var second = image.AsSpan(TableOffset + 64, 64);
+        var uuid = image.AsSpan(BlockSize + 104, 16);
+        // Group zero uses 8 and 9. Both tables fit in cluster [8,12).
+        BinaryPrimitives.WriteUInt32LittleEndian(second[8..], 10);
+        UpdateLegacyChecksum(second, uuid, 1);
+        using (var raw = new MemoryStream(image, writable: false))
+        using (var fs = new ExtFileSystem(raw))
+        {
+            Assert.Equal((262 - overhead) * BlockSize, fs.Size);
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(second[8..], 9);
+        UpdateLegacyChecksum(second, uuid, 1);
+        using var damaged = new MemoryStream(image, writable: false);
+        Assert.Equal("Overlapping ext inode tables for groups 0 and 1",
+            Assert.Throws<IOException>(() => new ExtFileSystem(damaged)).Message);
+    }
+
     // Keep the synthetic root inode valid even when a test deliberately corrupts its descriptor.
     private static SparseMemoryStream CreateImage(byte[] header, byte[] descriptors, long blocks)
     {

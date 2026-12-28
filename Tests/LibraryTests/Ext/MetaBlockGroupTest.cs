@@ -241,15 +241,23 @@ public class MetaBlockGroupTest
         Put(header, 96, 0x90);
         header[254] = 64;
         var table = new byte[size];
-        for (var offset = 0; offset < size; offset += 64)
+        void FillTable(int firstGroup)
         {
-            Put(table, offset + 8, 8);
+            for (var offset = 0; offset < size; offset += 64)
+            {
+                var group = firstGroup + (offset / 64);
+                var start = ((long)group * perGroup) + 8;
+                Put(table, offset + 8, unchecked((uint)start));
+                Put(table, offset + 40, (uint)(start >> 32));
+            }
         }
 
+        FillTable(0);
         using var image = SpaceAccountingTests.CreateImage(header, table, size, blocks);
         for (var i = 1; i < tables; i++)
         {
             var group = i * (size / 64);
+            FillTable(group);
             image.Position = (long)group * perGroup * size;
             if (group == lastGroup)
             {
@@ -265,6 +273,25 @@ public class MetaBlockGroupTest
         Assert.Equal((blocks - (3 * groups) - copies) * size, fs.Size);
     }
 
+    [Fact]
+    public void DistributedGroupsCannotAllShareBlockEight()
+    {
+        const int size = 4096;
+        const int blocks = 4 * 32;
+        var header = SpaceAccountingTests.Header(2, blocks, 32, 32);
+        Put(header, 96, 0x90);
+        header[254] = 64;
+        var descriptors = new byte[4 * 64];
+        for (var offset = 0; offset < descriptors.Length; offset += 64)
+        {
+            Put(descriptors, offset + 8, 8);
+        }
+
+        using var image = SpaceAccountingTests.CreateImage(header, descriptors, size, blocks);
+        Assert.Equal("Overlapping ext inode tables for groups 0 and 1",
+            Assert.Throws<IOException>(() => new ExtFileSystem(image)).Message);
+    }
+
     private sealed class ShortTableStream(byte[] image) : MemoryStream(image, writable: false)
     {
         public bool StopEarly { get; set; } = true;
@@ -278,6 +305,42 @@ public class MetaBlockGroupTest
 
             return base.Read(buffer, offset, Position == 1025 * Block ? Math.Min(count, 17) : count);
         }
+    }
+
+    [Theory]
+    [InlineData(4u, 0)]
+    [InlineData(7u, 0)]
+    [InlineData(36u, 1)]
+    public void LateTableCannotAliasAnEarlierGroup(uint start, int group)
+    {
+        var image = Image();
+        Put(image, (1025 * Block) + 8, start);
+        using var raw = new ShortTableStream(image);
+        Assert.Throws<EndOfStreamException>(() => new ExtFileSystem(raw));
+        raw.StopEarly = false;
+        Assert.Equal($"Overlapping ext inode tables for groups {group} and 32",
+            Assert.Throws<IOException>(() => new ExtFileSystem(raw)).Message);
+        Assert.Equal(1026 * Block, raw.Position);
+    }
+
+    [Fact]
+    public void ReversedTablesPreserveInodeOwners()
+    {
+        var image = Image();
+        var first = image.AsSpan(4 * Block, 4 * Block);
+        var later = image.AsSpan(1031 * Block, 4 * Block);
+        var saved = first.ToArray();
+        later.CopyTo(first);
+        saved.AsSpan().CopyTo(later);
+        Put(image, (2 * Block) + 8, 1031);
+        Put(image, (1025 * Block) + 8, 4);
+        Put(image, Block + 96, 0x612); // FLEX_BG permits both placements.
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Equal(523, fs.GetUnixFileInfo("file").Inode);
+        Assert.Equal(523, fs.GetRawFileInfo(["alias"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Equal(new byte[] { 0x11 }, fs.ReadAllBytes("file"));
+        Assert.Equal((byte)0xab, fs.GetRawExtendedAttributeNoFollow(["alias"u8.ToArray()], 1, "a"u8.ToArray())?[0]);
     }
 
     [Fact]

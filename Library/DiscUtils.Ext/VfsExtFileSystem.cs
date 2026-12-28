@@ -216,8 +216,61 @@ internal sealed partial class VfsExtFileSystem : VfsReadOnlyFileSystem<DirEntry,
             _blockGroups.Add(group);
         }
 
+        // Finish validating every descriptor before trusting any table for inode reads.
+        ValidateInodeTables(inodeBlocks);
         return free;
     }
+
+    private void ValidateInodeTables(long length)
+    {
+        // Tables have equal lengths in filesystem blocks, even when two tables
+        // share an allocation cluster. Usually group order is already physical order.
+        var previous = _blockGroups[0].InodeTableBlock;
+        for (var i = 1; i < _blockGroups.Count; i++)
+        {
+            var start = _blockGroups[i].InodeTableBlock;
+            if (start < previous)
+            {
+                ValidateUnorderedInodeTables(length);
+                return;
+            }
+
+            if ((start - previous) < length)
+            {
+                throw InodeTableOverlap(i - 1, i);
+            }
+
+            previous = start;
+        }
+    }
+
+    private void ValidateUnorderedInodeTables(long length)
+    {
+        // A later table can overlap any earlier group. Sort all starts without
+        // changing the group order used to translate inode numbers.
+        var starts = new long[_blockGroups.Count];
+        for (var i = 0; i < starts.Length; i++)
+        {
+            starts[i] = _blockGroups[i].InodeTableBlock;
+        }
+
+        Array.Sort(starts);
+        for (var i = 1; i < starts.Length; i++)
+        {
+            if ((starts[i] - starts[i - 1]) < length)
+            {
+                // Recover the owners only on failure, including two equal starts.
+                var left = starts[i - 1];
+                var right = starts[i];
+                bool Matches(BlockGroup group) => (group.InodeTableBlock == left) || (group.InodeTableBlock == right);
+                var first = _blockGroups.FindIndex(Matches);
+                throw InodeTableOverlap(first, _blockGroups.FindIndex(first + 1, Matches));
+            }
+        }
+    }
+
+    private static IOException InodeTableOverlap(int first, int second)
+        => new($"Overlapping ext inode tables for groups {first} and {second}");
 
     private long GetInternalJournalBlocks()
     {
