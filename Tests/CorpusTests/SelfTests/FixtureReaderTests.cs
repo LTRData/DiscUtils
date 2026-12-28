@@ -39,6 +39,28 @@ public sealed class FixtureReaderTests : IDisposable
         Assert.Empty(answer.Events);
     }
 
+    [Theory]
+    [InlineData("hang", true)]
+    [InlineData("crash", false)]
+    public async Task NamedAttributeRetriesPreserveTheEntireKey(string kind, bool diagnostics)
+    {
+        var trace = diagnostics ? new FixtureDiagnostics() : null;
+        var answer = await Read(kind + "-key", diagnostics: trace);
+        Assert.True(answer.IsComplete);
+        Assert.Equal(2, answer.Attempts);
+        var end = Assert.Single(answer.Events);
+        Assert.Equal((kind, SelfTestFormat.Attribute, "/b"), (end.Kind, end.Operation, end.Path));
+        Assert.NotNull(answer.Lines[2]["errors"]![SelfTestFormat.Attribute]);
+        Assert.True((bool)answer.Lines[2]["sibling"]!);
+        if (trace is not null)
+        {
+            Assert.True(trace.Attempts[0].MarkerTruncated);
+            var counts = trace.Attempts[1].Totals!.Operations["getxattr"];
+            Assert.Equal(1, counts.Skipped);
+            Assert.Equal(1, counts.Returned);
+        }
+    }
+
     [Fact]
     public async Task AHangIsEndedAndLeftOutTheSecondTime()
     {

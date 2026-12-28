@@ -277,7 +277,7 @@ internal static class FixtureReader
             : process.ExitCode == CorpusWorker.Hung
             ? ("hang", string.Create(CultureInfo.InvariantCulture, $"did not get on for {limits.Idle.TotalSeconds:0} s"))
             : ("crash", $"the process died with exit code 0x{process.ExitCode:X8}. {said.Split('\n')[0].Trim()}");
-        return (output, new(kind, parts[1], HalfPairs.FromJson<string>(parts[2]), what));
+        return (output, new(kind, Observation.OperationFromMarker(parts[1]), HalfPairs.FromJson<string>(parts[2]), what));
     }
 
     private static TimeSpan Later(TimeSpan time) => time > TimeSpan.Zero ? time : TimeSpan.Zero;

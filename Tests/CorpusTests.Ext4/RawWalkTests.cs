@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using CorpusTests.SelfTests;
 using DiscUtils.Ext;
+using LibraryTests.Corpus;
 using Xunit;
 
 namespace CorpusTests.Ext4;
@@ -173,6 +174,110 @@ public sealed class RawWalkTests
     }
 
     [Fact]
+    public void AttributeDisplayReservesLiteralNamesAndOrdersByScalar()
+    {
+        var trace = new OperationDiagnostics();
+        var keys = Ext4Attributes.Visible(
+        [
+            (1, [0xff]), (1, [0xfe]), (1, [0xff]),
+            (1, "� [757365722efe]"u8.ToArray()), (1, "�"u8.ToArray()),
+            (1, "😀"u8.ToArray()), (1, "\ue000"u8.ToArray()),
+            (7, "data"u8.ToArray()), (5, [1]), (11, [2]), (12, [3])
+        ], trace);
+        Assert.Equal(["user.\ue000", "user.�", "user.� [757365722efe]", "user.� [757365722efe] [757365722efe]",
+            "user.� [757365722eff]", "user.😀"], keys.Select(k => k.Display));
+        Assert.Null(keys[2].Raw);
+        Assert.Equal("757365722efe", keys[3].Raw);
+        Assert.Equal(new byte[] { 0xff }, keys[4].Suffix);
+        Assert.Equal(1, trace.Decisions["duplicateAttribute"]);
+        Assert.Equal(3, trace.Decisions["hiddenAttribute"]);
+        Assert.Equal(1, trace.Decisions["unsupportedAttribute"]);
+        Assert.Throws<InvalidDataException>(() => Ext4Attributes.Visible([(0, "user.a"u8.ToArray()), (1, [97])], null));
+    }
+
+    [Fact]
+    public void AttributeNamespacesIncludeCorrectedNonstandardNames()
+    {
+        var keys = Ext4Attributes.Visible(
+        [
+            (0, "n3"u8.ToArray()), (1, []), (2, []), (3, []), (4, [97]), (6, [97]),
+            (7, "foo"u8.ToArray()), (8, []), (10, [97])
+        ], null);
+        Assert.Equal(["gnu.a", "n3", "security.a", "system.foo", "system.posix_acl_access",
+            "system.posix_acl_default", "system.richacl", "trusted.a", "user."], keys.Select(k => k.Display));
+    }
+
+    [Theory]
+    [InlineData("01000000", "02000000")]
+    [InlineData("010000000100070002000600feffffff040005001000050020000000",
+        "0200000001000700ffffffff02000600feffffff04000500ffffffff10000500ffffffff20000000ffffffff")]
+    public void CompactAclExpandsToUserBytes(string stored, string expected)
+    {
+        var (value, error) = ExtAclProjection.Project(Convert.FromHexString(stored), includeEmptyHeader: true);
+        Assert.Null(error);
+        Assert.Equal(Convert.FromHexString(expected), value);
+    }
+
+    [Theory]
+    [InlineData("", "ENODATA")]
+    [InlineData("02000000", "EINVAL")]
+    [InlineData("0100000003000000", "EINVAL")]
+    [InlineData("0100000002000100", "EINVAL")]
+    [InlineData("010000000100", "EINVAL")]
+    public void InvalidAclDoesNotPublishPartialBytes(string stored, string expected)
+    {
+        var (value, error) = ExtAclProjection.Project(Convert.FromHexString(stored), includeEmptyHeader: true);
+        Assert.Equal(expected, error);
+        Assert.Null(value);
+    }
+
+    [Fact]
+    public void ListAndGetFailuresLeaveOtherOperationsIntact()
+    {
+        var rows = Walk(WithAttributes, new("hang", "listxattr", "/", "stalled"),
+            new("crash", "getxattr:user.first", "/dangling", "interrupted"));
+        var root = One(rows, "/");
+        Assert.NotNull(root["errors"]?["listxattr"]);
+        Assert.Null(root["xattrs"]);
+        var link = One(rows, "/dangling");
+        Assert.NotNull(link["errors"]?["getxattr:user.first"]);
+        var attributes = Assert.IsType<JsonObject>(link["xattrs"]);
+        Assert.True(attributes.ContainsKey("user.first"));
+        Assert.Null(attributes["user.first"]);
+        Assert.Equal(Digest("def"), (string?)attributes["user.second"]?["sha256"]);
+        Assert.Equal(0, (int?)attributes["trusted.empty"]?["bytes"]);
+        Assert.Equal(Digest(""), (string?)attributes["trusted.empty"]?["sha256"]);
+        Assert.Equal("../missing", (string?)link["target"]);
+        Assert.Equal(Digest("abc"), (string?)One(rows, "/alias")["xattrs"]?["user.first"]?["sha256"]);
+        Assert.Empty(Assert.IsType<JsonObject>(One(rows, "/self")["xattrs"]));
+    }
+
+    [Fact]
+    public void NoFollowAttributesAreIndependentOfReadlinkAndHints()
+    {
+        var rows = Walk(WithAttributes, new ReadEvent("hang", "readlink", "/dangling", "stalled"));
+        Assert.Empty(new Ext4Format().Gaps);
+        Assert.Equal(Digest("data"), (string?)One(rows, "/")["xattrs"]?["user.root"]?["sha256"]);
+        var link = One(rows, "/dangling");
+        Assert.NotNull(link["errors"]?["readlink"]);
+        Assert.Equal(Digest("abc"), (string?)link["xattrs"]?["user.first"]?["sha256"]);
+    }
+
+    // debugfs 1.47.2 ea_set on root and dangling (also listed as alias).
+    // Copy both checksum halves and the body from offset 124 of each inode.
+    private static void WithAttributes(byte[] bytes)
+    {
+        Convert.FromHexString(
+            "8374000020000e3a00000000000000000000000061d9316b000000000000000000000000000002ea04015800" +
+            "000000000400000000000000726f6f7400000000000000000000000000000000000000000000000000000000" +
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000064617461").CopyTo(bytes, 139520 + 124);
+        Convert.FromHexString(
+            "13ba0000200016b200000000000000000000000061d9316b000000000000000000000000000002ea05015800" +
+            "0000000003000000000000006669727374000000060154000000000003000000000000007365636f6e640000" +
+            "05045400000000000000000000000000656d7074790000000000000000000000000000006465660061626300").CopyTo(bytes, 143360 + 124);
+    }
+
+    [Fact]
     public void RetrySkipsOnlyTheInterruptedOperation()
     {
         var rows = Walk(skip: [new("hang", "readlink", "/dangling", "stalled")]);
@@ -193,6 +298,7 @@ public sealed class RawWalkTests
         var bad = One(rows, "/long");
         Assert.NotNull(bad["errors"]?[inode ? "lstat" : "readlink"]);
         Assert.Equal(!inode, bad.ContainsKey("object"));
+        Assert.Equal(!inode, bad.ContainsKey("xattrs"));
         Assert.Equal(!inode, bad.ContainsKey("ctime"));
         Assert.Equal(!inode, bad.ContainsKey("btime"));
         Assert.False(bad.ContainsKey("target"));

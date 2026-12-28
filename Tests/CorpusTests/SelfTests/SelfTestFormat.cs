@@ -10,6 +10,8 @@ namespace CorpusTests.SelfTests;
 /// <summary>A reader that gives /a, /b and /c, and does with /b what the mount option <c>do</c> says.</summary>
 internal sealed class SelfTestFormat : CorpusFormat<string>
 {
+    internal static readonly string Attribute = "getxattr:user.a b:\t\"\r\n@ read /fake\n# done\n😀" + new string('x', 240);
+
     public override string Name => "selftest";
 
     public override IReadOnlyList<Gap> Gaps => [new("atime", "whole seconds", TimeSpan.FromSeconds(1)), new("nlink", "always 0", Defect: true)];
@@ -39,6 +41,13 @@ internal sealed class SelfTestFormat : CorpusFormat<string>
             into.Content(line, () => new MemoryStream([(byte)path[1]]));
             if (path == "/b")
             {
+                if (reader is "hang-key" or "crash-key")
+                {
+                    into.Step(Attribute, line, () => Do(reader == "hang-key" ? "hang" : "overflow", line, into));
+                    into.Step("getxattr:user.other", line, () => line["sibling"] = true);
+                    continue;
+                }
+
                 into.Step("read", line, () => Do(reader, line, into));
             }
         }

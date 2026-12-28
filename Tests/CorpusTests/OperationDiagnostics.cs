@@ -32,6 +32,7 @@ internal sealed class OperationDiagnostics
     public long Omitted { get; set; }
 
     private static string Key(string operation) =>
+        operation.StartsWith(Observation.AttributePrefix, StringComparison.Ordinal) ? "getxattr" :
         operation is "mount" or "lstat" or "open" or "read" or "readdir" or "readlink" or "seek"
             or "getxattr" or "listxattr" ? operation : "other";
 

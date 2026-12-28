@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 
@@ -96,7 +97,7 @@ public sealed class Observation
 
     /// <summary>
     /// Runs one operation on the reader. An exception becomes an error of the object, and false is returned. The operation is one of those
-    /// that the guide counts: lstat for the type and the metadata, readdir, open, read, readlink.
+    /// that the guide counts: lstat for the type and the metadata, readdir, open, read, readlink, listxattr or getxattr followed by a colon and the attribute name.
     /// </summary>
     public bool Step(string operation, JsonObject line, Action action)
     {
@@ -325,11 +326,24 @@ public sealed class Observation
 
     private static string FolderOf(string path) => path[..(path.LastIndexOf('/') + 1)];
 
+    internal const string AttributePrefix = "getxattr:";
+
+    // Only the marker needs a single token. Errors, events and retry keys use the full display name.
+    private static string Marker(string operation) =>
+        operation.StartsWith(AttributePrefix, StringComparison.Ordinal)
+            ? AttributePrefix + Convert.ToHexStringLower(Encoding.UTF8.GetBytes(operation[AttributePrefix.Length..]))
+            : operation;
+
+    internal static string OperationFromMarker(string token) =>
+        token.StartsWith(AttributePrefix, StringComparison.Ordinal)
+            ? AttributePrefix + new UTF8Encoding(false, true).GetString(Convert.FromHexString(token[AttributePrefix.Length..]))
+            : token;
+
     private void Begin(string operation, string path)
     {
         Progress();
         Place = (operation, path);
-        Write($"@ {operation} {HalfPairs.ToJson(path)}");
+        Write($"@ {Marker(operation)} {HalfPairs.ToJson(path)}");
     }
 
     /// <summary>Tells the watchdog that the reader got on.</summary>

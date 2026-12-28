@@ -14,12 +14,6 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
     /// <inheritdoc />
     public override string Name => "ext4";
 
-    /// <inheritdoc />
-    public override IReadOnlyList<Gap> Gaps =>
-    [
-        new("xattrs", "extended attributes are not exposed"),
-    ];
-
     // Share a directory's prefix between siblings. Only the active chain retains component arrays.
     private sealed class DirectoryFrame(long inode, string path, byte[][] components, List<(byte[] Name, long Inode)> children)
     {
@@ -82,6 +76,7 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
                 line["size"] = metadata.Length;
             }
 
+            Ext4Attributes.Observe(fs, components, into, line);
             if (type == "file")
             {
                 into.Content(line, () => fs.OpenRawFile(components));
