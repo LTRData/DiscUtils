@@ -7,6 +7,8 @@ using System.Text.Json.Nodes;
 using DiscUtils;
 using DiscUtils.Streams;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("CorpusTests.Ext4")]
+
 namespace CorpusTests;
 
 /// <summary>A format under test, as the runner sees it.</summary>
@@ -118,6 +120,12 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
             Volume(fs, into.Volume);
         });
 
+        Walk(fs, into);
+    }
+
+    // Ext needs stored names through the entire walk, before even the first per-entry metadata call.
+    internal virtual void Walk(T fs, Observation into)
+    {
         // The reader resolves links in every path, so a link to a folder looks like the folder. Only the listing says that it is
         // none to enter.
         var links = into.Expected.Where(e => e.Type == "symlink").Select(e => e.Path).ToHashSet(StringComparer.Ordinal);
@@ -164,7 +172,7 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
         }
     }
 
-    private static bool CanEnter(string path, Observation into)
+    internal static bool CanEnter(string path, Observation into)
     {
         var why = path[(path.LastIndexOf('/') + 1)..] is "." or ".." || path.Length > 1 && path[^1] == '/' ? "the folder lists itself"
             : path.Count(c => c == '/') > MaxDepth ? $"deeper than {MaxDepth} folders"
@@ -180,11 +188,21 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
 
     private static List<string> Names(T fs, string fsPath, JsonObject line, Observation into)
     {
-        var names = new List<string>();
         var folder = Below(fsPath);
+        return ReadNames(line, into, () => fs.GetFileSystemEntries(fsPath), entry =>
+            entry.StartsWith(folder, StringComparison.Ordinal) ? entry[folder.Length..]
+            : entry == fsPath ? ""
+            : entry.TrimStart(Path.DirectorySeparatorChar));
+    }
+
+    // Include opening and disposing the enumerator in readdir. Keep any prefix on failure.
+    internal static List<TName> ReadNames<TEntry, TName>(JsonObject line, Observation into,
+        Func<IEnumerable<TEntry>> entries, Func<TEntry, TName> name)
+    {
+        var names = new List<TName>();
         var listed = into.Step("readdir", line, () =>
         {
-            foreach (var entry in fs.GetFileSystemEntries(fsPath))
+            foreach (var entry in entries())
             {
                 into.Progress();
                 if (names.Count > into.Limit)
@@ -193,11 +211,7 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
                     break;
                 }
 
-                // The reader puts the folder before the name.
-                var name = entry.StartsWith(folder, StringComparison.Ordinal) ? entry[folder.Length..]
-                    : entry == fsPath ? ""
-                    : entry.TrimStart(Path.DirectorySeparatorChar);
-                names.Add(name);
+                names.Add(name(entry));
             }
         });
         if (!listed && names.Count > 0)
@@ -215,18 +229,7 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
         string type;
         if (fs is IUnixFileSystem unix)
         {
-            var info = unix.GetUnixFileInfo(fsPath);
-            type = NameOf(info.FileType);
-            line["type"] = type;
-            line["mode_octal"] = "0" + Convert.ToString(((int)info.FileType << 12) | ((int)info.Permissions & 0xfff), 8);
-            line["owner"] = new JsonObject { ["uid"] = (uint)info.UserId, ["gid"] = (uint)info.GroupId };
-            line["nlink"] = info.LinkCount;
-            line["object"] = info.Inode;
-            if (type is "blockdev" or "chardev")
-            {
-                var (major, minor) = Device(info.DeviceId);
-                line[Name + ":rdev"] = new JsonArray(major, minor);
-            }
+            type = DescribeUnix(unix.GetUnixFileInfo(fsPath), line);
         }
         else
         {
@@ -243,6 +246,23 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
         }
 
         Entry(fs, fsPath, type, line);
+    }
+
+    internal string DescribeUnix(UnixFileSystemInfo info, JsonObject line)
+    {
+        var type = NameOf(info.FileType);
+        line["type"] = type;
+        line["mode_octal"] = "0" + Convert.ToString(((int)info.FileType << 12) | ((int)info.Permissions & 0xfff), 8);
+        line["owner"] = new JsonObject { ["uid"] = (uint)info.UserId, ["gid"] = (uint)info.GroupId };
+        line["nlink"] = info.LinkCount;
+        line["object"] = info.Inode;
+        if (type is "blockdev" or "chardev")
+        {
+            var (major, minor) = Device(info.DeviceId);
+            line[Name + ":rdev"] = new JsonArray(major, minor);
+        }
+
+        return type;
     }
 
     private static string NameOf(UnixFileType type) => type switch

@@ -2,6 +2,7 @@
   <Import Project="..\CorpusTests\CorpusTests.Format.props" />
 
   <ItemGroup>
+    <EmbeddedResource Include="raw.img.gz" LogicalName="raw.img.gz" />
     <ProjectReference Include="..\..\Library\DiscUtils.Ext\DiscUtils.Ext.csproj" />
   </ItemGroup>
 </Project>
