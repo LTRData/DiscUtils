@@ -47,6 +47,8 @@ internal sealed class LogEntry
 
     public ulong FlushedFileOffset => _header.FlushedFileOffset;
 
+    public uint EntryLength => _header.EntryLength;
+
     public bool IsEmpty => _descriptors.Count == 0;
 
     public ulong LastFileOffset => _header.LastFileOffset;
@@ -85,6 +87,7 @@ internal sealed class LogEntry
 
     public static bool TryRead(Stream logStream, out LogEntry entry)
     {
+        var logLength = logStream.Length;
         var position = logStream.Position;
 
         var bytesToRead = LogEntryHeader.ByteCount;
@@ -98,13 +101,32 @@ internal sealed class LogEntry
         var header = new LogEntryHeader();
         header.ReadFrom(headerBuffer);
 
-        if (!header.IsValid)
+        if (!header.IsValid
+            || header.SequenceNumber == 0
+            || header.Reserved != 0
+            || header.EntryLength < LogSectorSize
+            || header.EntryLength % LogSectorSize != 0
+            || header.EntryLength > logLength
+            || header.Tail % LogSectorSize != 0
+            || header.Tail >= logLength
+            || header.FlushedFileOffset % (ulong)Sizes.OneMiB != 0
+            || header.FlushedFileOffset > (ulong)long.MaxValue
+            || header.LastFileOffset % (ulong)Sizes.OneMiB != 0
+            || header.LastFileOffset > (ulong)long.MaxValue)
         {
             entry = null;
             return false;
         }
 
-        var entryLength = checked((int)header.EntryLength);
+        var descriptorEnd = 64L + (long)header.DescriptorCount * 32L;
+        var dataPosLong = MathUtilities.RoundUp(descriptorEnd, LogSectorSize);
+        if (dataPosLong > header.EntryLength)
+        {
+            entry = null;
+            return false;
+        }
+
+        var entryLength = (int)header.EntryLength;
         var logEntryBuffer = new byte[entryLength];
 
         headerBuffer.CopyTo(logEntryBuffer);
@@ -124,7 +146,7 @@ internal sealed class LogEntry
             return false;
         }
 
-        var dataPos = MathUtilities.RoundUp((int)header.DescriptorCount * 32 + 64, LogSectorSize);
+        var dataPos = (int)dataPosLong;
 
         var descriptors = new List<Descriptor>();
         for (var i = 0; i < header.DescriptorCount; ++i)
@@ -139,6 +161,12 @@ internal sealed class LogEntry
                     descriptor = new ZeroDescriptor();
                     break;
                 case Descriptor.DataDescriptorSignature:
+                    if ((ulong)dataPos + LogSectorSize > (ulong)entryLength)
+                    {
+                        entry = null;
+                        return false;
+                    }
+
                     descriptor = new DataDescriptor(logEntryBuffer, dataPos);
                     dataPos += LogSectorSize;
                     break;
@@ -155,6 +183,12 @@ internal sealed class LogEntry
             }
 
             descriptors.Add(descriptor);
+        }
+
+        if (dataPos != entryLength)
+        {
+            entry = null;
+            return false;
         }
 
         entry = new LogEntry(position, header, descriptors);
@@ -205,7 +239,11 @@ internal sealed class LogEntry
 
         public override bool IsValid(ulong sequenceNumber)
         {
-            return SequenceNumber == sequenceNumber;
+            return SequenceNumber == sequenceNumber
+                   && FileOffset % LogSectorSize == 0
+                   && ZeroLength % LogSectorSize == 0
+                   && FileOffset <= (ulong)long.MaxValue
+                   && ZeroLength <= (ulong)long.MaxValue - FileOffset;
         }
 
         public override void WriteData(Stream target)
@@ -272,6 +310,8 @@ internal sealed class LogEntry
         public override bool IsValid(ulong sequenceNumber)
         {
             return SequenceNumber == sequenceNumber
+                   && FileOffset % LogSectorSize == 0
+                   && FileOffset <= (ulong)long.MaxValue - LogSectorSize
                    && _offset + LogSectorSize <= _data.Length
                    &&
                    EndianUtilities.ToUInt32LittleEndian(_data, _offset + LogSectorSize - 4) ==

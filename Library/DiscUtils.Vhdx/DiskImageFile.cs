@@ -1375,51 +1375,99 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private LogSequence FindActiveLogSequence()
     {
-        using var logStream =
-                new CircularStream(new SubStream(_fileStream, (long)_header.LogOffset, _header.LogLength),
-                    Ownership.Dispose);
-        var candidateActiveSequence = new LogSequence();
-        LogEntry logEntry = null;
-
-        long oldTail;
-        long currentTail = 0;
-
-        do
+        if (_header.LogGuid == Guid.Empty
+            || _header.LogLength == 0
+            || _header.LogLength % Sizes.OneMiB != 0
+            || _header.LogOffset < (ulong)Sizes.OneMiB
+            || _header.LogOffset % (ulong)Sizes.OneMiB != 0
+            || _header.LogOffset > (ulong)_fileStream.Length
+            || _header.LogLength > (ulong)_fileStream.Length - _header.LogOffset)
         {
-            oldTail = currentTail;
+            return new LogSequence();
+        }
 
-            logStream.Position = currentTail;
-            var currentSequence = new LogSequence();
+        using var logStream =
+            new CircularStream(new SubStream(_fileStream, (long)_header.LogOffset, _header.LogLength),
+                Ownership.Dispose);
 
-            while (LogEntry.TryRead(logStream, out logEntry)
-                   && logEntry.LogGuid == _header.LogGuid
-                   && (currentSequence.Count == 0
-                       || logEntry.SequenceNumber == currentSequence.Head.SequenceNumber + 1))
+        var logLength = logStream.Length;
+        var validEntries = new Dictionary<long, LogEntry>();
+
+        for (long offset = 0; offset < logLength;)
+        {
+            logStream.Position = offset;
+            if (LogEntry.TryRead(logStream, out var logEntry))
             {
-                currentSequence.Add(logEntry);
-                logEntry = null;
-            }
+                if (logEntry.LogGuid == _header.LogGuid)
+                {
+                    validEntries[offset] = logEntry;
+                }
 
-            if (currentSequence.Count > 0
-                && currentSequence.Contains(currentSequence.Head.Tail)
-                && currentSequence.HigherSequenceThan(candidateActiveSequence))
-            {
-                candidateActiveSequence = currentSequence;
-            }
-
-            if (currentSequence.Count == 0)
-            {
-                currentTail += LogEntry.LogSectorSize;
+                offset += logEntry.EntryLength;
             }
             else
             {
-                currentTail = currentSequence.Head.Position + LogEntry.LogSectorSize;
+                offset += LogEntry.LogSectorSize;
+            }
+        }
+
+        var candidateActiveSequence = new LogSequence();
+
+        foreach (var headCandidate in validEntries.Values)
+        {
+            if (candidateActiveSequence.Count > 0
+                && headCandidate.SequenceNumber <= candidateActiveSequence.Head.SequenceNumber)
+            {
+                continue;
             }
 
-            currentTail %= logStream.Length;
-        } while (currentTail > oldTail);
+            if (TryBuildSequenceToHead(validEntries, headCandidate, logLength, out var sequence))
+            {
+                candidateActiveSequence = sequence;
+            }
+        }
 
         return candidateActiveSequence;
+    }
+
+    private static bool TryBuildSequenceToHead(
+        Dictionary<long, LogEntry> validEntries,
+        LogEntry headCandidate,
+        long logLength,
+        out LogSequence sequence)
+    {
+        sequence = new LogSequence();
+        long pos = headCandidate.Tail;
+        long totalBytes = 0;
+
+        while (validEntries.TryGetValue(pos, out var current))
+        {
+            if (sequence.Count > 0)
+            {
+                var prevSeq = sequence.Head.SequenceNumber;
+                if (prevSeq == ulong.MaxValue || current.SequenceNumber != prevSeq + 1)
+                {
+                    return false;
+                }
+            }
+
+            totalBytes += current.EntryLength;
+            if (totalBytes > logLength)
+            {
+                return false;
+            }
+
+            sequence.Add(current);
+
+            if (current.Position == headCandidate.Position)
+            {
+                return true;
+            }
+
+            pos = (current.Position + current.EntryLength) % logLength;
+        }
+
+        return false;
     }
 
     private void ReadRegionTable()
