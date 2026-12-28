@@ -80,6 +80,47 @@ public sealed class ObservationTests : IDisposable
         Assert.Equal("2001-02-03T04:05:06.123456700Z", Observation.Time(new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc).AddTicks(1234567)));
     }
 
+    [Theory]
+    [InlineData("1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999999900Z")]
+    [InlineData("1969-12-31T23:59:59.1000000000Z", "1970-01-01T00:00:00.000000000Z")]
+    [InlineData("2026-12-13T15:20:35.1073741823Z", "2026-12-13T15:20:36.073741800Z")]
+    [InlineData("2000-02-28T23:59:58.2123456789Z", "2000-02-29T00:00:00.123456700Z")]
+    [InlineData("9999-12-31T23:59:59.1000000000Z", null)]
+    [InlineData("2001-02-29T23:59:59.1000000000Z", null)]
+    [InlineData("2001-02-28T23:59:59.0123456789Z", null)]
+    [InlineData("@-99999999999.1073741823", null)]
+    public void TenDigitsRepresentAnAdditiveNanosecondCount(string value, string? normalized)
+    {
+        var line = new JsonObject { ["path"] = "/a", ["btime"] = value };
+        var (_, listing, _, _) = Judge.Prepare(new SelfTestFormat(), [],
+            TemporarySet.Json("{'cases':[]}"), [TemporarySet.Json(TemporarySet.Volume), line]);
+        Assert.Equal(normalized ?? value, (string?)listing[1]["btime"]);
+    }
+
+    [Fact]
+    public void ReaderAndReferenceUseTheSameNanosecondCarry()
+    {
+        var fixture = _made.Add("carry", "{'open':'ok','cases':[]}",
+            [TemporarySet.Volume, "{'path':'/a','ctime':'1970-01-01T00:00:00.000000000Z'}"]);
+        var row = TemporarySet.Json("{'path':'/a','ctime':'1969-12-31T23:59:59.1000000001Z'}");
+        var answer = new Answer(true, null, [TemporarySet.Json(TemporarySet.Volume), row], [], true, 1);
+        Assert.Equal(Verdict.Right, Assert.Single(Judge.Of(new SelfTestFormat(), fixture, answer).Cases).Verdict);
+    }
+
+    [Fact]
+    public void CarryPrecedesPrecisionInCorrectionsAndLenientLines()
+    {
+        var expect = TemporarySet.Json("""
+            {'right':[{'path':'/a','field':'atime','value':'2001-01-01T00:00:00.1073741823Z'}],
+             'cases':[{'id':'A','paths':['/a'],'lenient':[{'path':'/a','line':{'mtime':'2001-01-01T00:00:00.1073741823Z'}}]}]}
+            """);
+        var (prepared, _, _, _) = Judge.Prepare(new SelfTestFormat(),
+            [new("atime", "seconds", TimeSpan.FromSeconds(1)), new("mtime", "milliseconds", TimeSpan.FromMilliseconds(1))],
+            expect, [TemporarySet.Json(TemporarySet.Volume)]);
+        Assert.Equal("2001-01-01T00:00:01.000000000Z", (string?)prepared["right"]![0]!["value"]);
+        Assert.Equal("2001-01-01T00:00:01.073000000Z", (string?)prepared["cases"]![0]!["lenient"]![0]!["line"]!["mtime"]);
+    }
+
     private JsonObject Hash(Stream stream, string content, long? size = null, string right = "")
     {
         var fixture = _made.Add("a", $"{{'open':'ok','cases':[],'right':[{right}]}}",

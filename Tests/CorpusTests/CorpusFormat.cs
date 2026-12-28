@@ -253,7 +253,8 @@ public abstract class FileSystemFormat<T> : CorpusFormat<T>
         var type = NameOf(info.FileType);
         line["type"] = type;
         line["mode_octal"] = "0" + Convert.ToString(((int)info.FileType << 12) | ((int)info.Permissions & 0xfff), 8);
-        line["owner"] = new JsonObject { ["uid"] = (uint)info.UserId, ["gid"] = (uint)info.GroupId };
+        // UnixFileSystemInfo carries the unsigned ID bit patterns in signed integers.
+        line["owner"] = new JsonObject { ["uid"] = unchecked((uint)info.UserId), ["gid"] = unchecked((uint)info.GroupId) };
         line["nlink"] = info.LinkCount;
         line["object"] = info.Inode;
         if (type is "blockdev" or "chardev")

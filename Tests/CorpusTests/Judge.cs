@@ -339,14 +339,45 @@ internal static partial class Judge
     /// <summary>A time without the digits that the reader cannot give. A DateTime holds seven.</summary>
     private static JsonNode? Cut(IReadOnlyList<Gap> gaps, string field, JsonNode? time)
     {
-        if (time is null || WholeTime().Match(Guide.Str(time)) is not { Success: true } match)
+        if (time is null)
         {
-            return time;
+            return null;
+        }
+
+        var text = Guide.Str(time);
+        var match = WholeTime().Match(text);
+        string seconds;
+        long ticks;
+        if (match.Success)
+        {
+            seconds = match.Groups[1].Value;
+            ticks = long.Parse(match.Groups[2].Value[..7], CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            // View schema 3 allows a driver to report an unnormalized nanosecond count.
+            // Ten digits add whole seconds before the reader's precision is applied.
+            const string pattern = "yyyy-MM-dd'T'HH:mm:ss";
+            if (text.Length != 31 || text[19] != '.' || text[30] != 'Z'
+                || !long.TryParse(text.AsSpan(20, 10), NumberStyles.None, CultureInfo.InvariantCulture, out var nanos)
+                || nanos < 1_000_000_000
+                || !DateTime.TryParseExact(text.AsSpan(0, 19), pattern, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+            {
+                return time;
+            }
+
+            var carry = (nanos / 1_000_000_000) * TimeSpan.TicksPerSecond;
+            if (date.Ticks > DateTime.MaxValue.Ticks - carry)
+            {
+                return time;
+            }
+
+            seconds = date.AddTicks(carry).ToString(pattern, CultureInfo.InvariantCulture);
+            ticks = (nanos % 1_000_000_000) / 100;
         }
 
         var precision = gaps.FirstOrDefault(gap => gap.Field == field)?.Precision ?? TimeSpan.FromTicks(1);
-        var ticks = long.Parse(match.Groups[2].Value[..7], CultureInfo.InvariantCulture);
-        return string.Create(CultureInfo.InvariantCulture, $"{match.Groups[1].Value}.{ticks - ticks % precision.Ticks:D7}00Z");
+        return string.Create(CultureInfo.InvariantCulture, $"{seconds}.{ticks - ticks % precision.Ticks:D7}00Z");
     }
 
     [GeneratedRegex(@"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{9})Z$")]

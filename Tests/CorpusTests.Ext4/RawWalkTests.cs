@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -19,6 +20,74 @@ namespace CorpusTests.Ext4;
 /// </summary>
 public sealed class RawWalkTests
 {
+    [Fact]
+    public void NoFollowMetadataPreservesUnsignedOwnersAndDistinguishesBirthFromChange()
+    {
+        var rows = Walk(bytes =>
+        {
+            // Reproduce debugfs 1.47.2 set_inode_field edits and the resulting checksums.
+            var link = bytes.AsSpan(35 * 4096, 256); // Inode 17, also listed as alias.
+            BinaryPrimitives.WriteUInt16LittleEndian(link[2..], 0xffff);
+            BinaryPrimitives.WriteUInt16LittleEndian(link[24..], 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(link[120..], 0xffff);
+            BinaryPrimitives.WriteUInt16LittleEndian(link[122..], 0x8000);
+            BinaryPrimitives.WriteInt32LittleEndian(link[8..], -1);
+            BinaryPrimitives.WriteInt32LittleEndian(link[12..], 2);
+            BinaryPrimitives.WriteInt32LittleEndian(link[16..], 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(link[132..], 0xfffffffc); // 1,073,741,823 ns
+            BinaryPrimitives.WriteUInt32LittleEndian(link[136..], (101 << 2) | 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(link[140..], 99 << 2);
+            link[144..152].Clear();
+            BinaryPrimitives.WriteUInt16LittleEndian(link[124..], 0xc340);
+            BinaryPrimitives.WriteUInt16LittleEndian(link[130..], 0x111e);
+
+            var directory = bytes.AsSpan((35 * 4096) + 256, 256);
+            // Undeclared birth bytes remain in inode 18, outside i_extra_isize.
+            BinaryPrimitives.WriteUInt16LittleEndian(directory[128..], 0);
+            BinaryPrimitives.WriteUInt16LittleEndian(directory[124..], 0x9cf0);
+        });
+
+        foreach (var link in new[] { One(rows, "/dangling"), One(rows, "/alias") })
+        {
+            Assert.Equal(uint.MaxValue, (uint)link["owner"]!["uid"]!);
+            Assert.Equal(0x80000001u, (uint)link["owner"]!["gid"]!);
+            Assert.Equal("1969-12-31T23:59:59.000000000Z", (string?)link["atime"]);
+            Assert.Equal("2106-02-07T06:28:17.000000100Z", (string?)link["mtime"]);
+            Assert.Equal("1970-01-01T00:00:03.073741800Z", (string?)link["ctime"]);
+            Assert.Equal("1970-01-01T00:00:00.000000000Z", (string?)link["btime"]);
+        }
+
+        var dir = One(rows, "/dir");
+        Assert.NotNull(dir["ctime"]);
+        Assert.True(dir.ContainsKey("btime"));
+        Assert.Null(dir["btime"]);
+        Assert.NotNull(One(rows, "/")["ctime"]);
+        Assert.NotNull(One(rows, "/dir/child")["btime"]);
+    }
+
+    [Theory]
+    [InlineData("mtime")]
+    [InlineData("atime")]
+    [InlineData("ctime")]
+    [InlineData("btime")]
+    public void JudgeComparesEveryTimestampAtTickPrecision(string field)
+    {
+        using var made = new TemporarySet();
+        var fixture = made.Add("ticks", "{'open':'ok','cases':[]}",
+            [TemporarySet.Volume, $"{{'path':'/a','{field}':'1970-01-01T00:00:00.000000199Z'}}"]);
+        var format = new Ext4Format();
+        Verdict Compare(string? value)
+        {
+            var row = new JsonObject { ["path"] = "/a", [field] = value };
+            var answer = new Answer(true, null, [TemporarySet.Json(TemporarySet.Volume), row], [], true, 1);
+            return Assert.Single(Judge.Of(format, fixture, answer).Cases).Verdict;
+        }
+
+        Assert.Equal(Verdict.Right, Compare("1970-01-01T00:00:00.000000100Z"));
+        Assert.Equal(Verdict.Wrong, Compare("1970-01-01T00:00:00.000000200Z"));
+        Assert.Equal(Verdict.Wrong, Compare(null));
+    }
+
     [Fact]
     public void NamesStayDistinctEvenWithIdenticalDisplayPaths()
     {
@@ -124,6 +193,8 @@ public sealed class RawWalkTests
         var bad = One(rows, "/long");
         Assert.NotNull(bad["errors"]?[inode ? "lstat" : "readlink"]);
         Assert.Equal(!inode, bad.ContainsKey("object"));
+        Assert.Equal(!inode, bad.ContainsKey("ctime"));
+        Assert.Equal(!inode, bad.ContainsKey("btime"));
         Assert.False(bad.ContainsKey("target"));
         Assert.Equal("self", (string?)One(rows, "/self")["target"]);
     }

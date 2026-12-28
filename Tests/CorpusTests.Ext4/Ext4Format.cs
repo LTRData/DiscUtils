@@ -17,10 +17,6 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
     /// <inheritdoc />
     public override IReadOnlyList<Gap> Gaps =>
     [
-        new("mtime", "the reader takes the 32-bit seconds alone", TimeSpan.FromSeconds(1), Defect: true),
-        new("atime", "the reader takes the 32-bit seconds alone", TimeSpan.FromSeconds(1), Defect: true),
-        new("btime", "the reader gives the inode's change time as the creation time", Defect: true),
-        new("ctime", "no API returns the change time"),
         new("xattrs", "extended attributes are not exposed"),
     ];
 
@@ -78,7 +74,9 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
             var type = DescribeUnix(metadata.UnixInfo, line);
             line["mtime"] = Observation.Time(metadata.LastWriteTimeUtc);
             line["atime"] = Observation.Time(metadata.LastAccessTimeUtc);
-            line["btime"] = Observation.Time(metadata.CreationTimeUtc);
+            line["ctime"] = Observation.Time(metadata.ChangeTimeUtc);
+            // CreationTimeUtc falls back to change time. Keep an unavailable birth explicit.
+            line["btime"] = metadata.BirthTimeUtc is { } birth ? Observation.Time(birth) : null;
             if (type is "file" or "symlink")
             {
                 line["size"] = metadata.Length;
