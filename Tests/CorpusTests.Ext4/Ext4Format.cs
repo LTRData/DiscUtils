@@ -79,7 +79,7 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
             Ext4Attributes.Observe(fs, components, into, line);
             if (type == "file")
             {
-                into.Content(line, () => fs.OpenRawFile(components));
+                into.Content(line, () => fs.OpenRawFile(components), Ext4Sparse.Holes);
             }
             else if (type == "symlink")
             {

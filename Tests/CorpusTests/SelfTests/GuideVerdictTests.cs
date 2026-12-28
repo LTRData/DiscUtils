@@ -279,7 +279,23 @@ public class GuideVerdictTests
         const string mine = "{'path':'/a','content':{'sha256':'aa','by_holes':[{'holes':[[0,1]],'sha256':'aa'},{'holes':[[1,1]],'sha256':'cc'}]}}";
         Right(block, [Volume, listed], [Volume, mine]);
         Right(Block("ok", Case()), [Volume, listed], [Volume, mine]);
+        var observed = mine.Replace("'by_holes'", "'holes':[[0,1]],'by_holes'");
+        Wrong(block, [Volume, listed], [Volume, observed], "/a content");
+        Right(block, [Volume, listed], [Volume, mine.Replace("'by_holes'", "'holes':[[1,1]],'by_holes'")]);
         Wrong(block, [Volume, listed], [Volume, "{'path':'/a','content':{'sha256':'aa'}}"], "/a content");
+    }
+
+    [Fact]
+    public void ObservedHolesDistinguishEqualHashesUnlessAllowed()
+    {
+        var sparse = With(A, "content", "{'sha256':'aa','holes':[[0,3]]}");
+        string[] mine = [Volume, Root, sparse, B];
+        Wrong(Block("ok", Case()), Plain, mine, "/a content");
+        Right(Block("ok", Case(), "'not_compared':['content']"), Plain, mine);
+        Right(Block("ok", Case()), [Volume, Root, With(A, "content", "null"), B], mine);
+        var block = Block("refuses", Case("refuses", more: "'lenient':[{'path':'/a','field':'content','value':{'sha256':'aa','holes':[[0,3]]}}]"), "'linux':'ok'");
+        Right(block, Plain, mine);
+        Assert.NotEmpty(Check(block, Plain, mine, strict: true).Wrong);
     }
 
     [Fact]

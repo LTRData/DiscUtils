@@ -150,6 +150,10 @@ public partial class ExtentTreeTest
         Assert.Empty(raw.Visited);
         Assert.Equal(expected, file.Extents);
         Assert.Equal(expected, exact.Extents);
+        Assert.Equal(new StreamExtent[] { new(Data * Block, Block), new(28 * Block, Block), new(24 * Block, 3) },
+            fs.PathToExtents("tree"));
+        Assert.Equal(new long[] { Data, 28, 24 }, fs.PathToClusters("tree").Select(range => range.Offset));
+        Assert.Equal(3, fs.GetAllocatedClustersCount("tree"));
         Assert.Equal(new StreamExtent(0, 1), Assert.Single(file.GetExtentsInRange(-1, 2)));
         Assert.Empty(file.GetExtentsInRange(Block, 2 * Block));
         Assert.Equal(new StreamExtent[] { new(Block - 1, 1), new(3 * Block, 1) },

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Threading.Tasks;
 using CorpusTests.SelfTests;
 using DiscUtils.Ext;
 using LibraryTests.Corpus;
@@ -21,6 +22,62 @@ namespace CorpusTests.Ext4;
 /// </summary>
 public sealed class RawWalkTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SparseObservationCombinesGapsAndUnwrittenData(bool readFirst)
+    {
+        const int block = 4096;
+        const string path = "/dir/child";
+        var bytes = Image();
+        // Inode 19 after debugfs 1.47.2 fallocate /dir/child 2 3 and set_inode_field /dir/child size 8193.
+        var inode = bytes.AsSpan((35 * block) + 512, 256);
+        BinaryPrimitives.WriteUInt32LittleEndian(inode[4..], 8193);
+        inode[28] = 24;
+        inode[42] = 2;
+        inode[64] = 2;
+        BinaryPrimitives.WriteUInt16LittleEndian(inode[68..], 0x8002);
+        inode[72] = 23;
+        BinaryPrimitives.WriteUInt16LittleEndian(inode[124..], 0x541c);
+        BinaryPrimitives.WriteUInt16LittleEndian(inode[130..], 0xf126);
+
+        // Initialized zero data, a gap, then unwritten blocks with nonzero backing bytes.
+        bytes.AsSpan(12 * block, block).Clear();
+        bytes.AsSpan(23 * block, 2 * block).Fill(0xab);
+
+        using var disk = new MemoryStream(bytes, writable: false);
+        using var fs = new ExtFileSystem(disk);
+        using (var stream = fs.OpenRawFile(["dir"u8.ToArray(), "child"u8.ToArray()]))
+        {
+            var buffer = new byte[8193];
+            if (readFirst)
+            {
+                stream.ReadExactly(buffer);
+                Assert.Equal(new byte[8193], buffer);
+            }
+
+            stream.Position = 37;
+            var data = Assert.Single(stream.Extents);
+            Assert.Equal((0L, (long)block), (data.Start, data.Length));
+            Assert.Equal(1, Assert.Single(stream.GetExtentsInRange(block - 1, 3)).Length);
+            Assert.Empty(stream.GetExtentsInRange(block, block + 1));
+            Assert.Equal(37, stream.Position);
+
+            stream.Position = 0;
+            Array.Fill(buffer, (byte)1);
+            await stream.ReadExactlyAsync(buffer);
+            Assert.Equal(new byte[8193], buffer);
+        }
+
+        var rows = WalkImage(fs, []);
+
+        var child = One(rows, path);
+        Assert.Equal("[[4096,4097]]", child["content"]?["holes"]?.ToJsonString());
+        Assert.Equal(Digest(new string('\0', 8193)), Hash(child));
+        Assert.Equal("[]", One(rows, @"/back\slash")["content"]?["holes"]?.ToJsonString());
+        Assert.Null(One(rows, "/dangling")["content"]);
+    }
+
     [Fact]
     public void NoFollowMetadataPreservesUnsignedOwnersAndDistinguishesBirthFromChange()
     {
@@ -311,18 +368,29 @@ public sealed class RawWalkTests
 
     private static JsonObject One(IEnumerable<JsonObject> rows, string path) => Assert.Single(rows, r => Judge.PathOf(r) == path);
 
-    private static JsonObject[] Walk(Action<byte[]>? damage = null, params ReadEvent[] skip)
+    private static byte[] Image()
     {
-        using var made = new TemporarySet();
-        // An incorrect hint must never prevent actual descent.
-        var fixture = made.Add("raw", "{'open':'ok','cases':[]}", [TemporarySet.Volume, "{'path':'/dir','type':'symlink'}"]);
         using var compressed = typeof(RawWalkTests).Assembly.GetManifestResourceStream("raw.img.gz") ?? throw new InvalidDataException();
         using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
         var bytes = new byte[4 << 20];
         gzip.ReadExactly(bytes);
+        return bytes;
+    }
+
+    private static JsonObject[] Walk(Action<byte[]>? damage = null, params ReadEvent[] skip)
+    {
+        var bytes = Image();
         damage?.Invoke(bytes);
         using var disk = new MemoryStream(bytes, writable: false);
         using var fs = new ExtFileSystem(disk);
+        return WalkImage(fs, skip);
+    }
+
+    private static JsonObject[] WalkImage(ExtFileSystem fs, ReadEvent[] skip)
+    {
+        using var made = new TemporarySet();
+        // An incorrect hint must never prevent actual descent.
+        var fixture = made.Add("raw", "{'open':'ok','cases':[]}", [TemporarySet.Volume, "{'path':'/dir','type':'symlink'}"]);
         using var output = new StringWriter();
         var format = new Ext4Format();
         var into = new Observation(format, fixture, skip, output);

@@ -97,7 +97,7 @@ public sealed class Observation
 
     /// <summary>
     /// Runs one operation on the reader. An exception becomes an error of the object, and false is returned. The operation is one of those
-    /// that the guide counts: lstat for the type and the metadata, readdir, open, read, readlink, listxattr or getxattr followed by a colon and the attribute name.
+    /// that the guide counts: lstat for the type and the metadata, readdir, open, seek, read, readlink, listxattr or getxattr followed by a colon and the attribute name.
     /// </summary>
     public bool Step(string operation, JsonObject line, Action action)
     {
@@ -183,15 +183,36 @@ public sealed class Observation
     /// Reads the object and sets its content: the SHA-256 of what is outside the holes that the listing has for it. The holes may be
     /// enormous, so of them only samples are read, which have to be zero.
     /// </summary>
-    public void Content(JsonObject line, Func<Stream> open)
+    public void Content(JsonObject line, Func<Stream> open) => Content(line, open, null);
+
+    /// <summary>Observe holes independently. Only the reference masks determine which bytes to hash.</summary>
+    internal void Content<T>(JsonObject line, Func<T> open, Func<Observation, T, long, JsonArray>? observeHoles) where T : Stream
     {
-        Stream? stream = null;
-        if (Step("open", line, () => stream = open()))
+        T? stream = null;
+        if (!Step("open", line, () => stream = open()) || stream is null)
         {
-            using (stream)
+            return;
+        }
+
+        using (stream)
+        {
+            JsonArray? holes = null;
+            if (observeHoles is not null)
             {
-                Step("read", line, () => line["content"] = Hash(line, stream!));
+                Step("seek", line, () => holes = observeHoles(this, stream, (long)line["size"]!));
             }
+
+            Step("read", line, () =>
+            {
+                var content = Hash(line, stream);
+                if (holes is not null)
+                {
+                    content["holes"] = holes;
+                    Diagnostics?.Count("holesPublished");
+                }
+
+                line["content"] = content;
+            });
         }
     }
 
