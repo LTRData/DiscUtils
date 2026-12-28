@@ -297,16 +297,27 @@ public sealed class SnapshotStream : SparseStream
 
             // If the read is within the base stream's range, then touch it first to get the
             // (potentially) stale data.
+            var baseToRead = 0;
             if (_position < _baseStream.Length)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
+                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
+                while (baseToRead < maxBaseToRead)
                 {
-                    totalBaseRead += _baseStream.Read(buffer, offset + totalBaseRead, baseToRead - totalBaseRead);
+                    var read = _baseStream.Read(buffer, offset + baseToRead, maxBaseToRead - baseToRead);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    baseToRead += read;
                 }
+            }
+
+            if (baseToRead < toRead)
+            {
+                Array.Clear(buffer, offset + baseToRead, toRead - baseToRead);
             }
 
             // Now overlay any data from the overlay stream (if any)
@@ -359,16 +370,27 @@ public sealed class SnapshotStream : SparseStream
 
             // If the read is within the base stream's range, then touch it first to get the
             // (potentially) stale data.
+            var baseToRead = 0;
             if (_position < _baseStream.Length)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
+                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
+                while (baseToRead < maxBaseToRead)
                 {
-                    totalBaseRead += await _baseStream.ReadAsync(buffer[totalBaseRead..baseToRead], cancellationToken).ConfigureAwait(false);
+                    var read = await _baseStream.ReadAsync(buffer[baseToRead..maxBaseToRead], cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    baseToRead += read;
                 }
+            }
+
+            if (baseToRead < toRead)
+            {
+                buffer.Span.Slice(baseToRead, toRead - baseToRead).Clear();
             }
 
             // Now overlay any data from the overlay stream (if any)
@@ -420,16 +442,27 @@ public sealed class SnapshotStream : SparseStream
 
             // If the read is within the base stream's range, then touch it first to get the
             // (potentially) stale data.
+            var baseToRead = 0;
             if (_position < _baseStream.Length)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
+                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
+                while (baseToRead < maxBaseToRead)
                 {
-                    totalBaseRead += _baseStream.Read(buffer[totalBaseRead..baseToRead]);
+                    var read = _baseStream.Read(buffer[baseToRead..maxBaseToRead]);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    baseToRead += read;
                 }
+            }
+
+            if (baseToRead < toRead)
+            {
+                buffer.Slice(baseToRead, toRead - baseToRead).Clear();
             }
 
             // Now overlay any data from the overlay stream (if any)

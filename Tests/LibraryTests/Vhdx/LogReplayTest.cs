@@ -21,8 +21,11 @@
 //
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
 using DiscUtils.Vhdx;
@@ -276,6 +279,493 @@ public class LogReplayTest
         Assert.Throws<IOException>(() => new DiskImageFile(ms, Ownership.None));
     }
 
+    [Fact]
+    public void ReplayLogWritableRecoveryOrderingAndDurableFlushDispatch()
+    {
+        var rawFixture = CreateDirtyExpandableDynamicVhdxBytes(out var activeLogGuid, out var originalFileWriteGuid);
+
+        // 1. Direct SparseStream: verify exact MS-VHDX 2.2.2 / 2.3.3 ordering and Flush(true) vs Flush().
+        using (var recorded = new InstrumentedRecoverySparseStream(rawFixture))
+        {
+            using (var diskImage = new DiskImageFile(recorded, Ownership.None))
+            {
+                Assert.Equal(Guid.Empty, diskImage.Information.FirstHeader.LogGuid);
+                Assert.Equal(Guid.Empty, diskImage.Information.SecondHeader.LogGuid);
+
+                Assert.Equal(0, recorded.OrdinaryFlushCount);
+                Assert.Equal(5, recorded.DurableFlushCount);
+
+                // Expected recovery sequence during Initialize():
+                // [0] Header write (new FileWriteGuid, active LogGuid preserved)
+                // [1] Flush(true)
+                // [2] Alternate header write (new FileWriteGuid, active LogGuid preserved)
+                // [3] Flush(true)
+                // [4..n-6] Replay writes + SetLength
+                // [b3] Flush(true)
+                // [b3+1] Header write (same new FileWriteGuid, LogGuid == Empty)
+                // [b3+2] Flush(true)
+                // [b3+3] Alternate header write (same new FileWriteGuid, LogGuid == Empty)
+                // [b3+4] Flush(true)
+                var events = recorded.Events;
+                Assert.True(events.Count >= 10);
+
+                Assert.Equal(RecordedOpKind.HeaderWrite, events[0].Kind);
+                Assert.NotEqual(originalFileWriteGuid, events[0].HeaderFileWriteGuid);
+                Assert.NotEqual(Guid.Empty, events[0].HeaderFileWriteGuid);
+                Assert.Equal(activeLogGuid, events[0].HeaderLogGuid);
+                var recoveryFileWriteGuid = events[0].HeaderFileWriteGuid;
+
+                Assert.Equal(RecordedOpKind.FlushDurable, events[1].Kind);
+
+                Assert.Equal(RecordedOpKind.HeaderWrite, events[2].Kind);
+                Assert.NotEqual(events[0].Offset, events[2].Offset);
+                Assert.Equal(recoveryFileWriteGuid, events[2].HeaderFileWriteGuid);
+                Assert.Equal(activeLogGuid, events[2].HeaderLogGuid);
+
+                Assert.Equal(RecordedOpKind.FlushDurable, events[3].Kind);
+
+                var n = events.Count;
+                for (var i = 4; i < n - 5; i++)
+                {
+                    Assert.True(events[i].Kind is RecordedOpKind.DataWrite or RecordedOpKind.SetLength);
+                }
+
+                Assert.Equal(RecordedOpKind.FlushDurable, events[n - 5].Kind);
+
+                Assert.Equal(RecordedOpKind.HeaderWrite, events[n - 4].Kind);
+                Assert.Equal(recoveryFileWriteGuid, events[n - 4].HeaderFileWriteGuid);
+                Assert.Equal(Guid.Empty, events[n - 4].HeaderLogGuid);
+
+                Assert.Equal(RecordedOpKind.FlushDurable, events[n - 3].Kind);
+
+                Assert.Equal(RecordedOpKind.HeaderWrite, events[n - 2].Kind);
+                Assert.NotEqual(events[n - 4].Offset, events[n - 2].Offset);
+                Assert.Equal(recoveryFileWriteGuid, events[n - 2].HeaderFileWriteGuid);
+                Assert.Equal(Guid.Empty, events[n - 2].HeaderLogGuid);
+
+                Assert.Equal(RecordedOpKind.FlushDurable, events[n - 1].Kind);
+            }
+        }
+
+        // 2. Forwarding through an intervening SparseStream wrapper (Synchronized wrapper): must not bypass or lose Flush(true).
+        using (var inner = new InstrumentedRecoverySparseStream(rawFixture))
+        using (var wrapped = SparseStream.Synchronized(inner, Ownership.None))
+        {
+            using (var _ = new DiskImageFile(wrapped, Ownership.None))
+            {
+            }
+
+            Assert.Equal(5, inner.DurableFlushCount);
+        }
+
+        // 3. Plain System.IO.Stream compatibility fallback: receives parameterless Flush() at the same 5 barriers.
+        using (var plain = new PlainFallbackRecordingStream(rawFixture))
+        {
+            using (var _ = new DiskImageFile(plain, Ownership.None))
+            {
+                Assert.Equal(5, plain.FlushCount);
+            }
+        }
+
+        // 4. Real FileStream path (exercises FileStream.Flush(flushToDisk: true)).
+        var tempPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}_replay.vhdx");
+        try
+        {
+            File.WriteAllBytes(tempPath, rawFixture);
+            using (var fs = new FileStream(tempPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            using (var disk = new Disk(fs, Ownership.None))
+            {
+                disk.Content.Position = 0;
+                AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xE5);
+            }
+
+            using (var fs = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.Equal(Guid.Empty, ReadHeaderLogGuid(fs, 64 * Sizes.OneKiB));
+                Assert.Equal(Guid.Empty, ReadHeaderLogGuid(fs, 128 * Sizes.OneKiB));
+            }
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    [InlineData(0, true)]
+    public void ReplayLogInjectedFailuresPreserveRecoveryOnIndependentReopen(int failOnDurableFlushNumber, bool failDuringReplayWrite)
+    {
+        var rawFixture = CreateDirtyExpandableDynamicVhdxBytes(out var activeLogGuid, out _);
+
+        using var stream = new InstrumentedRecoverySparseStream(rawFixture)
+        {
+            FailOnDurableFlushNumber = failOnDurableFlushNumber,
+            FailOnFirstNonHeaderWrite = failDuringReplayWrite
+        };
+
+        Assert.Throws<IOException>(() => new DiskImageFile(stream, Ownership.None));
+
+        // Durable image (bytes as of the last completed Flush(true)) must still carry the active LogGuid
+        // whenever failure happened before or during the first clean-header flush (#4).
+        var durableSnapshot = stream.GetDurableSnapshot();
+        using (var durableCheck = new MemoryStream(durableSnapshot, writable: false))
+        {
+            GetActiveHeaderAndLogLocation(durableCheck, out _, out _);
+            var activeOffset = GetActiveHeaderAndLogLocation(durableCheck, out _, out _);
+            Assert.Equal(activeLogGuid, ReadHeaderLogGuid(durableCheck, activeOffset));
+        }
+
+        // If failure happened before clearing LogGuid (flushes 1..3 or during replay write), even the live stream
+        // must still retain the active LogGuid.
+        if (failDuringReplayWrite || failOnDurableFlushNumber <= 3)
+        {
+            var liveCopy = stream.GetLiveSnapshot();
+            using var liveCheck = new MemoryStream(liveCopy, writable: false);
+            var liveActiveOffset = GetActiveHeaderAndLogLocation(liveCheck, out _, out _);
+            Assert.Equal(activeLogGuid, ReadHeaderLogGuid(liveCheck, liveActiveOffset));
+        }
+
+        // Independent reopen from the durable snapshot must complete recovery cleanly and expose replayed payload.
+        using (var recoveryMs = new MemoryStream())
+        {
+            recoveryMs.Write(durableSnapshot, 0, durableSnapshot.Length);
+            using (var recoveredDisk = new Disk(recoveryMs, Ownership.None))
+            {
+                recoveredDisk.Content.Position = 0;
+                AssertAllBytesEqual(recoveredDisk.Content.ReadExactly(4096), 0xE5);
+                AssertAllBytesEqual(recoveredDisk.Content.ReadExactly(4096), 0x00);
+            }
+
+            Assert.Equal(Guid.Empty, ReadHeaderLogGuid(recoveryMs, 64 * Sizes.OneKiB));
+            Assert.Equal(Guid.Empty, ReadHeaderLogGuid(recoveryMs, 128 * Sizes.OneKiB));
+        }
+
+        // Retry on the live bytes (clearing fault injection) must also open cleanly and expose valid data.
+        stream.FailOnDurableFlushNumber = 0;
+        stream.FailOnFirstNonHeaderWrite = false;
+        using (var retriedDisk = new Disk(stream, Ownership.None))
+        {
+            retriedDisk.Content.Position = 0;
+            AssertAllBytesEqual(retriedDisk.Content.ReadExactly(4096), 0xE5);
+            AssertAllBytesEqual(retriedDisk.Content.ReadExactly(4096), 0x00);
+        }
+    }
+
+    [Fact]
+    public async Task ReplayLogExpandsFileViaLastFileOffsetAndAllocatesSubsequentBlocksAsync()
+    {
+        const int blockSize = (int)(2 * Sizes.OneMiB);
+        var rawFixture = CreateDirtyExpandableDynamicVhdxBytes(out _, out _);
+        Assert.Equal(4 * Sizes.OneMiB, rawFixture.Length);
+
+        // 1. Read-only recovery: must not alter 4 MiB source, must extend snapshot to 6 MiB,
+        //    and reads from unwritten extended sectors [4 KiB .. 2 MiB) must return deterministic zeroes
+        //    even when caller supplies dirty non-zero buffers across byte[], Span<byte> and Memory<byte>.
+        var roSource = (byte[])rawFixture.Clone();
+        using (var roStream = new MemoryStream(roSource, writable: false))
+        using (var roFile = new DiskImageFile(roStream, Ownership.None))
+        using (var roDisk = new Disk([roFile], Ownership.None))
+        {
+            var dirtyArray = new byte[8192];
+            dirtyArray.AsSpan().Fill(0xFF);
+            roDisk.Content.Position = 0;
+            Assert.Equal(8192, roDisk.Content.Read(dirtyArray, 0, dirtyArray.Length));
+            AssertAllBytesEqual(dirtyArray.AsSpan(0, 4096), 0xE5);
+            AssertAllBytesEqual(dirtyArray.AsSpan(4096, 4096), 0x00);
+
+            var dirtySpanBuf = new byte[4096];
+            dirtySpanBuf.AsSpan().Fill(0xEE);
+            roDisk.Content.Position = blockSize - 4096;
+            Assert.Equal(4096, roDisk.Content.Read(dirtySpanBuf.AsSpan()));
+            AssertAllBytesEqual(dirtySpanBuf, 0x00);
+
+            var dirtyAsyncBuf = new byte[4096];
+            dirtyAsyncBuf.AsSpan().Fill(0xDD);
+            roDisk.Content.Position = 16384;
+            Assert.Equal(4096, await roDisk.Content.ReadAsync(dirtyAsyncBuf.AsMemory(), CancellationToken.None));
+            AssertAllBytesEqual(dirtyAsyncBuf, 0x00);
+        }
+
+        Assert.Equal(4 * Sizes.OneMiB, roSource.Length);
+        Assert.True(rawFixture.AsSpan().SequenceEqual(roSource));
+
+        // 2. Writable recovery: expands backing stream to 6 MiB and initializes FreeSpaceTable post-replay
+        //    so subsequent allocations for Block 1 land at >= 6 MiB without colliding with Block 0 at 4 MiB.
+        using var rwStream = new MemoryStream();
+        rwStream.Write(rawFixture, 0, rawFixture.Length);
+
+        using (var rwDisk = new Disk(rwStream, Ownership.None))
+        {
+            Assert.Equal(6 * Sizes.OneMiB, rwStream.Length);
+
+            var block1Patch = new byte[4096];
+            block1Patch.AsSpan().Fill(0xF6);
+            rwDisk.Content.Position = blockSize;
+            rwDisk.Content.Write(block1Patch, 0, block1Patch.Length);
+            rwDisk.Content.Flush();
+        }
+
+        Assert.Equal(8 * Sizes.OneMiB, rwStream.Length);
+        var batOffset = GetBatOffset(rwStream);
+        Assert.Equal(4 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 0));
+        Assert.Equal(6 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 1));
+
+        using (var reopened = new Disk(rwStream, Ownership.None))
+        {
+            reopened.Content.Position = 0;
+            AssertAllBytesEqual(reopened.Content.ReadExactly(4096), 0xE5);
+            AssertAllBytesEqual(reopened.Content.ReadExactly(4096), 0x00);
+
+            reopened.Content.Position = blockSize;
+            AssertAllBytesEqual(reopened.Content.ReadExactly(4096), 0xF6);
+        }
+    }
+
+    [Fact]
+    public void ReplayLogEmptyDescriptorSequenceExpandsToLastFileOffset()
+    {
+        byte[] rawBytes;
+        using (var initMs = new MemoryStream())
+        {
+            using (var _ = Disk.InitializeDynamic(initMs, Ownership.None, 8 * Sizes.OneMiB))
+            {
+            }
+
+            var activeHeaderOffset = GetActiveHeaderAndLogLocation(initMs, out var logOffset, out var logLength);
+            var logGuid = Guid.NewGuid();
+            var initialLen = (ulong)initMs.Length;
+            var expandedLen = initialLen + (ulong)(2 * Sizes.OneMiB);
+
+            var emptyExpandingEntry = BuildEmptyLogEntry(
+                tail: 0,
+                sequenceNumber: 1,
+                logGuid: logGuid,
+                flushedFileOffset: initialLen,
+                lastFileOffset: expandedLen);
+
+            WriteCircularLogBytes(initMs, logOffset, logLength, 0, emptyExpandingEntry);
+            SetHeaderLogGuid(initMs, activeHeaderOffset, logGuid);
+            rawBytes = initMs.ToArray();
+        }
+
+        var expectedExpandedLength = rawBytes.Length + 2 * Sizes.OneMiB;
+
+        // Read-only open must succeed without modifying rawBytes.
+        var roBytes = (byte[])rawBytes.Clone();
+        using (var roMs = new MemoryStream(roBytes, writable: false))
+        using (var roFile = new DiskImageFile(roMs, Ownership.None))
+        using (var roDisk = new Disk([roFile], Ownership.None))
+        {
+            Assert.Equal(8 * Sizes.OneMiB, roDisk.Capacity);
+        }
+
+        Assert.True(rawBytes.AsSpan().SequenceEqual(roBytes));
+
+        // Writable open must extend the stream to LastFileOffset even though DescriptorCount == 0.
+        using var rwMs = new MemoryStream();
+        rwMs.Write(rawBytes, 0, rawBytes.Length);
+        using (var rwFile = new DiskImageFile(rwMs, Ownership.None))
+        {
+            Assert.Equal(expectedExpandedLength, rwMs.Length);
+            Assert.Equal(Guid.Empty, rwFile.Information.FirstHeader.LogGuid);
+            Assert.Equal(Guid.Empty, rwFile.Information.SecondHeader.LogGuid);
+        }
+    }
+
+    [Fact]
+    public void ReplayLogModifiesRegionTableAndUsesLogicalStream()
+    {
+        byte[] rawBytes;
+        using (var initMs = new MemoryStream())
+        {
+            using (var disk = Disk.InitializeDynamic(initMs, Ownership.None, 8 * Sizes.OneMiB))
+            {
+                var sector = new byte[4096];
+                sector.AsSpan().Fill(0x9A);
+                disk.Content.Position = 0;
+                disk.Content.Write(sector, 0, sector.Length);
+                disk.Content.Flush();
+            }
+
+            // Capture the valid first 4 KiB sector of RegionTable 1 at 192 KiB.
+            initMs.Position = 192 * Sizes.OneKiB;
+            var validRegionSector = initMs.ReadExactly(4096);
+
+            // Corrupt BOTH on-disk RegionTable 1 (192 KiB) and RegionTable 2 (256 KiB),
+            // so opening can succeed ONLY if ReadRegionTable() reads the replayed _logicalStream.
+            initMs.Position = 192 * Sizes.OneKiB;
+            initMs.Write(new byte[4096], 0, 4096);
+            initMs.Position = 256 * Sizes.OneKiB;
+            initMs.Write(new byte[4096], 0, 4096);
+
+            var activeHeaderOffset = GetActiveHeaderAndLogLocation(initMs, out var logOffset, out var logLength);
+            var logGuid = Guid.NewGuid();
+            var fileLen = (ulong)initMs.Length;
+
+            var regionReplayEntry = BuildDataDescriptorLogEntry(
+                tail: 0,
+                sequenceNumber: 1,
+                logGuid: logGuid,
+                flushedFileOffset: fileLen,
+                lastFileOffset: fileLen,
+                targetFileOffset: (ulong)(192 * Sizes.OneKiB),
+                sectorData: validRegionSector);
+
+            WriteCircularLogBytes(initMs, logOffset, logLength, 0, regionReplayEntry);
+            SetHeaderLogGuid(initMs, activeHeaderOffset, logGuid);
+            rawBytes = initMs.ToArray();
+        }
+
+        // Read-only open (SnapshotStream _logicalStream, corrupt underlying _fileStream).
+        var roBytes = (byte[])rawBytes.Clone();
+        using (var roMs = new MemoryStream(roBytes, writable: false))
+        using (var roFile = new DiskImageFile(roMs, Ownership.None))
+        using (var roDisk = new Disk([roFile], Ownership.None))
+        {
+            roDisk.Content.Position = 0;
+            AssertAllBytesEqual(roDisk.Content.ReadExactly(4096), 0x9A);
+        }
+
+        Assert.True(rawBytes.AsSpan().SequenceEqual(roBytes));
+
+        // Writable open.
+        using var rwMs = new MemoryStream();
+        rwMs.Write(rawBytes, 0, rawBytes.Length);
+        using (var rwDisk = new Disk(rwMs, Ownership.None))
+        {
+            rwDisk.Content.Position = 0;
+            AssertAllBytesEqual(rwDisk.Content.ReadExactly(4096), 0x9A);
+        }
+    }
+
+    [Theory]
+    [InlineData(0UL, (uint)Sizes.OneMiB, true)]
+    [InlineData((ulong)(512 * Sizes.OneKiB), (uint)Sizes.OneMiB, true)]
+    [InlineData((ulong)(1536 * Sizes.OneKiB), (uint)Sizes.OneMiB, true)]
+    [InlineData((ulong)Sizes.OneMiB, 0u, true)]
+    [InlineData((ulong)Sizes.OneMiB, (uint)(512 * Sizes.OneKiB), true)]
+    [InlineData((ulong)(64 * Sizes.OneMiB), (uint)Sizes.OneMiB, true)]
+    [InlineData(0x8000000000000000UL, (uint)Sizes.OneMiB, true)]
+    [InlineData((ulong)(512 * Sizes.OneKiB), (uint)Sizes.OneMiB, false)]
+    public void InvalidLogConfigurationRejectedBeforeWritableModification(ulong badLogOffset, uint badLogLength, bool activeLog)
+    {
+        byte[] templateBytes;
+        using (var initMs = new MemoryStream())
+        {
+            using (var _ = Disk.InitializeDynamic(initMs, Ownership.None, 8 * Sizes.OneMiB))
+            {
+            }
+
+            var activeHeaderOffset = GetActiveHeaderAndLogLocation(initMs, out _, out _);
+            SetHeaderLogGuid(
+                initMs,
+                activeHeaderOffset,
+                activeLog ? Guid.NewGuid() : Guid.Empty,
+                logLength: badLogLength,
+                logOffset: badLogOffset);
+            templateBytes = initMs.ToArray();
+        }
+
+        using var instrumented = new InstrumentedRecoverySparseStream(templateBytes);
+        Assert.Throws<IOException>(() => new DiskImageFile(instrumented, Ownership.None));
+        Assert.Empty(instrumented.Events);
+
+        using var roStream = new MemoryStream(templateBytes, writable: false);
+        Assert.Throws<IOException>(() => new DiskImageFile(roStream, Ownership.None));
+    }
+
+    [Fact]
+    public void LogDescriptorOverlappingLogRegionRejectedBeforeWritableModification()
+    {
+        byte[] rawBytes;
+        using (var initMs = new MemoryStream())
+        {
+            using (var _ = Disk.InitializeDynamic(initMs, Ownership.None, 8 * Sizes.OneMiB))
+            {
+            }
+
+            var activeHeaderOffset = GetActiveHeaderAndLogLocation(initMs, out var logOffset, out var logLength);
+            var logGuid = Guid.NewGuid();
+            var fileLen = (ulong)initMs.Length;
+
+            // Craft a log entry whose descriptor attempts to write inside the log region itself.
+            var selfOverlappingEntry = BuildZeroDescriptorLogEntry(
+                tail: 0,
+                sequenceNumber: 1,
+                logGuid: logGuid,
+                flushedFileOffset: fileLen,
+                lastFileOffset: fileLen,
+                targetFileOffset: (ulong)logOffset,
+                zeroLength: 4096);
+
+            WriteCircularLogBytes(initMs, logOffset, logLength, 0, selfOverlappingEntry);
+            SetHeaderLogGuid(initMs, activeHeaderOffset, logGuid);
+            rawBytes = initMs.ToArray();
+        }
+
+        using var instrumented = new InstrumentedRecoverySparseStream(rawBytes);
+        Assert.Throws<IOException>(() => new DiskImageFile(instrumented, Ownership.None));
+        Assert.Empty(instrumented.Events);
+    }
+
+    private static byte[] CreateDirtyExpandableDynamicVhdxBytes(out Guid activeLogGuid, out Guid originalFileWriteGuid)
+    {
+        using var ms = new MemoryStream();
+        using (var _ = Disk.InitializeDynamic(ms, Ownership.None, 8 * Sizes.OneMiB))
+        {
+        }
+
+        // Empty dynamic VHDX is 4 MiB (headers + log + BAT + metadata, 0 blocks allocated).
+        var initialLength = ms.Length;
+        var expandedLength = initialLength + 2 * Sizes.OneMiB; // Allocate Block 0 at [4 MiB .. 6 MiB)
+        var batOffset = GetBatOffset(ms);
+
+        ms.Position = batOffset;
+        var batSector = ms.ReadExactly(4096);
+        var block0BatEntry = ((ulong)(initialLength / Sizes.OneMiB) << 20) | 6UL;
+        EndianUtilities.WriteBytesLittleEndian(block0BatEntry, batSector, 0);
+
+        var activeHeaderOffset = GetActiveHeaderAndLogLocation(ms, out var logOffset, out var logLength);
+        ms.Position = activeHeaderOffset + 16;
+        originalFileWriteGuid = new Guid(ms.ReadExactly(16));
+
+        activeLogGuid = Guid.NewGuid();
+
+        var entry1 = BuildDataDescriptorLogEntry(
+            tail: 0,
+            sequenceNumber: 1,
+            logGuid: activeLogGuid,
+            flushedFileOffset: (ulong)initialLength,
+            lastFileOffset: (ulong)expandedLength,
+            targetFileOffset: (ulong)batOffset,
+            sectorData: batSector);
+
+        var payloadFirstSector = new byte[4096];
+        payloadFirstSector.AsSpan().Fill(0xE5);
+        var entry2 = BuildDataDescriptorLogEntry(
+            tail: 0,
+            sequenceNumber: 2,
+            logGuid: activeLogGuid,
+            flushedFileOffset: (ulong)initialLength,
+            lastFileOffset: (ulong)expandedLength,
+            targetFileOffset: (ulong)initialLength,
+            sectorData: payloadFirstSector);
+
+        WriteCircularLogBytes(ms, logOffset, logLength, 0, entry1);
+        WriteCircularLogBytes(ms, logOffset, logLength, 8192, entry2);
+
+        // Synchronize both headers to the pre-crash active LogGuid state so inactive/active ordering is well-defined.
+        SetHeaderLogGuid(ms, activeHeaderOffset, activeLogGuid);
+        return ms.ToArray();
+    }
+
     internal static Guid ReadHeaderLogGuid(Stream stream, long headerOffset)
     {
         stream.Position = headerOffset + 48;
@@ -467,5 +957,211 @@ public class LogReplayTest
         EndianUtilities.WriteBytesLittleEndian(0u, entry, 4);
         var crc = Crc32LittleEndian.Compute(Crc32Algorithm.Castagnoli, entry, 0, entry.Length);
         EndianUtilities.WriteBytesLittleEndian(crc, entry, 4);
+    }
+
+    internal enum RecordedOpKind
+    {
+        HeaderWrite,
+        DataWrite,
+        SetLength,
+        FlushOrdinary,
+        FlushDurable
+    }
+
+    internal readonly struct RecordedOp
+    {
+        public RecordedOp(RecordedOpKind kind, long offset, long length, Guid headerFileWriteGuid = default, Guid headerLogGuid = default)
+        {
+            Kind = kind;
+            Offset = offset;
+            Length = length;
+            HeaderFileWriteGuid = headerFileWriteGuid;
+            HeaderLogGuid = headerLogGuid;
+        }
+
+        public RecordedOpKind Kind { get; }
+        public long Offset { get; }
+        public long Length { get; }
+        public Guid HeaderFileWriteGuid { get; }
+        public Guid HeaderLogGuid { get; }
+    }
+
+    internal sealed class InstrumentedRecoverySparseStream : SparseStream
+    {
+        private readonly MemoryStream _live;
+        private byte[] _durableSnapshot;
+
+        public InstrumentedRecoverySparseStream(byte[] initialBytes)
+        {
+            _live = new MemoryStream();
+            _live.Write(initialBytes, 0, initialBytes.Length);
+            _live.Position = 0;
+            _durableSnapshot = (byte[])initialBytes.Clone();
+        }
+
+        public List<RecordedOp> Events { get; } = [];
+        public int OrdinaryFlushCount { get; private set; }
+        public int DurableFlushCount { get; private set; }
+        public int FailOnDurableFlushNumber { get; set; }
+        public bool FailOnFirstNonHeaderWrite { get; set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => true;
+        public override long Length => _live.Length;
+
+        public override long Position
+        {
+            get => _live.Position;
+            set => _live.Position = value;
+        }
+
+        public override IEnumerable<StreamExtent> Extents => [new StreamExtent(0, _live.Length)];
+
+        public byte[] GetDurableSnapshot() => (byte[])_durableSnapshot.Clone();
+
+        public byte[] GetLiveSnapshot() => _live.ToArray();
+
+        public override void Flush()
+        {
+            OrdinaryFlushCount++;
+            Events.Add(new RecordedOp(RecordedOpKind.FlushOrdinary, 0, 0));
+            _live.Flush();
+        }
+
+        public override void Flush(bool flushToDisk)
+        {
+            if (!flushToDisk)
+            {
+                Flush();
+                return;
+            }
+
+            DurableFlushCount++;
+            Events.Add(new RecordedOp(RecordedOpKind.FlushDurable, 0, 0));
+            if (FailOnDurableFlushNumber > 0 && DurableFlushCount == FailOnDurableFlushNumber)
+            {
+                throw new IOException($"Injected durable flush failure #{DurableFlushCount}");
+            }
+
+            _live.Flush();
+            _durableSnapshot = _live.ToArray();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => _live.Read(buffer, offset, count);
+
+        public override int Read(Span<byte> buffer)
+        {
+            var temp = new byte[buffer.Length];
+            var read = _live.Read(temp, 0, temp.Length);
+            temp.AsSpan(0, read).CopyTo(buffer);
+            return read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => _live.Seek(offset, origin);
+
+        public override void SetLength(long value)
+        {
+            if (FailOnFirstNonHeaderWrite)
+            {
+                throw new IOException("Injected SetLength failure during replay");
+            }
+
+            Events.Add(new RecordedOp(RecordedOpKind.SetLength, 0, value));
+            _live.SetLength(value);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            RecordAndValidateWrite(buffer.AsSpan(offset, count));
+            _live.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            RecordAndValidateWrite(buffer);
+            var temp = buffer.ToArray();
+            _live.Write(temp, 0, temp.Length);
+        }
+
+        private void RecordAndValidateWrite(ReadOnlySpan<byte> data)
+        {
+            var pos = _live.Position;
+            var isHeaderSlot = (pos == 64 * Sizes.OneKiB || pos == 128 * Sizes.OneKiB) && data.Length == 4096;
+            if (isHeaderSlot)
+            {
+                var fileWriteGuid = EndianUtilities.ToGuidLittleEndian(data.Slice(16, 16));
+                var logGuid = EndianUtilities.ToGuidLittleEndian(data.Slice(48, 16));
+                Events.Add(new RecordedOp(RecordedOpKind.HeaderWrite, pos, data.Length, fileWriteGuid, logGuid));
+            }
+            else
+            {
+                if (FailOnFirstNonHeaderWrite)
+                {
+                    throw new IOException("Injected non-header write failure during replay");
+                }
+
+                Events.Add(new RecordedOp(RecordedOpKind.DataWrite, pos, data.Length));
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _live.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class PlainFallbackRecordingStream : Stream
+    {
+        private readonly MemoryStream _inner;
+
+        public PlainFallbackRecordingStream(byte[] initialBytes)
+        {
+            _inner = new MemoryStream();
+            _inner.Write(initialBytes, 0, initialBytes.Length);
+            _inner.Position = 0;
+        }
+
+        public int FlushCount { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => true;
+        public override long Length => _inner.Length;
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override void Flush()
+        {
+            FlushCount++;
+            _inner.Flush();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => _inner.SetLength(value);
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

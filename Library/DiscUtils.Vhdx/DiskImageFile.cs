@@ -1242,6 +1242,11 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private void Initialize()
     {
+        if (_fileStream.Length < Sizes.OneMiB)
+        {
+            throw new IOException("Invalid VHDX file - truncated header section");
+        }
+
         _fileStream.Position = 0;
         var fileHeader = _fileStream.ReadStruct<FileHeader>();
         if (!fileHeader.IsValid)
@@ -1251,25 +1256,40 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
         ReadHeaders();
 
-        ReplayLog();
+        ValidateLogRegion();
 
-        _freeSpace = new FreeSpaceTable(_logicalStream.Length);
-        _freeSpace.Reserve(0, Sizes.OneMiB);
-        _freeSpace.Reserve((long)_header.LogOffset, _header.LogLength);
-
-        ReadRegionTable();
-
-        ReadMetadata();
-
-        _batStream = OpenRegion(RegionTable.BatGuid);
-
-        _freeSpace.Reserve(BatControlledFileExtents());
-
-        // Indicate the file is open for modification
-        if (_fileStream.CanWrite)
+        try
         {
-            _header.FileWriteGuid = Guid.NewGuid();
-            WriteHeader();
+            var fileWriteGuidUpdated = ReplayLog();
+
+            _freeSpace = new FreeSpaceTable(_logicalStream.Length);
+            _freeSpace.Reserve(0, Sizes.OneMiB);
+            _freeSpace.Reserve((long)_header.LogOffset, _header.LogLength);
+
+            ReadRegionTable();
+
+            ReadMetadata();
+
+            _batStream = OpenRegion(RegionTable.BatGuid);
+
+            _freeSpace.Reserve(BatControlledFileExtents());
+
+            // Indicate the file is open for modification if not already updated prior to log replay.
+            if (_fileStream.CanWrite && !fileWriteGuidUpdated)
+            {
+                _header.FileWriteGuid = Guid.NewGuid();
+                WriteHeader();
+            }
+        }
+        catch
+        {
+            if (_logicalStream != null && !ReferenceEquals(_logicalStream, _fileStream))
+            {
+                _logicalStream.Dispose();
+                _logicalStream = null;
+            }
+
+            throw;
         }
     }
 
@@ -1311,14 +1331,43 @@ public sealed class DiskImageFile : VirtualDiskLayer
         _metadata = new Metadata(regionStream);
     }
 
-    private void ReplayLog()
+    private void ValidateLogRegion()
+    {
+        var fileLength = (ulong)_fileStream.Length;
+
+        if (_header.LogOffset % (ulong)Sizes.OneMiB != 0
+            || _header.LogLength % (uint)Sizes.OneMiB != 0
+            || _header.LogOffset > (ulong)long.MaxValue
+            || _header.LogOffset > fileLength
+            || _header.LogLength > fileLength - _header.LogOffset)
+        {
+            throw new IOException("Invalid VHDX file - invalid log region location or length");
+        }
+
+        if (_header.LogGuid != Guid.Empty)
+        {
+            if (_header.LogVersion != 0
+                || _header.LogOffset < (ulong)Sizes.OneMiB
+                || _header.LogLength < (uint)Sizes.OneMiB)
+            {
+                throw new IOException("Invalid VHDX file - invalid active log configuration");
+            }
+        }
+        else if ((_header.LogLength != 0 || _header.LogOffset != 0)
+                 && _header.LogOffset < (ulong)Sizes.OneMiB)
+        {
+            throw new IOException("Invalid VHDX file - log offset overlaps VHDX header section");
+        }
+    }
+
+    private bool ReplayLog()
     {
         _logicalStream = _fileStream;
 
         // If log is empty, skip.
         if (_header.LogGuid == Guid.Empty)
         {
-            return;
+            return false;
         }
 
         var activeLogSequence = FindActiveLogSequence();
@@ -1328,49 +1377,112 @@ public sealed class DiskImageFile : VirtualDiskLayer
             throw new IOException("Unable to replay VHDX log, suspected corrupt VHDX file");
         }
 
-        if (activeLogSequence.Head.FlushedFileOffset > (ulong)_logicalStream.Length)
+        var head = activeLogSequence.Head;
+        if (head.FlushedFileOffset > (ulong)_logicalStream.Length)
         {
             throw new IOException("truncated VHDX file found while replaying log");
         }
 
-        if (activeLogSequence.Count > 1 || !activeLogSequence.Head.IsEmpty)
+        if (head.LastFileOffset < (ulong)Sizes.OneMiB
+            || head.LastFileOffset % (ulong)Sizes.OneMiB != 0
+            || head.LastFileOffset > (ulong)long.MaxValue)
         {
-            // However, have seen VHDX with a non-empty log with no data to replay.  These are
-            // 'safe' to open.
-            if (!_fileStream.CanWrite)
+            throw new IOException("Invalid LastFileOffset in VHDX log");
+        }
+
+        var logStart = _header.LogOffset;
+        var logEnd = _header.LogOffset + _header.LogLength;
+        var hasDescriptorUpdates = false;
+
+        foreach (var logEntry in activeLogSequence)
+        {
+            if (logEntry.LogGuid != _header.LogGuid)
             {
-                var replayStream = new SnapshotStream(_fileStream, Ownership.None);
-                replayStream.Snapshot();
-                _logicalStream = replayStream;
+                throw new IOException("Invalid log entry in VHDX log, suspected corrupt VHDX file");
             }
 
-            foreach (var logEntry in activeLogSequence)
+            if (logEntry.IsEmpty)
             {
-                if (logEntry.LogGuid != _header.LogGuid)
-                {
-                    throw new IOException("Invalid log entry in VHDX log, suspected currupt VHDX file");
-                }
+                continue;
+            }
 
-                if (logEntry.IsEmpty)
+            hasDescriptorUpdates = true;
+            var maxTargetEnd = Math.Max(
+                (ulong)_logicalStream.Length,
+                Math.Max(logEntry.LastFileOffset, head.LastFileOffset));
+
+            foreach (var extent in logEntry.ModifiedExtents)
+            {
+                if (extent.Count == 0)
                 {
                     continue;
                 }
 
+                var extentStart = extent.Offset;
+                var extentEnd = extentStart + extent.Count;
+
+                // Descriptors must not overwrite the file identifier / VHDX headers [0, 192 KiB)
+                // or overlap the log region itself, nor exceed the logged file boundary.
+                if (extentStart < (ulong)(192 * Sizes.OneKiB)
+                    || extentEnd > maxTargetEnd
+                    || (extentStart < logEnd && extentEnd > logStart))
+                {
+                    throw new IOException("Invalid descriptor target range in VHDX log");
+                }
+            }
+        }
+
+        var lastFileOffset = (long)head.LastFileOffset;
+        var needsExtension = _logicalStream.Length < lastFileOffset;
+
+        if (!_fileStream.CanWrite)
+        {
+            if (hasDescriptorUpdates || needsExtension)
+            {
+                var replayStream = new SnapshotStream(_fileStream, Ownership.None);
+                replayStream.Snapshot();
+                _logicalStream = replayStream;
+
+                foreach (var logEntry in activeLogSequence)
+                {
+                    if (!logEntry.IsEmpty)
+                    {
+                        logEntry.Replay(_logicalStream);
+                    }
+                }
+
+                if (_logicalStream.Length < lastFileOffset)
+                {
+                    _logicalStream.SetLength(lastFileOffset);
+                }
+            }
+
+            return false;
+        }
+
+        // Per MS-VHDX sections 2.2.2 and 2.3.3, update FileWriteGuid before modifying the file
+        // while preserving the active LogGuid until replay and durable flush succeed.
+        _header.FileWriteGuid = Guid.NewGuid();
+        WriteHeader();
+
+        foreach (var logEntry in activeLogSequence)
+        {
+            if (!logEntry.IsEmpty)
+            {
                 logEntry.Replay(_logicalStream);
             }
-
-            var lastFileOffset = (long)activeLogSequence.Head.LastFileOffset;
-            if (_logicalStream.Length < lastFileOffset)
-            {
-                _logicalStream.SetLength(lastFileOffset);
-            }
         }
 
-        if (_fileStream.CanWrite)
+        if (_logicalStream.Length < lastFileOffset)
         {
-            _logicalStream.Flush();
-            _header.LogGuid = Guid.Empty;
+            _logicalStream.SetLength(lastFileOffset);
         }
+
+        FlushDurable(_logicalStream);
+
+        _header.LogGuid = Guid.Empty;
+        WriteHeader();
+        return true;
     }
 
     private LogSequence FindActiveLogSequence()
@@ -1386,8 +1498,9 @@ public sealed class DiskImageFile : VirtualDiskLayer
             return new LogSequence();
         }
 
+        var readOnlyFileView = SparseStream.ReadOnly(SparseStream.FromStream(_fileStream, Ownership.None), Ownership.None);
         using var logStream =
-            new CircularStream(new SubStream(_fileStream, (long)_header.LogOffset, _header.LogLength),
+            new CircularStream(new SubStream(readOnlyFileView, (long)_header.LogOffset, _header.LogLength),
                 Ownership.Dispose);
 
         var logLength = logStream.Length;
@@ -1524,33 +1637,66 @@ public sealed class DiskImageFile : VirtualDiskLayer
         }
     }
 
-    private void WriteHeader()
+    private static void FlushDurable(Stream stream)
     {
-        long otherPos;
-
-        _header.SequenceNumber++;
-        _header.CalcChecksum();
-
-        if (_activeHeader == 1)
+        if (stream is SparseStream sparse)
         {
-            _fileStream.Position = 128 * Sizes.OneKiB;
-            otherPos = 64 * Sizes.OneKiB;
+            sparse.Flush(flushToDisk: true);
         }
         else
         {
-            _fileStream.Position = 64 * Sizes.OneKiB;
-            otherPos = 128 * Sizes.OneKiB;
+            // Do not dispose: a non-owning SparseWrapperStream issues an extra parameterless Flush() on Dispose.
+            SparseStream.FromStream(stream, Ownership.None).Flush(flushToDisk: true);
+        }
+    }
+
+    private void WriteHeader()
+    {
+        int firstTarget;
+        long firstPos;
+        int secondTarget;
+        long secondPos;
+
+        if (_activeHeader == 1)
+        {
+            firstTarget = 2;
+            firstPos = 128 * Sizes.OneKiB;
+            secondTarget = 1;
+            secondPos = 64 * Sizes.OneKiB;
+        }
+        else
+        {
+            firstTarget = 1;
+            firstPos = 64 * Sizes.OneKiB;
+            secondTarget = 2;
+            secondPos = 128 * Sizes.OneKiB;
         }
 
-        _fileStream.WriteStruct(_header);
-        _fileStream.Flush();
+        var firstHeader = new VhdxHeader(_header)
+        {
+            SequenceNumber = checked(_header.SequenceNumber + 1)
+        };
+        firstHeader.CalcChecksum();
 
-        _header.SequenceNumber++;
-        _header.CalcChecksum();
+        _fileStream.Position = firstPos;
+        _fileStream.WriteStruct(firstHeader);
+        FlushDurable(_fileStream);
 
-        _fileStream.Position = otherPos;
-        _fileStream.WriteStruct(_header);
-        _fileStream.Flush();
+        _header = firstHeader;
+        _activeHeader = firstTarget;
+
+        var secondHeader = new VhdxHeader(_header)
+        {
+            SequenceNumber = checked(_header.SequenceNumber + 1)
+        };
+        secondHeader.CalcChecksum();
+
+        _fileStream.Position = secondPos;
+        _fileStream.WriteStruct(secondHeader);
+        FlushDurable(_fileStream);
+
+        _header = secondHeader;
+        _activeHeader = secondTarget;
     }
 
     /// <summary>
