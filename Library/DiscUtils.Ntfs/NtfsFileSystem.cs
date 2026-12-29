@@ -333,7 +333,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// Indicates if the file system supports write operations.
     /// </summary>
     public override bool CanWrite
-        => !_context.ReadOnly && !_context.State.IsFaulted;
+        => !_context.ReadOnly && !_context.State.IsUnavailable;
 
     /// <summary>
     /// Gets the size of each cluster (in bytes).
@@ -357,6 +357,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="sourceFile">The source file.</param>
     /// <param name="destinationFile">The destination file.</param>
     /// <param name="overwrite">Whether to permit over-writing of an existing file.</param>
+    /// <exception cref="IOException">Replacing the destination would remove the last link to an open file.</exception>
     public override void CopyFile(string sourceFile, string destinationFile, bool overwrite)
     {
         using (BeginOperation())
@@ -443,6 +444,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// Deletes a directory.
     /// </summary>
     /// <param name="path">The path of the directory to delete.</param>
+    /// <exception cref="IOException">Removing the directory would remove the last link to an open directory.</exception>
     public override void DeleteDirectory(string path)
     {
         DeleteDirectoryCore(path, false);
@@ -453,6 +455,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// </summary>
     /// <param name="path">The path of the directory to delete.</param>
     /// <param name="recursive">Determines if all descendants should be deleted.</param>
+    /// <exception cref="IOException">Deleting the directory tree would remove the last link to an open file or directory.</exception>
     public override void DeleteDirectory(string path, bool recursive)
     {
         if (recursive)
@@ -490,6 +493,15 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 var children = new List<(Directory Parent, File File, DirectoryEntry[] Names)>();
                 var visited = new HashSet<FileRecordReference> { directory.MftReference };
                 CollectEntriesForDeletion(directory, visited, children);
+                var nameCounts = new Dictionary<FileRecordReference, int>();
+                foreach (var child in children)
+                {
+                    nameCounts.TryGetValue(child.File.MftReference, out var count);
+                    nameCounts[child.File.MftReference] = checked(count + child.Names.Length);
+                    CheckCanUnlink(child.File, nameCounts[child.File.MftReference]);
+                }
+
+                CheckCanUnlink(directory, names.Length);
                 foreach (var child in children)
                 {
                     UnlinkFile(child.Parent, child.File, child.Names);
@@ -529,6 +541,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// Deletes a file.
     /// </summary>
     /// <param name="path">The path of the file to delete.</param>
+    /// <exception cref="IOException">Deleting the path would remove the last link to an open file or remove an open attribute.</exception>
     public override void DeleteFile(string path)
     {
         using (BeginOperation())
@@ -566,8 +579,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 var attrStream = file.GetStream(attributeType, attributeName)
                     ?? throw new FileNotFoundException($"No such attribute: {attributeName}", path);
 
-                file.RemoveStream(attrStream);
-                file.UpdateRecordInMft();
+                EnsureWritableNamespace();
+                file.State.CheckCanRemoveAttribute(file.MftReference, attrStream.Attribute);
+                try
+                {
+                    file.RemoveStream(attrStream);
+                    file.UpdateRecordInMft();
+                }
+                catch (Exception error)
+                {
+                    file.State.SetFault("removing a file attribute", error);
+                    throw;
+                }
             }
         }
     }
@@ -810,6 +833,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="sourceName">The file to move.</param>
     /// <param name="destinationName">The target file name.</param>
     /// <param name="overwrite">Whether to permit a destination file to be overwritten.</param>
+    /// <exception cref="IOException">Replacing the destination would remove the last link to an open file.</exception>
     public override void MoveFile(string sourceName, string destinationName, bool overwrite)
     {
         using (BeginOperation())
@@ -842,8 +866,17 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             var name = Utilities.GetFileFromPath(destinationName);
             var replaced = PrepareFileDestination(destParentDir, name, sourceEntry.Value.Reference, overwrite);
 
-            RemoveFileNameEntries(sourceParentDir, sourceNames);
-            LinkFileDestination(file, destParentDir, name, replaced);
+            EnsureWritableNamespace();
+            try
+            {
+                RemoveFileNameEntries(sourceParentDir, sourceNames);
+                LinkFileDestination(file, destParentDir, name, replaced);
+            }
+            catch (Exception error)
+            {
+                file.State.SetFault("moving an NTFS file", error);
+                throw;
+            }
         }
     }
 
@@ -854,6 +887,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="mode">The file mode for the created stream.</param>
     /// <param name="access">The access permissions for the returned stream.</param>
     /// <returns>The new stream.</returns>
+    /// <remarks>Dispose the stream before disposing the file system. While it is open, its attribute and the file's last link are protected from deletion.</remarks>
     public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
     {
         return OpenFile(path, mode, access, options: default);
@@ -2066,6 +2100,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="access">The access permissions for the returned stream.</param>
     /// <param name="options">Options controlling attributes of a new file, or <c>null</c> for defaults (ignored if file exists).</param>
     /// <returns>The new stream.</returns>
+    /// <remarks>Dispose the stream before disposing the file system. While it is open, its attribute and the file's last link are protected from deletion.</remarks>
     public SparseStream OpenFile(string path, FileMode mode, FileAccess access, NewFileOptions options)
     {
         using (BeginOperation())
@@ -2126,13 +2161,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 throw new IOException("File or stream already exists");
             }
 
-            var stream = NtfsFileStream.Open(file, entry.Value, ntfsStream.Value.Attribute, access, truncate);
-            if (mode == FileMode.Append)
-            {
-                stream.Position = stream.Length;
-            }
-
-            return stream;
+            return NtfsFileStream.Open(file, entry.Value, ntfsStream.Value.Attribute, access, truncate,
+                                       append: mode == FileMode.Append);
         }
     }
 
@@ -2154,7 +2184,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 ?? throw new FileNotFoundException("No such file", file);
 
             var fileObj = GetFile(entry.Reference);
-            return fileObj.OpenStream(type, name, access);
+            var attribute = fileObj.GetAttribute(type, name);
+            return attribute is null ? null : File.FileStream.OpenPublic(fileObj, attribute, access);
         }
     }
 
@@ -2267,6 +2298,26 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="disposing">Whether called from Dispose or from a finalizer.</param>
     protected override void Dispose(bool disposing)
     {
+        if (disposing && _context?.State.IsClosed == true)
+        {
+            return;
+        }
+
+        try
+        {
+            DisposeCore(disposing);
+        }
+        finally
+        {
+            if (disposing)
+            {
+                _context?.State.Close();
+            }
+        }
+    }
+
+    private void DisposeCore(bool disposing)
+    {
         // Container handles belong to this mount. Close them while the MFT is still available,
         // and give the other owners their release attempt even if a container close fails.
         var release = disposing && _context != null ? new NtfsResourceRelease(_context.State) : null;
@@ -2300,8 +2351,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         {
             if (disposing)
             {
-                _context.Mft.Dispose();
-                ((NtfsStorageStream)_context.RawStream).CloseVolume();
+                release.Close(_context.Mft);
+                release.Attempt(((NtfsStorageStream)_context.RawStream).CloseVolume);
             }
             _context.Mft = null;
         }
@@ -2311,7 +2362,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         {
             if (disposing)
             {
-                disposableCompressor.Dispose();
+                release.Close(disposableCompressor);
             }
 
             _context.Options.Compressor = null;
@@ -2391,13 +2442,42 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         }
     }
 
+    private static void CheckCanUnlink(File file, int removedNames)
+    {
+        var remaining = file.HardLinkCount - removedNames;
+        if (remaining < 0)
+        {
+            throw new IOException("NTFS filename entries exceed the recorded hard link count.");
+        }
+
+        file.State.CheckCanUnlink(file.MftReference, remaining);
+    }
+
+    private void EnsureWritableNamespace()
+    {
+        if (_context.ReadOnly)
+        {
+            throw new IOException("Cannot change the namespace on a read-only NTFS volume.");
+        }
+    }
+
     private void UnlinkFile(Directory parent, File file, DirectoryEntry[] names)
     {
-        RemoveFileNameEntries(parent, names);
-        if (file.HardLinkCount == 0)
+        EnsureWritableNamespace();
+        CheckCanUnlink(file, names.Length);
+        try
         {
-            RemoveReparsePoint(file);
-            file.Delete();
+            RemoveFileNameEntries(parent, names);
+            if (file.HardLinkCount == 0)
+            {
+                RemoveReparsePoint(file);
+                file.Delete();
+            }
+        }
+        catch (Exception error)
+        {
+            file.State.SetFault("unlinking an NTFS file", error);
+            throw;
         }
     }
 
@@ -2631,6 +2711,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         var stream = file.GetStream(AttributeType.ReparsePoint, null);
         if (stream != null)
         {
+            file.State.CheckCanRemoveAttribute(file.MftReference, stream.Value.Attribute);
             var rp = new ReparsePointRecord();
 
             using (var contentStream = stream.Value.Open(FileAccess.Read))

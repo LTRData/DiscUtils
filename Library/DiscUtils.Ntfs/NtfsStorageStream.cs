@@ -26,9 +26,9 @@ internal sealed class NtfsStorageStream(NtfsMountState state, Stream stream, Own
         }
     }
 
-    public override bool CanRead => !state.IsFaulted && _stream is { CanRead: true };
-    public override bool CanSeek => !state.IsFaulted && _stream is { CanSeek: true };
-    public override bool CanWrite => !state.IsFaulted && _stream is { CanWrite: true };
+    public override bool CanRead => !state.IsUnavailable && _stream is { CanRead: true };
+    public override bool CanSeek => !state.IsUnavailable && _stream is { CanSeek: true };
+    public override bool CanWrite => !state.IsUnavailable && _stream is { CanWrite: true };
     public override long Length => Storage.Length;
     public override long Position { get => Storage.Position; set => Storage.Position = value; }
     public override long Seek(long offset, SeekOrigin origin) => Storage.Seek(offset, origin);

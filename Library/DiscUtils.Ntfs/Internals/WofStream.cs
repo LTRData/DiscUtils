@@ -115,8 +115,17 @@ internal sealed class WofStream : NonSparseStream
         if (disposing && !IsDisposed)
         {
             IsDisposed = true;
-            if (_decompressor is IDisposable disposable) disposable.Dispose();
-            _compressedData.Dispose();
+            try
+            {
+                if (_decompressor is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
+            finally
+            {
+                _compressedData.Dispose();
+            }
         }
         base.Dispose(disposing);
     }
