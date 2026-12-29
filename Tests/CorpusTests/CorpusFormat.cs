@@ -68,10 +68,15 @@ public abstract class CorpusFormat<TReader> : ICorpusFormat
     /// <inheritdoc />
     public void Read(Fixture fixture, FixtureDisks disks, Observation into)
     {
-        if (into.TryOpen(Opening(fixture, disks), out var reader))
+        into.Phase = "adapter-setup";
+        var open = Opening(fixture, disks);
+        into.Phase = "open";
+        if (into.TryOpen(open, out var reader))
         {
             using var owner = reader as IDisposable;
+            into.Phase = "observe";
             Observe(reader, fixture, into);
+            into.Phase = "reader-disposal";
         }
     }
 

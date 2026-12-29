@@ -61,17 +61,28 @@ public sealed record FixtureResult(Fixture Fixture, bool Opened, string? OpenErr
 
     internal ObservationCoverage Coverage { get; init; } = new();
 
-    internal bool Incomplete => !Coverage.Completed || Events.Any(e => e.Kind is "hang" or "crash" or Judge.Timeout or "memory");
+    internal FailureLog InProcessFailures { get; init; } = new();
+
+    internal bool InvalidEvidence => InProcessFailures.Invalid || History.Any(a => a.Failures.Invalid || a.Fault is not null);
+
+    internal bool Incomplete => InvalidEvidence || !Coverage.Completed || Events.Any(e => e.Kind is "hang" or "crash" or Judge.Timeout or "memory");
 
     internal bool CanClear(string id) => !Incomplete && !Coverage.Reasons.ContainsKey(id)
         && (id != Judge.NoCase || Opened && Coverage.Hidden == 0 && Coverage.Blocked == 0);
 
     private const int DifferencesShown = 10;
 
-    /// <summary>Fails when a case is worse, better or other than the list of known failures says.</summary>
+    /// <summary>Fails on invalid observations, exhausted budgets or changes relative to the known failures.</summary>
     public void AssertMatchesBaseline(Baseline baseline)
     {
         Xunit.Assert.True(!Events.Any(e => e.Kind == Judge.Timeout), $"{Fixture.Name}: worker reading budget exhausted.");
+        if (InvalidEvidence)
+        {
+            var causes = History.Select(a => a.Failures).Append(InProcessFailures).SelectMany(log => log.Examples)
+                .Select(f => $"{f.Phase} {f.Operation} {f.Path}: {f.Kind} {f.Type} ({f.Cause}) {f.Message}");
+            Xunit.Assert.Fail(HalfPairs.Escape($"{Fixture.Name}: invalid observation evidence\n{string.Join('\n', causes)}"));
+        }
+
         var changes = baseline.Compare(this);
         Xunit.Assert.True(changes.Count == 0, Describe(changes));
     }
@@ -153,6 +164,7 @@ internal static partial class Judge
         FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts)
         {
             History = answer.History,
+            InProcessFailures = answer.InProcessFailures,
             Coverage = coverage
         };
 

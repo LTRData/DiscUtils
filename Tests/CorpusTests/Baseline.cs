@@ -91,13 +91,23 @@ public sealed class Baseline
         return new(failures);
     }
 
-    /// <summary>This list with the results of a run in it. The fixtures that did not run keep their lines when they are in <paramref name="kept" />.</summary>
+    /// <summary>This list with the results of a run in it. Invalid observations cannot replace existing lines. Fixtures that did not run keep their lines when they are in <paramref name="kept" />.</summary>
     public Baseline With(IEnumerable<FixtureResult> results, IReadOnlySet<string> kept)
     {
         var failures = _failures.Where(f => kept.Contains(f.Key)).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
         foreach (var result in results)
         {
             var name = result.Fixture.Name;
+            if (result.InvalidEvidence)
+            {
+                if (_failures.TryGetValue(name, out var saved))
+                {
+                    failures[name] = saved;
+                }
+
+                continue;
+            }
+
             failures.Remove(name);
             // Missing, blocked and unobserved answers cannot retire a known failure in the proposal.
             if (_failures.TryGetValue(name, out var previous))

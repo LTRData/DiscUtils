@@ -150,21 +150,31 @@ public sealed class CorpusRun<TFormat> : IDisposable
                 }
 
                 job.State = "running";
+                var phase = "parent-setup";
                 try
                 {
                     var loaded = set.Load(job.Name);
                     using var room = await Room.For(loaded, _cancel.Token).ConfigureAwait(false);
+                    phase = "worker";
                     var answer = set.InProcess
                         ? FixtureReader.ReadHere(Format, set, job.Name)
                         : await FixtureReader.Read(Format, set, job.Name, ReaderLimits.Default, _cancel.Token).ConfigureAwait(false);
                     job.Attempts = answer.History;
+                    job.InProcessFailures = answer.InProcessFailures;
+                    phase = "judge";
                     var result = Judge.Of(Format, loaded, answer);
                     job.State = "judged";
                     job.Source.SetResult(result);
                 }
                 catch (Exception e)
                 {
-                    job.Error = e.ToString();
+                    job.Error = FailureEvidence.Bound(e.ToString());
+                    job.Fault = e.Data[nameof(FailureEvidence)] as FailureEvidence ?? FailureEvidence.From(e, phase, "fixture", job.Name);
+                    if (e.Data[nameof(FailureLog)] is FailureLog failures)
+                    {
+                        job.InProcessFailures = failures;
+                    }
+
                     if (e.Data[nameof(WorkerAttempt)] is IReadOnlyList<WorkerAttempt> history)
                     {
                         job.Attempts = history;
@@ -207,6 +217,8 @@ internal sealed class FixtureExecution(string name)
     internal bool Requested { get; set; }
     internal string State { get; set; } = "scheduled";
     internal string? Error { get; set; }
+    internal FailureEvidence? Fault { get; set; }
+    internal FailureLog? InProcessFailures { get; set; }
     internal IReadOnlyList<WorkerAttempt> Attempts { get; set; } = [];
     internal FixtureResult? Result => Source.Task.IsCompletedSuccessfully ? Source.Task.Result : null;
 }

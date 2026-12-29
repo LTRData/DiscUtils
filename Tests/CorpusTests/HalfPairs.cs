@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -12,6 +13,8 @@ namespace CorpusTests;
 internal static class HalfPairs
 {
     private static readonly JsonSerializerOptions Options = new() { Converters = { new Converter() } };
+
+    internal static void WriteJson<T>(Stream stream, T value) => JsonSerializer.Serialize(stream, value, Options);
 
     public static string ToJson<T>(T value) => JsonSerializer.Serialize(value, Options);
 

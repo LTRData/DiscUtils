@@ -9,6 +9,9 @@ namespace CorpusTests;
 /// <summary>Validates one worker's records in arrival order. Only complete records contribute observations.</summary>
 internal sealed class WorkerOutput
 {
+    internal FailureLog Failures { get; } = new();
+    internal FailureEvidence? Fault { get; private set; }
+    private bool _counted;
     private bool _refused;
     private string? _marker;
     private int _separator;
@@ -24,7 +27,7 @@ internal sealed class WorkerOutput
 
     internal void Take(string line)
     {
-        if (Done || Torn || line.Length == 0)
+        if (Done || Torn || Fault is not null || line.Length == 0)
         {
             throw new InvalidDataException("Unexpected output after the last worker record or an empty line.");
         }
@@ -36,7 +39,16 @@ internal sealed class WorkerOutput
             return;
         }
 
-        if (!Started)
+        if (line.StartsWith("# fault ", StringComparison.Ordinal))
+        {
+            Fault = HalfPairs.FromJson<FailureEvidence>(line.AsSpan(8)) ?? throw new InvalidDataException("Missing worker fault.");
+            FailureLog.Validate(Fault);
+        }
+        else if (_counted && line != Observation.Done + "\t")
+        {
+            throw new InvalidDataException("Unexpected record after failure counts.");
+        }
+        else if (!Started)
         {
             if (line != "@ mount \"volume\"\t")
             {
@@ -48,7 +60,24 @@ internal sealed class WorkerOutput
         }
         else if (line == Observation.Done + "\t" && Lines.Count > 0)
         {
+            if (!_counted && Failures.Examples.Count != 0)
+            {
+                throw new InvalidDataException("Missing failure counts.");
+            }
+
             Done = true;
+        }
+        else if (!_refused && line.StartsWith("? ", StringComparison.Ordinal))
+        {
+            if (!Failures.Add(HalfPairs.FromJson<FailureEvidence>(line.AsSpan(2))))
+            {
+                throw new InvalidDataException("Too many failure examples.");
+            }
+        }
+        else if (line.StartsWith("# failures ", StringComparison.Ordinal) && Lines.Count > 0)
+        {
+            Failures.Reconcile(HalfPairs.FromJson<Dictionary<FailureKind, int>>(line.AsSpan(11)));
+            _counted = true;
         }
         else if (line[0] == '{' && (!_refused || Lines.Count == 0))
         {

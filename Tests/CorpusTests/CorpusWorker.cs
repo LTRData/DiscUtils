@@ -18,7 +18,7 @@ internal sealed record WorkerOrder(TimeSpan Idle, TimeSpan Total, IReadOnlyList<
 /// <summary>
 /// The child process that reads one fixture, so that a reader that hangs or dies costs an object and not the test run. It writes to its
 /// standard output, line by line: <c>@</c> with each operation before it runs, a JSON object for the volume and for each object,
-/// <c>!</c> with an event, and at the end <c># done</c>. It judges nothing.
+/// <c>!</c> with an event, <c>?</c> with diagnostic evidence, and at the end <c># done</c>. It judges nothing.
 /// </summary>
 public static class CorpusWorker
 {
@@ -42,6 +42,7 @@ public static class CorpusWorker
             return Failed;
         }
 
+        using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
         try
         {
             NoCrashDialogs();
@@ -50,13 +51,14 @@ public static class CorpusWorker
                 .Where(type => type is { IsAbstract: false, IsGenericTypeDefinition: false } && type.IsAssignableTo(typeof(ICorpusFormat)))
                 .Select(type => (ICorpusFormat)Activator.CreateInstance(type)!)
                 .Single(f => f.Name == formatName);
-            using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             Console.SetOut(TextWriter.Null);
             Read(format, CorpusSet.Locate(formatName)!.Load(fixtureName), order.Skip, output, into => Watch(into, order));
             return 0;
         }
         catch (Exception e)
         {
+            var fault = e.Data[nameof(FailureEvidence)] as FailureEvidence ?? FailureEvidence.From(e, "worker-setup", "setup", Observation.VolumePath);
+            output.Write($"# fault {HalfPairs.ToJson(fault)}\t\n");
             Console.Error.WriteLine(e);
             return Failed;
         }
@@ -64,16 +66,39 @@ public static class CorpusWorker
 
     internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null)
     {
-        var into = new Observation(format, fixture, skip, output);
-        using (var disks = FixtureDisks.Open(fixture))
+        Observation? into = null;
+        try
         {
-            watch?.Invoke(into);
-            format.Read(fixture, disks, into);
-            into.WriteCurrent();
-        }
+            into = new(format, fixture, skip, output) { Phase = "disk-setup" };
+            using (var disks = FixtureDisks.Open(fixture.Images, file => new FixtureInput(fixture.Set.OpenFile(file), into)))
+            {
+                watch?.Invoke(into);
+                into.Phase = "adapter";
+                format.Read(fixture, disks, into);
+                into.Phase = "output";
+                into.WriteCurrent();
+                into.Phase = "disk-disposal";
+            }
 
-        // A cleanup failure must leave the transcript unfinished.
-        into.Write(Observation.Done);
+            // A cleanup failure must leave the transcript unfinished.
+            if (into.Failures.Counts.Count != 0)
+            {
+                into.Write("# failures " + HalfPairs.ToJson(into.Failures.Counts));
+            }
+
+            into.Write(Observation.Done);
+        }
+        catch (Exception e)
+        {
+            e.Data[nameof(FailureEvidence)] = FailureEvidence.From(e, into?.Phase ?? "reference",
+                into?.Place.Operation ?? "setup", into?.Place.Path ?? Observation.VolumePath);
+            if (into is not null)
+            {
+                e.Data[nameof(FailureLog)] = into.Failures;
+            }
+
+            throw;
+        }
     }
 
     /// <summary>Windows can show a dialog when a process dies, which then waits for a click.</summary>

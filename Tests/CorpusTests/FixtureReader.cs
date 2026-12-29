@@ -20,6 +20,7 @@ namespace CorpusTests;
 /// <param name="Attempts">How many child processes it took.</param>
 internal sealed record Answer(bool Opened, string? OpenError, IReadOnlyList<JsonObject> Lines, IReadOnlyList<ReadEvent> Events, bool IsComplete, int Attempts)
 {
+    internal FailureLog InProcessFailures { get; init; } = new();
     internal IReadOnlyList<WorkerAttempt> History { get; init; } = [];
 }
 
@@ -42,6 +43,8 @@ internal enum WorkerStop
 /// <summary>One attempt's termination evidence, without retaining its listing on retry.</summary>
 internal sealed class WorkerAttempt(int skipKeys)
 {
+    internal FailureLog Failures { get; set; } = new();
+    internal FailureEvidence? Fault { get; set; }
     internal int SkipKeys { get; } = skipKeys;
     internal bool Final { get; set; } = true;
     internal WorkerStop Stop { get; set; }
@@ -154,7 +157,7 @@ internal static class FixtureReader
             output.Take(line);
         }
 
-        return ToAnswer(output, [], output.Done, []);
+        return ToAnswer(output, [], output.Done, []) with { InProcessFailures = output.Failures };
     }
 
     private static Answer ToAnswer(WorkerOutput output, IReadOnlyList<ReadEvent> ends, bool isComplete, IReadOnlyList<WorkerAttempt> attempts)
@@ -236,6 +239,8 @@ internal static class FixtureReader
             attempt.ExitCode = process.HasExited ? process.ExitCode : null;
             attempt.Operation = output.Operation;
             attempt.Path = output.Path;
+            attempt.Failures = output.Failures;
+            attempt.Fault = output.Fault;
             attempt.Rows = output.Lines.Count;
             attempt.Done = output.Done;
             attempt.Torn = output.Torn;
@@ -267,6 +272,12 @@ internal static class FixtureReader
             {
                 attempt.Stop = WorkerStop.WorkerFailure;
                 throw new InvalidOperationException("The worker reported a failure.");
+            }
+
+            if (output.Fault is not null)
+            {
+                attempt.Stop = WorkerStop.Protocol;
+                throw new InvalidOperationException("Worker fault without failure exit.");
             }
 
             if (output.Done && code == 0)

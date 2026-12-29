@@ -69,27 +69,29 @@ internal sealed class RunReport
         var executed = accounted && results.All(r => !r.Incomplete && (_set.InProcess || r.History is [{ Stop: WorkerStop.Completed, Done: true }]));
         var observed = executed && results.All(Observed);
         var stale = _set.Subset ? [] : baseline.Fixtures.Except(scope.Names).Order(StringComparer.Ordinal).ToArray();
-        var agreement = stale.Length == 0 && results.Count != 0 && results.All(r => baseline.Compare(r).Count == 0);
+        var invalid = results.Where(r => r.InvalidEvidence).Select(r => r.Fixture.Name).ToArray();
+        var agreement = invalid.Length == 0 && stale.Length == 0 && results.Count != 0 && results.All(r => baseline.Compare(r).Count == 0);
         var inventory = results.Select(InventoryLine).ToArray();
         var verification = _inventory is null ? "unverified" : accounted && inventory.SequenceEqual(_inventory) ? "matched" : "different";
         var eligible = executed && !_set.InProcess && verification == "matched" && agreement;
         var mode = _set.InProcess ? "debug" : _set.Subset ? "subset" : _inventory is null ? "regression" : "qualification";
         var status = $"{format.Name} {mode}, {results.Count}/{scope.Selected.Count} judged, scope accounted {accounted}, " +
-            $"execution complete {executed}, fully observed {observed}, inventory {verification}, baseline agrees on available rows {agreement}.";
+            $"execution complete {executed}, fully observed {observed}, invalid evidence {invalid.Length}, inventory {verification}, baseline agrees on available rows {agreement}.";
         Console.WriteLine(status);
 
         if (_folder is not null)
         {
             var proposal = baseline.With(results, baseline.Fixtures.ToHashSet(StringComparer.Ordinal));
-            CorpusReport.Write(_folder, format, results, baseline, proposal, $"\n{status} {Baseline.FileName} is a proposal only.", stale);
+            var warning = invalid.Length == 0 ? "" : $"\n\nDiagnostic verdicts only for invalid observations in {string.Join(", ", invalid)}.";
+            CorpusReport.Write(_folder, format, results, baseline, proposal, $"\n{status} {Baseline.FileName} is a proposal only.{warning}", stale);
             File.WriteAllLines(Path.Combine(_folder, "coverage.jsonl"), inventory);
             var final = Path.Combine(_folder, "completion.json");
             using (var stream = new FileStream(final + ".partial", FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                JsonSerializer.Serialize(stream, new
+                HalfPairs.WriteJson(stream, new
                 {
                     _set.RunId, _set.Format, Mode = mode, _set.Requested, Discovered = scope.Names, scope.Problems, Runnable = scope.Runnable,
-                    ScopeAccounted = accounted, ExecutionComplete = executed, FullyObserved = observed,
+                    InvalidEvidence = invalid, ScopeAccounted = accounted, ExecutionComplete = executed, FullyObserved = observed,
                     Inventory = verification, BaselineAgreement = agreement, Stale = stale, EligibleForRunnerCheck = eligible,
                     Fixtures = scope.Selected.Select(name => Evidence(name, jobs.GetValueOrDefault(name), baseline))
                 });
@@ -121,6 +123,11 @@ internal sealed class RunReport
         NotTested = result.Cases.Where(c => c.Verdict == Verdict.NotTested).Select(c => c.Case)
     });
 
+    private static object? Details(FailureLog? log) => log is null ? null : new
+    {
+        log.Counts, log.Invalid, log.Examples
+    };
+
     private object Evidence(string name, FixtureExecution? job, Baseline baseline)
     {
         var result = job?.Result;
@@ -130,14 +137,16 @@ internal sealed class RunReport
             Name = name, Expected = scope.Cases.GetValueOrDefault(name),
             State = job?.State ?? (scope.Errors.ContainsKey(name) ? "invalid" : "not-started"),
             Requested = job?.Requested ?? false, Error = job?.Error ?? scope.Errors.GetValueOrDefault(name),
+            result?.InvalidEvidence, job?.Fault, InProcess = Details(job?.InProcessFailures),
             Attempts = job?.Attempts.Select(a => new
             {
-                Stop = a.Stop.ToString(), a.Final, a.SkipKeys, a.ExitCode, a.Deadline, a.Operation, Path = a.Path is null ? null : HalfPairs.Escape(a.Path), a.Rows, a.Done, a.Torn, a.Error
+                Stop = a.Stop.ToString(), a.Fault, Observations = Details(a.Failures), a.Final, a.SkipKeys,
+                a.ExitCode, a.Deadline, a.Operation, a.Path, a.Rows, a.Done, a.Torn, a.Error
             }),
             ExpectedOpen = result?.Fixture.Open.ToString(), result?.Coverage.WorkerOpened, result?.Opened, result?.OpenError,
             result?.Coverage.Completed, result?.Incomplete,
             SkippedKeys = job?.Attempts.LastOrDefault()?.SkipKeys,
-            Events = result?.Events.Select(e => new { e.Kind, e.Operation, Path = HalfPairs.Escape(e.Path), What = HalfPairs.Escape(e.What) }),
+            result?.Events,
             Cases = result?.Cases.Select(c => new { c.Case, c.VerdictText, c.Kinds, c.Answer }),
             Changes = result is null ? null : baseline.Compare(result)
         };

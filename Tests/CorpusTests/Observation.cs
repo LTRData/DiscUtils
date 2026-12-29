@@ -51,6 +51,8 @@ public sealed class Observation
     private readonly Lazy<ILookup<string, ExpectedObject>> _expectedByFolder;
     private readonly int _limit;
     private JsonObject? _current;
+    internal FailureLog Failures { get; } = new();
+    internal string Phase { get; set; } = "adapter";
     private int _count;
     private bool _mountStarted;
     private long _progress = Environment.TickCount64;
@@ -97,17 +99,20 @@ public sealed class Observation
     /// <summary>
     /// Runs one operation on the reader. An exception becomes an error of the object, and false is returned. The operation is one of those
     /// that the guide counts: lstat for the type and the metadata, readdir, open, read, readlink.
+    /// A diagnostic error entry alone cannot make an invalid observation conformant.
     /// </summary>
     public bool Step(string operation, JsonObject line, Action action)
     {
         var path = line == Volume ? VolumePath : Judge.PathOf(line);
         if (_skip.TryGetValue((operation, path), out var reason))
         {
-            Fail(line, operation, reason);
+            SetError(line, operation, reason);
             return false;
         }
 
         Begin(operation, path);
+        var previous = Phase;
+        Phase = "operation";
         try
         {
             action();
@@ -115,22 +120,31 @@ public sealed class Observation
         }
         catch (Exception e)
         {
-            Fail(line, operation, Text(e));
+            Record(FailureEvidence.From(e, Phase, operation, path));
+            SetError(line, operation, Text(e));
             if (e is OutOfMemoryException)
             {
-                Report("memory", operation, path, e.Message);
+                Report("memory", operation, path, FailureEvidence.Bound(e.Message));
             }
 
             return false;
         }
         finally
         {
+            Phase = previous;
             Progress();
         }
     }
 
     /// <summary>Gives the object an error at an operation.</summary>
     public void Fail(JsonObject line, string operation, string what)
+    {
+        Record(new("explicit", operation, line == Volume ? VolumePath : Judge.PathOf(line), FailureKind.Explicit,
+            string.Empty, string.Empty, FailureEvidence.Bound(what)));
+        SetError(line, operation, what);
+    }
+
+    private static void SetError(JsonObject line, string operation, string what)
     {
         if (line["errors"] is not JsonObject errors)
         {
@@ -152,10 +166,14 @@ public sealed class Observation
         Stream? stream = null;
         if (Step("open", line, () => stream = open()))
         {
+            var previous = Phase;
             using (stream)
             {
                 Step("read", line, () => line["content"] = Hash(line, stream!));
+                Phase = "stream-disposal";
             }
+
+            Phase = previous;
         }
     }
 
@@ -174,6 +192,7 @@ public sealed class Observation
         }
         catch (Exception e)
         {
+            Record(FailureEvidence.From(e, "open", Mount, VolumePath));
             Report(e is OutOfMemoryException ? "memory" : "refused", Mount, VolumePath, Text(e));
             reader = default;
             return false;
@@ -181,6 +200,17 @@ public sealed class Observation
         finally
         {
             Progress();
+        }
+    }
+
+    internal void Record(FailureEvidence item)
+    {
+        lock (_output)
+        {
+            if (Failures.Add(item))
+            {
+                Write("? " + HalfPairs.ToJson(item));
+            }
         }
     }
 
@@ -232,7 +262,7 @@ public sealed class Observation
         }
     }
 
-    internal static string Text(Exception e) => $"{e.GetType().Name}: {e.Message}";
+    internal static string Text(Exception e) => $"{e.GetType().Name}: {FailureEvidence.Bound(e.Message)}";
 
     private static List<ExpectedObject> ExpectedObjects(ICorpusFormat format, Fixture fixture)
     {
@@ -300,6 +330,7 @@ public sealed class Observation
 
     private JsonObject Hash(JsonObject line, Stream stream)
     {
+        Phase = "projection";
         var size = (long)line["size"]!;
         var contents = ContentsOf(line, size);
         if (contents.Count == 0)
@@ -317,6 +348,7 @@ public sealed class Observation
         {
             // Two answers with the same holes can leave different ranges undefined. The hash of the one that is right stands for both.
             var found = sameHoles.Select(content => (Content: content, Hash: HashOf(stream, size, content))).ToList();
+            Phase = "projection";
             var (first, hash) = found.Find(f => f.Hash == (string?)f.Content["sha256"]) is { Content: not null } right ? right : found[0];
             hashes.Add(new JsonObject { ["holes"] = first["holes"]?.DeepClone(), ["sha256"] = hash });
         }
@@ -384,11 +416,13 @@ public sealed class Observation
             var end = Math.Min(offset, size);
             if (at < end)
             {
+                Phase = "seek";
                 stream.Position = at;
             }
 
             while (at < end)
             {
+                Phase = "content";
                 var read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, end - at));
                 Progress();
                 if (read <= 0)
@@ -396,6 +430,7 @@ public sealed class Observation
                     return "the content ends early";
                 }
 
+                Phase = "projection";
                 digest.AppendData(buffer, 0, read);
                 at += read;
             }
@@ -416,6 +451,7 @@ public sealed class Observation
             var end = length > size - offset ? size : offset + length;
             foreach (var start in new[] { offset, Math.Max(offset, end - HoleSample) }.Distinct())
             {
+                Phase = "seek";
                 stream.Position = start;
                 if (stream.Position != start)
                 {
@@ -423,6 +459,7 @@ public sealed class Observation
                 }
 
                 var sample = buffer.AsSpan(0, (int)Math.Min(HoleSample, end - start));
+                Phase = "content";
                 var read = stream.ReadAtLeast(sample, sample.Length, throwOnEndOfStream: false);
                 Progress();
                 if (sample[..read].IndexOfAnyExcept((byte)0) is >= 0 and var index)
