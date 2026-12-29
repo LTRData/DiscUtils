@@ -151,7 +151,7 @@ public sealed class FailureEvidenceTests : IDisposable
         Assert.True(result.InvalidEvidence);
         Assert.Empty(Baseline.Empty.With([result], new HashSet<string>()).Fixtures);
         var file = Path.Combine(_made.Folder, "prior.tsv");
-        File.WriteAllText(file, "retry\tA\twrong\tsize\n");
+        File.WriteAllText(file, "# fixture\tcase\tverdict\tkinds\nretry\tA\twrong\tsize\n");
         var prior = Baseline.Load(file);
         var proposal = prior.With([result], new HashSet<string>());
         proposal.Write(file);

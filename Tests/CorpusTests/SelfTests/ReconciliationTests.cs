@@ -64,7 +64,7 @@ public sealed class ReconciliationTests : IDisposable
     public void FailedAndHiddenObservationsCannotRetireNamedOrDashFailures()
     {
         var file = Path.Combine(_made.Folder, "prior.tsv");
-        File.WriteAllText(file, "a\tX\twrong\tsize\na\t-\twrong\textra\n");
+        File.WriteAllText(file, "# fixture\tcase\tverdict\tkinds\na\tX\twrong\tsize\na\t-\twrong\textra\n");
         var prior = Baseline.Load(file);
         var fixture = _made.Add("a", $"{{'open':'ok','cases':[{Named}]}}", [TemporarySet.Volume, "{'path':'/a','hidden':true}"]);
         var result = Judge.Of(new SelfTestFormat(), fixture, new(true, null, [TemporarySet.Json(TemporarySet.Volume)], [], true, 1));
@@ -152,12 +152,12 @@ public sealed class ReconciliationTests : IDisposable
         var set = Reporting();
         using (var run = new CorpusRun<SelfTestFormat>(set, Baseline.Empty, 1))
         {
-            Assert.Throws<IOException>(() => new RunReport(set));
+            Assert.Throws<IOException>(() => Report(set, Baseline.Empty));
             Assert.False(File.Exists(Path.Combine(Folder(set), "completion.json")));
         }
 
         Assert.Equal("not-started", (string?)Completion(set)["Fixtures"]![0]!["State"]);
-        Assert.Throws<IOException>(() => new RunReport(set));
+        Assert.Throws<IOException>(() => Report(set, Baseline.Empty));
         var next = Reporting();
         using (var run = new CorpusRun<SelfTestFormat>(next, Baseline.Empty, 1))
         {
@@ -187,18 +187,18 @@ public sealed class ReconciliationTests : IDisposable
         var inventory = Path.Combine(Folder(first), "coverage.jsonl");
         File.Delete(Path.Combine(_made.Folder, "b.manifest.json"));
         var next = Reporting(inventory);
-        var pinned = new CorpusRun<SelfTestFormat>(next, Baseline.Empty, 6);
-        await pinned.Result("a");
-        Assert.Throws<InvalidDataException>(pinned.Dispose);
-        Assert.Equal("different", (string?)Completion(next)["Inventory"]);
+        var baseline = Baseline.Load(Path.Combine(Folder(first), Baseline.FileName));
+        Assert.Throws<InvalidDataException>(() => new CorpusRun<SelfTestFormat>(next, baseline, 6));
+        Assert.False(File.Exists(Path.Combine(Folder(next), "completion.json")));
     }
 
     [Fact]
     public void ANewlyHiddenCaseChangesTheInventoryWithoutChangingTheFailureList()
     {
         var fixture = _made.Add("a", $"{{'open':'ok','cases':[{Named}]}}", [TemporarySet.Volume, "{'path':'/a'}"]);
+        BaselineIntegrityTests.PinListing(_made);
         var original = Reporting();
-        var report = new RunReport(original);
+        var report = Report(original, Baseline.Empty);
         var format = new SelfTestFormat();
         var job = new FixtureExecution("a") { Requested = true, State = "judged" };
         var answer = new Answer(true, null, [TemporarySet.Json(TemporarySet.Volume), TemporarySet.Json("{'path':'/a'}")], [], true, 1);
@@ -207,15 +207,18 @@ public sealed class ReconciliationTests : IDisposable
         var inventory = Path.Combine(Folder(original), "coverage.jsonl");
 
         var next = Reporting(inventory);
-        var changed = new RunReport(next);
+        var baseline = Baseline.Load(Path.Combine(Folder(original), Baseline.FileName));
+        var changed = Report(next, baseline);
         File.WriteAllLines(Path.Combine(_made.Folder, "a.jsonl"), ["{\"volume\":{}}", "{\"path\":\"/a\",\"hidden\":true}"]);
         var hidden = new FixtureExecution("a") { Requested = true, State = "judged" };
         hidden.Source.SetResult(Judge.Of(format, next.Load("a"), answer));
-        Assert.Throws<InvalidDataException>(() => changed.Finish(format, new Dictionary<string, FixtureExecution> { ["a"] = hidden }, Baseline.Empty));
+        Assert.Throws<InvalidDataException>(() => changed.Finish(format, new Dictionary<string, FixtureExecution> { ["a"] = hidden }, baseline));
         var record = Completion(next);
         Assert.True((bool)record["BaselineAgreement"]!);
         Assert.Equal("different", (string?)record["Inventory"]);
     }
+
+    private static RunReport Report(CorpusSet set, Baseline baseline) => new(set, baseline, typeof(SelfTestFormat).Assembly, 1);
 
     private void Add(string name) => _made.Add(name, Empty, [TemporarySet.Volume], "'do=nothing'");
 

@@ -226,7 +226,7 @@ public sealed class JudgeTests : IDisposable
     public void TheBaselineTellsEachChange()
     {
         var file = System.IO.Path.Combine(_made.Folder, "known-failures.tsv");
-        System.IO.File.WriteAllLines(file, ["a\tA\twrong\tsize", "a\tGone\twrong\tsize", "a\t-\twrong\textra"]);
+        System.IO.File.WriteAllLines(file, ["# fixture\tcase\tverdict\tkinds", "a\tA\twrong\tsize", "a\tGone\twrong\tsize", "a\t-\twrong\textra"]);
         var baseline = Baseline.Load(file);
 
         IEnumerable<string> Changes(string a, string b) => baseline

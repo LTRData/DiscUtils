@@ -56,6 +56,7 @@ if ($files.Count -ne 1 -or (Get-FileHash -LiteralPath $inventoryPath).Hash -cne 
 }
 $record = Get-Content -LiteralPath $files[0].FullName -Raw -Encoding utf8 | ConvertFrom-Json
 if (([guid]$record.RunId).ToString('N') -cne $id -or $record.Format -cne $format -or
+    $record.InventoryHash -cne $pin -or !$record.CorpusHash -or !$record.BaselineHash -or
     $record.Mode -cne 'qualification' -or !$record.EligibleForRunnerCheck -or
     $record.Fixtures.Count -ne $expected.Count -or !$expected.SetEquals([string[]]$record.Fixtures.Name)) {
     throw 'Run identity, execution or coverage reconciliation failed.'

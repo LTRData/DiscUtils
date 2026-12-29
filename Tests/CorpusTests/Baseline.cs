@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace CorpusTests;
 
@@ -75,24 +77,89 @@ public sealed class Baseline
         }
     }
 
-    /// <summary>Reads the list. A file that does not exist is an empty list.</summary>
+    private string? SourceFile { get; init; }
+    internal string? Digest { get; private init; }
+    internal string State => Digest is null ? "missing" : _failures.Count == 0 ? "empty" : "present";
+
+    internal bool Unchanged() => SourceFile is not null && Digest == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(SourceFile)));
+
+    /// <summary>Reads a strict UTF-8 four-column failure list. A missing file compares as empty for development only.</summary>
+    /// <exception cref="InvalidDataException">Malformed header, row or duplicate fixture/case pair.</exception>
     public static Baseline Load(string? file)
     {
-        var failures = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
-        foreach (var line in File.Exists(file) ? File.ReadLines(file) : [])
+        if (file is null)
         {
-            if (line.Length > 0 && line[0] != '#')
+            return Empty;
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(file);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Empty;
+        }
+
+        using var reader = new StringReader(new UTF8Encoding(false, true).GetString(bytes));
+        if (reader.ReadLine() is not { } header || header != Header && header != "\uFEFF" + Header)
+        {
+            throw new InvalidDataException($"Invalid baseline header in {file}.");
+        }
+
+        var failures = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var number = 1;
+        while (reader.ReadLine() is { } line)
+        {
+            number++;
+            if (line.Split('\t') is not [var name, var id, var verdict, var kinds]
+                || !CorpusSet.ValidKey(name) || name.StartsWith('#') || name.Contains(';') || !CorpusSet.ValidKey(id)
+                || verdict is not ("wrong" or "hang" or "crash") || !ValidKinds(kinds)
+                || !Cases(failures, name).TryAdd(id, Text(verdict, kinds)))
             {
-                var columns = line.Split('\t');
-                Cases(failures, columns[0]).Add(columns[1], Text(columns[2], columns[3]));
+                throw new InvalidDataException($"Invalid or duplicate baseline entry in {file} at line {number}.");
             }
         }
 
-        return new(failures);
+        return new(failures) { Digest = Convert.ToHexString(SHA256.HashData(bytes)), SourceFile = Path.GetFullPath(file) };
     }
 
+    private static bool ValidKinds(string kinds)
+    {
+        var fields = kinds.Split(',');
+        return fields.All(field => CorpusSet.ValidKey(field) && field == field.Trim() && !field.Contains(" [", StringComparison.Ordinal))
+            && fields.Distinct(StringComparer.Ordinal).Count() == fields.Length;
+    }
+
+    internal IEnumerable<string> StaleKeys(CorpusSet set)
+    {
+        foreach (var (fixture, cases) in _failures)
+        {
+            if (set.Scope.Cases.TryGetValue(fixture, out var ids))
+            {
+                foreach (var id in cases.Keys.Except(ids, StringComparer.Ordinal).Where(id => id != Judge.NoCase))
+                {
+                    yield return $"{fixture}/{id}";
+                }
+            }
+            else if (!set.Subset)
+            {
+                yield return fixture;
+            }
+        }
+    }
+
+    // A prior termination needs separate review. A gap in a previously failing field can hide a difference.
+    private static bool Comparable(FixtureResult result, string id, string previous) =>
+        result.CanClear(id) && previous.StartsWith("wrong [", StringComparison.Ordinal)
+        && !previous[7..^1].Split(',').Any(field => result.Coverage.Gaps.Any(gap => gap.Field == field));
+
     /// <summary>This list with the results of a run in it. Invalid observations cannot replace existing lines. Fixtures that did not run keep their lines when they are in <paramref name="kept" />.</summary>
-    public Baseline With(IEnumerable<FixtureResult> results, IReadOnlySet<string> kept)
+    public Baseline With(IEnumerable<FixtureResult> results, IReadOnlySet<string> kept) =>
+        Project(results, kept, false);
+
+    internal Baseline Project(IEnumerable<FixtureResult> results, IReadOnlySet<string> kept, bool retainAll)
     {
         var failures = _failures.Where(f => kept.Contains(f.Key)).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
         foreach (var result in results)
@@ -115,9 +182,9 @@ public sealed class Baseline
                 var current = result.Cases.ToDictionary(c => c.Case, StringComparer.Ordinal);
                 foreach (var (id, value) in previous)
                 {
-                    if (current.TryGetValue(id, out var row)
-                        ? row.Verdict == Verdict.NotTested || row.Verdict == Verdict.Right && !result.CanClear(id)
-                        : id != Judge.NoCase || !result.CanClear(id))
+                    if (retainAll || (current.TryGetValue(id, out var row)
+                        ? row.Verdict == Verdict.NotTested || !Comparable(result, id, value)
+                        : id != Judge.NoCase || !Comparable(result, id, value)))
                     {
                         Cases(failures, name).Add(id, value);
                     }
@@ -126,7 +193,7 @@ public sealed class Baseline
 
             foreach (var verdict in result.Cases.Where(c => !c.IsFine))
             {
-                Cases(failures, result.Fixture.Name).Add(verdict.Case, Text(verdict));
+                Cases(failures, name).TryAdd(verdict.Case, Text(verdict));
             }
         }
 
@@ -150,7 +217,7 @@ public sealed class Baseline
         foreach (var verdict in result.Cases)
         {
             var before = known.GetValueOrDefault(verdict.Case);
-            var now = before is not null && verdict.Verdict == Verdict.Right && !result.CanClear(verdict.Case)
+            var now = before is not null && verdict.Verdict == Verdict.Right && !Comparable(result, verdict.Case, before)
                 ? "not-tested" : verdict.IsFine ? verdict.VerdictText : Text(verdict);
             if (before is null ? !verdict.IsFine : before != now)
             {
@@ -160,7 +227,7 @@ public sealed class Baseline
 
         // The cases of the list that the result has no verdict for: objects without a case have one only when they differ.
         changes.AddRange(known.Where(k => result.Cases.All(c => c.Case != k.Key))
-            .Select(k => new Change(k.Key, k.Value, k.Key != Judge.NoCase ? "no such case" : result.CanClear(k.Key) ? "right" : "not-tested")));
+            .Select(k => new Change(k.Key, k.Value, k.Key != Judge.NoCase ? "no such case" : Comparable(result, k.Key, k.Value) ? "right" : "not-tested")));
         return changes;
     }
 

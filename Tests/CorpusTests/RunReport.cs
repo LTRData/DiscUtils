@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 
 namespace CorpusTests;
@@ -25,27 +26,37 @@ internal sealed class RunReport
 {
     private readonly CorpusSet _set;
     private readonly string? _folder;
-    private readonly string[]? _inventory;
+    private readonly QualificationIdentity? _identity;
 
-    internal RunReport(CorpusSet set)
+    internal RunReport(CorpusSet set, Baseline baseline, Assembly adapter, int parallel)
     {
         _set = set;
         if (set.Report is { } root)
         {
             _folder = Path.Combine(root, set.Format, $"net{Environment.Version.ToString(2)}", set.RunId.ToString("N"));
+            if (Directory.Exists(_folder))
+            {
+                throw new IOException($"Report directory already exists: {_folder}.");
+            }
+
             Directory.CreateDirectory(_folder);
             using var start = new FileStream(Path.Combine(_folder, "started.json"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
             JsonSerializer.Serialize(start, new { set.RunId, set.Format, set.Requested, set.Subset, set.InProcess });
         }
 
-        if (set.Inventory is { } path)
+        if (set.Inventory is not null)
         {
             if (_folder is null || set.Subset || set.InProcess)
             {
                 throw new InvalidOperationException("Qualification needs an isolated, unfiltered run and a report directory.");
             }
 
-            _inventory = File.ReadAllLines(path);
+            _identity = new(set, baseline);
+        }
+
+        if (_folder is not null)
+        {
+            QualificationIdentity.Record(_folder, set, baseline, adapter, parallel, _identity);
         }
     }
 
@@ -72,18 +83,31 @@ internal sealed class RunReport
         var invalid = results.Where(r => r.InvalidEvidence).Select(r => r.Fixture.Name).ToArray();
         var agreement = invalid.Length == 0 && stale.Length == 0 && results.Count != 0 && results.All(r => baseline.Compare(r).Count == 0);
         var inventory = results.Select(InventoryLine).ToArray();
-        var verification = _inventory is null ? "unverified" : accounted && inventory.SequenceEqual(_inventory) ? "matched" : "different";
+        string? identityError = null;
+        try
+        {
+            _identity?.Recheck(_set, baseline);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            identityError = $"{e.GetType().Name}: {e.Message}";
+        }
+
+        var verification = _identity is null ? "unverified"
+            : identityError is null && accounted && inventory.SequenceEqual(_identity.Lines) ? "matched" : "different";
         var eligible = executed && !_set.InProcess && verification == "matched" && agreement;
-        var mode = _set.InProcess ? "debug" : _set.Subset ? "subset" : _inventory is null ? "regression" : "qualification";
+        var mode = _set.InProcess ? "debug" : _set.Subset ? "subset" : _identity is null ? "regression" : "qualification";
         var status = $"{format.Name} {mode}, {results.Count}/{scope.Selected.Count} judged, scope accounted {accounted}, " +
             $"execution complete {executed}, fully observed {observed}, invalid evidence {invalid.Length}, inventory {verification}, baseline agrees on available rows {agreement}.";
         Console.WriteLine(status);
 
         if (_folder is not null)
         {
-            var proposal = baseline.With(results, baseline.Fixtures.ToHashSet(StringComparer.Ordinal));
+            var retainAll = verification != "matched" || !executed;
+            var proposal = baseline.Project(results, baseline.Fixtures.ToHashSet(StringComparer.Ordinal), retainAll);
+            var retention = retainAll ? " All prior failures retained because execution or identity is unverified." : "";
             var warning = invalid.Length == 0 ? "" : $"\n\nDiagnostic verdicts only for invalid observations in {string.Join(", ", invalid)}.";
-            CorpusReport.Write(_folder, format, results, baseline, proposal, $"\n{status} {Baseline.FileName} is a proposal only.{warning}", stale);
+            CorpusReport.Write(_folder, format, results, baseline, proposal, $"\n{status} {Baseline.FileName} is a proposal only.{retention}{warning}", stale);
             File.WriteAllLines(Path.Combine(_folder, "coverage.jsonl"), inventory);
             var final = Path.Combine(_folder, "completion.json");
             using (var stream = new FileStream(final + ".partial", FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -91,6 +115,8 @@ internal sealed class RunReport
                 HalfPairs.WriteJson(stream, new
                 {
                     _set.RunId, _set.Format, Mode = mode, _set.Requested, Discovered = scope.Names, scope.Problems, Runnable = scope.Runnable,
+                    IdentityError = identityError, _identity?.InventoryHash, _identity?.CorpusHash, BaselineHash = baseline.Digest,
+                    BaselineState = baseline.State, StaleKeys = baseline.StaleKeys(_set), RetainAllPrior = retainAll, PublicationEnabled = false,
                     InvalidEvidence = invalid, ScopeAccounted = accounted, ExecutionComplete = executed, FullyObserved = observed,
                     Inventory = verification, BaselineAgreement = agreement, Stale = stale, EligibleForRunnerCheck = eligible,
                     Fixtures = scope.Selected.Select(name => Evidence(name, jobs.GetValueOrDefault(name), baseline))
@@ -100,7 +126,7 @@ internal sealed class RunReport
             File.Move(final + ".partial", final);
         }
 
-        if (_inventory is not null && !eligible || jobs.Values.Any(j => !j.Requested && j.State == "faulted"))
+        if (_identity is not null && !eligible || jobs.Values.Any(j => !j.Requested && j.State == "faulted"))
         {
             throw new InvalidDataException(status);
         }

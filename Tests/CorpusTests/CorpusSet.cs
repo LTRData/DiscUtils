@@ -105,11 +105,13 @@ public sealed class CorpusSet
         return loaded;
     }
 
-    private Fixture Read(string name, out string digest)
+    private Fixture Read(string name, out string digest) => new(this, name, ReadManifest(name, out digest));
+
+    internal JsonObject ReadManifest(string name, out string digest)
     {
         var bytes = File.ReadAllBytes(Path.Combine(ManifestFolder, name + ManifestSuffix));
         digest = Convert.ToHexString(SHA256.HashData(bytes));
-        return new(this, name, JsonNode.Parse(bytes)!.AsObject());
+        return JsonNode.Parse(bytes)!.AsObject();
     }
 
     /// <summary>Opens a listing or an image: the file itself, or its published form &lt;file&gt;.zst.</summary>
@@ -147,10 +149,12 @@ public sealed class CorpusSet
 
     private static string? Setting(string variable) => Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value ? value : null;
 
-    private string? Find(string file) =>
+    internal IEnumerable<string> Candidates(string file) =>
         new[] { ManifestFolder, ImagesFolder }
             .SelectMany(folder => new[] { Path.Combine(folder, file), Path.Combine(folder, file + ".zst") })
-            .FirstOrDefault(File.Exists);
+            .Where(File.Exists);
+
+    private string? Find(string file) => Candidates(file).FirstOrDefault();
 
     private Discovery FindFixtures()
     {
@@ -230,5 +234,5 @@ public sealed class CorpusSet
         return scope;
     }
 
-    private static bool ValidKey(string key) => !string.IsNullOrWhiteSpace(key) && !key.Any(char.IsControl);
+    internal static bool ValidKey(string key) => !string.IsNullOrWhiteSpace(key) && !key.Any(char.IsControl);
 }

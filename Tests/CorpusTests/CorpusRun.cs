@@ -44,7 +44,7 @@ public sealed class CorpusRun<TFormat> : IDisposable
         _set = set;
         Baseline = baseline;
         _parallel = parallel;
-        _report = set is null ? null : new(set);
+        _report = set is null ? null : new(set, baseline, typeof(TFormat).Assembly, parallel);
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(cancel);
     }
 
