@@ -35,6 +35,9 @@ internal sealed class LogEntry
 {
     public const int LogSectorSize = 4 * Sizes.OneKiB;
 
+    // Largest 4 KiB-aligned entry size representable in a managed byte[] (below Array.MaxLength / Int32.MaxValue).
+    internal const uint MaxSupportedEntryLength = 0x7FFFF000u;
+
     private readonly List<Descriptor> _descriptors = [];
     private readonly LogEntryHeader _header;
 
@@ -85,7 +88,7 @@ internal sealed class LogEntry
         }
     }
 
-    public static bool TryRead(Stream logStream, out LogEntry entry)
+    public static bool TryRead(Stream logStream, Guid expectedLogGuid, out LogEntry entry)
     {
         var logLength = logStream.Length;
         var position = logStream.Position;
@@ -106,9 +109,9 @@ internal sealed class LogEntry
             || header.Reserved != 0
             || header.EntryLength < LogSectorSize
             || header.EntryLength % LogSectorSize != 0
-            || header.EntryLength > logLength
+            || (ulong)header.EntryLength > (ulong)logLength
             || header.Tail % LogSectorSize != 0
-            || header.Tail >= logLength
+            || (ulong)header.Tail >= (ulong)logLength
             || header.FlushedFileOffset % (ulong)Sizes.OneMiB != 0
             || header.FlushedFileOffset > (ulong)long.MaxValue
             || header.LastFileOffset % (ulong)Sizes.OneMiB != 0
@@ -118,15 +121,27 @@ internal sealed class LogEntry
             return false;
         }
 
-        var descriptorEnd = 64L + (long)header.DescriptorCount * 32L;
-        var dataPosLong = MathUtilities.RoundUp(descriptorEnd, LogSectorSize);
-        if (dataPosLong > header.EntryLength)
+        var descriptorEnd = 64UL + (ulong)header.DescriptorCount * 32UL;
+        var dataPosUlong = ((descriptorEnd + (ulong)LogSectorSize - 1UL) / (ulong)LogSectorSize) * (ulong)LogSectorSize;
+        if (dataPosUlong > header.EntryLength)
         {
             entry = null;
             return false;
         }
 
-        var entryLength = (int)header.EntryLength;
+        if (header.EntryLength > MaxSupportedEntryLength)
+        {
+            if (expectedLogGuid != Guid.Empty && header.LogGuid == expectedLogGuid)
+            {
+                throw new IOException(
+                    $"Unsupported VHDX log entry length ({header.EntryLength} bytes) exceeds maximum supported in-memory size");
+            }
+
+            entry = null;
+            return false;
+        }
+
+        var entryLength = checked((int)header.EntryLength);
         var logEntryBuffer = new byte[entryLength];
 
         headerBuffer.CopyTo(logEntryBuffer);
@@ -146,7 +161,7 @@ internal sealed class LogEntry
             return false;
         }
 
-        var dataPos = (int)dataPosLong;
+        var dataPos = checked((int)dataPosUlong);
 
         var descriptors = new List<Descriptor>();
         for (var i = 0; i < header.DescriptorCount; ++i)

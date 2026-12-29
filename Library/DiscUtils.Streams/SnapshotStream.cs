@@ -295,26 +295,18 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(count, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            var baseToRead = 0;
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactly so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
-
-                while (baseToRead < maxBaseToRead)
-                {
-                    var read = _baseStream.Read(buffer, offset + baseToRead, maxBaseToRead - baseToRead);
-                    if (read == 0)
-                    {
-                        break;
-                    }
-
-                    baseToRead += read;
-                }
+                _baseStream.ReadExactly(buffer, offset, baseToRead);
             }
 
+            // Explicitly zero only the portion extending beyond the base stream's length.
             if (baseToRead < toRead)
             {
                 Array.Clear(buffer, offset + baseToRead, toRead - baseToRead);
@@ -368,26 +360,18 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(buffer.Length, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            var baseToRead = 0;
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactlyAsync so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
-
-                while (baseToRead < maxBaseToRead)
-                {
-                    var read = await _baseStream.ReadAsync(buffer[baseToRead..maxBaseToRead], cancellationToken).ConfigureAwait(false);
-                    if (read == 0)
-                    {
-                        break;
-                    }
-
-                    baseToRead += read;
-                }
+                await _baseStream.ReadExactlyAsync(buffer.Slice(0, baseToRead), cancellationToken).ConfigureAwait(false);
             }
 
+            // Explicitly zero only the portion extending beyond the base stream's length.
             if (baseToRead < toRead)
             {
                 buffer.Span.Slice(baseToRead, toRead - baseToRead).Clear();
@@ -440,26 +424,18 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(buffer.Length, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            var baseToRead = 0;
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactly so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var maxBaseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
-
-                while (baseToRead < maxBaseToRead)
-                {
-                    var read = _baseStream.Read(buffer[baseToRead..maxBaseToRead]);
-                    if (read == 0)
-                    {
-                        break;
-                    }
-
-                    baseToRead += read;
-                }
+                _baseStream.ReadExactly(buffer.Slice(0, baseToRead));
             }
 
+            // Explicitly zero only the portion extending beyond the base stream's length.
             if (baseToRead < toRead)
             {
                 buffer.Slice(baseToRead, toRead - baseToRead).Clear();

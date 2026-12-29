@@ -107,61 +107,69 @@ public class LogReplayTest
     {
         const int blockSize = (int)(2 * Sizes.OneMiB);
         using var ms = new MemoryStream();
-        using (var disk = Disk.InitializeDynamic(ms, Ownership.None, 8 * Sizes.OneMiB))
+        using (var disk = Disk.InitializeDynamic(ms, Ownership.None, 4 * Sizes.OneGiB))
         {
             var block0 = new byte[4096];
             block0.AsSpan().Fill(0xAA);
             disk.Content.Position = 0;
             disk.Content.Write(block0, 0, block0.Length);
-
-            var block1 = new byte[4096];
-            block1.AsSpan().Fill(0x22);
-            disk.Content.Position = blockSize;
-            disk.Content.Write(block1, 0, block1.Length);
             disk.Content.Flush();
         }
 
+        // Pre-write two distinct 2 MiB payload blocks outside the log (MS-VHDX 2.3: log updates metadata only).
+        var block512FileOffset = MathUtilities.RoundUp(ms.Length, Sizes.OneMiB);
+        var block1024FileOffset = block512FileOffset + blockSize;
+        ms.SetLength(block1024FileOffset + blockSize);
+
+        var block512Payload = new byte[4096];
+        block512Payload.AsSpan().Fill(0xBB);
+        ms.Position = block512FileOffset;
+        ms.Write(block512Payload, 0, block512Payload.Length);
+
+        var block1024Payload = new byte[4096];
+        block1024Payload.AsSpan().Fill(0xCC);
+        ms.Position = block1024FileOffset;
+        ms.Write(block1024Payload, 0, block1024Payload.Length);
+
         var batOffset = GetBatOffset(ms);
-        var block0FileOffset = ReadBlockFileOffset(ms, batOffset, 0);
-        var block1FileOffset = ReadBlockFileOffset(ms, batOffset, 1);
         var activeHeaderOffset = GetActiveHeaderAndLogLocation(ms, out var logOffset, out var logLength);
         var logGuid = Guid.NewGuid();
         var fileLen = (ulong)ms.Length;
 
-        // Entry at 0 (Seq=10, Tail=0): obsolete entry that zeroes Block 0's first 4 KiB.
-        // If erroneously replayed, Block 0 would read back 0x00 instead of its persisted 0xAA.
+        // Entry at 0 (Seq=10, Tail=0): obsolete metadata entry zeroing BAT sector 0 (which maps Block 0 -> 0xAA).
+        // If erroneously replayed, Block 0 would become NotPresent (reading 0x00 instead of 0xAA).
         var obsoleteEntry = BuildZeroDescriptorLogEntry(
             tail: 0,
             sequenceNumber: 10,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)block0FileOffset,
+            targetFileOffset: (ulong)batOffset,
             zeroLength: 4096);
 
-        // Entry at 4096 (Seq=11, Tail=0): active tail entry writing 0xBB to Block 1's first 4 KiB.
-        var block1NewSector = new byte[4096];
-        block1NewSector.AsSpan().Fill(0xBB);
+        // Entry at 4096 (Seq=11, Tail=0): active tail entry updating BAT sector 1 (Block 512 -> 0xBB).
+        var batSector1 = new byte[4096];
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(block512FileOffset / Sizes.OneMiB) << 20) | 6UL, batSector1, 0);
         var activeTailEntry = BuildDataDescriptorLogEntry(
             tail: 0,
             sequenceNumber: 11,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)block1FileOffset,
-            sectorData: block1NewSector);
+            targetFileOffset: (ulong)(batOffset + 4096),
+            sectorData: batSector1);
 
-        // Entry at 12288 (Seq=12, Tail=4096): active head entry advancing Tail to 4096 and writing 0xCC to Block 1 + 4096.
-        var block1SecondSector = new byte[4096];
-        block1SecondSector.AsSpan().Fill(0xCC);
+        // Entry at 12288 (Seq=12, Tail=4096): active head entry advancing Tail to 4096 and updating BAT sector 2 (Block 1024 -> 0xCC).
+        var batSector2 = new byte[4096];
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(block1024FileOffset / Sizes.OneMiB) << 20) | 6UL, batSector2, 0);
         var activeHeadEntry = BuildDataDescriptorLogEntry(
             tail: 4096,
             sequenceNumber: 12,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)(block1FileOffset + 4096),
-            sectorData: block1SecondSector);
+            targetFileOffset: (ulong)(batOffset + 8192),
+            sectorData: batSector2);
 
         WriteCircularLogBytes(ms, logOffset, logLength, 0, obsoleteEntry);
         WriteCircularLogBytes(ms, logOffset, logLength, 4096, activeTailEntry);
@@ -173,8 +181,10 @@ public class LogReplayTest
             disk.Content.Position = 0;
             AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xAA);
 
-            disk.Content.Position = blockSize;
+            disk.Content.Position = 512L * blockSize;
             AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xBB);
+
+            disk.Content.Position = 1024L * blockSize;
             AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xCC);
         }
     }
@@ -182,18 +192,28 @@ public class LogReplayTest
     [Fact]
     public void ActiveLogSequenceHandlesCircularWraparoundAcrossLogEnd()
     {
+        const int blockSize = (int)(2 * Sizes.OneMiB);
         using var ms = new MemoryStream();
-        using (var disk = Disk.InitializeDynamic(ms, Ownership.None, 8 * Sizes.OneMiB))
+        using (var _ = Disk.InitializeDynamic(ms, Ownership.None, 4 * Sizes.OneGiB))
         {
-            var initial = new byte[4096];
-            initial.AsSpan().Fill(0x11);
-            disk.Content.Position = 0;
-            disk.Content.Write(initial, 0, initial.Length);
-            disk.Content.Flush();
         }
 
+        // Pre-write two payload blocks outside the log and publish them solely via BAT metadata log descriptors.
+        var block0FileOffset = MathUtilities.RoundUp(ms.Length, Sizes.OneMiB);
+        var block512FileOffset = block0FileOffset + blockSize;
+        ms.SetLength(block512FileOffset + blockSize);
+
+        var payloadA = new byte[4096];
+        payloadA.AsSpan().Fill(0xD1);
+        ms.Position = block0FileOffset;
+        ms.Write(payloadA, 0, payloadA.Length);
+
+        var payloadB = new byte[4096];
+        payloadB.AsSpan().Fill(0xD2);
+        ms.Position = block512FileOffset;
+        ms.Write(payloadB, 0, payloadB.Length);
+
         var batOffset = GetBatOffset(ms);
-        var block0FileOffset = ReadBlockFileOffset(ms, batOffset, 0);
         var activeHeaderOffset = GetActiveHeaderAndLogLocation(ms, out var logOffset, out var logLength);
         var logGuid = Guid.NewGuid();
         var fileLen = (ulong)ms.Length;
@@ -201,37 +221,37 @@ public class LogReplayTest
         // Place an 8 KiB entry at logLength - 4096 so its 4 KiB header sector is at the end of the log
         // and its 4 KiB data sector wraps around to log-relative offset 0.
         var tailOffset = (uint)(logLength - 4096);
-        var sectorA = new byte[4096];
-        sectorA.AsSpan().Fill(0xD1);
+        var batSector0 = new byte[4096];
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(block0FileOffset / Sizes.OneMiB) << 20) | 6UL, batSector0, 0);
         var wrappedTailEntry = BuildDataDescriptorLogEntry(
             tail: tailOffset,
             sequenceNumber: 20,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)block0FileOffset,
-            sectorData: sectorA);
+            targetFileOffset: (ulong)batOffset,
+            sectorData: batSector0);
 
-        // Next entry at log-relative offset 4096 (Seq=21, Tail=logLength-4096).
-        var sectorB = new byte[4096];
-        sectorB.AsSpan().Fill(0xD2);
+        // Next entry at log-relative offset 4096 (Seq=21, Tail=logLength-4096) updating BAT sector 1.
+        var batSector1 = new byte[4096];
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(block512FileOffset / Sizes.OneMiB) << 20) | 6UL, batSector1, 0);
         var wrappedHeadEntry = BuildDataDescriptorLogEntry(
             tail: tailOffset,
             sequenceNumber: 21,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)(block0FileOffset + 4096),
-            sectorData: sectorB);
+            targetFileOffset: (ulong)(batOffset + 4096),
+            sectorData: batSector1);
 
-        // Stale older entry from the same LogGuid at offset 12288 that must be ignored.
+        // Stale older entry from the same LogGuid at offset 12288 that would wipe BAT sector 0 if replayed.
         var staleOldEntry = BuildZeroDescriptorLogEntry(
             tail: 12288,
             sequenceNumber: 5,
             logGuid: logGuid,
             flushedFileOffset: fileLen,
             lastFileOffset: fileLen,
-            targetFileOffset: (ulong)block0FileOffset,
+            targetFileOffset: (ulong)batOffset,
             zeroLength: 4096);
 
         WriteCircularLogBytes(ms, logOffset, logLength, tailOffset, wrappedTailEntry);
@@ -243,6 +263,8 @@ public class LogReplayTest
         {
             disk.Content.Position = 0;
             AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xD1);
+
+            disk.Content.Position = 512L * blockSize;
             AssertAllBytesEqual(disk.Content.ReadExactly(4096), 0xD2);
         }
     }
@@ -463,11 +485,11 @@ public class LogReplayTest
     {
         const int blockSize = (int)(2 * Sizes.OneMiB);
         var rawFixture = CreateDirtyExpandableDynamicVhdxBytes(out _, out _);
-        Assert.Equal(4 * Sizes.OneMiB, rawFixture.Length);
+        Assert.Equal(6 * Sizes.OneMiB, rawFixture.Length);
 
-        // 1. Read-only recovery: must not alter 4 MiB source, must extend snapshot to 6 MiB,
-        //    and reads from unwritten extended sectors [4 KiB .. 2 MiB) must return deterministic zeroes
-        //    even when caller supplies dirty non-zero buffers across byte[], Span<byte> and Memory<byte>.
+        // 1. Read-only recovery: must not alter 6 MiB source, must extend snapshot to 8 MiB,
+        //    and reads from Block 512 (mapped by BAT log replay into the newly extended unwritten [6 MiB .. 8 MiB) region)
+        //    must return deterministic zeroes even when caller supplies dirty non-zero buffers across byte[], Span<byte> and Memory<byte>.
         var roSource = (byte[])rawFixture.Clone();
         using (var roStream = new MemoryStream(roSource, writable: false))
         using (var roFile = new DiskImageFile(roStream, Ownership.None))
@@ -480,30 +502,36 @@ public class LogReplayTest
             AssertAllBytesEqual(dirtyArray.AsSpan(0, 4096), 0xE5);
             AssertAllBytesEqual(dirtyArray.AsSpan(4096, 4096), 0x00);
 
+            var dirtyExtArray = new byte[4096];
+            dirtyExtArray.AsSpan().Fill(0xFF);
+            roDisk.Content.Position = 512L * blockSize;
+            Assert.Equal(4096, roDisk.Content.Read(dirtyExtArray, 0, dirtyExtArray.Length));
+            AssertAllBytesEqual(dirtyExtArray, 0x00);
+
             var dirtySpanBuf = new byte[4096];
             dirtySpanBuf.AsSpan().Fill(0xEE);
-            roDisk.Content.Position = blockSize - 4096;
+            roDisk.Content.Position = 512L * blockSize + blockSize - 4096;
             Assert.Equal(4096, roDisk.Content.Read(dirtySpanBuf.AsSpan()));
             AssertAllBytesEqual(dirtySpanBuf, 0x00);
 
             var dirtyAsyncBuf = new byte[4096];
             dirtyAsyncBuf.AsSpan().Fill(0xDD);
-            roDisk.Content.Position = 16384;
+            roDisk.Content.Position = 512L * blockSize + 16384;
             Assert.Equal(4096, await roDisk.Content.ReadAsync(dirtyAsyncBuf.AsMemory(), CancellationToken.None));
             AssertAllBytesEqual(dirtyAsyncBuf, 0x00);
         }
 
-        Assert.Equal(4 * Sizes.OneMiB, roSource.Length);
+        Assert.Equal(6 * Sizes.OneMiB, roSource.Length);
         Assert.True(rawFixture.AsSpan().SequenceEqual(roSource));
 
-        // 2. Writable recovery: expands backing stream to 6 MiB and initializes FreeSpaceTable post-replay
-        //    so subsequent allocations for Block 1 land at >= 6 MiB without colliding with Block 0 at 4 MiB.
+        // 2. Writable recovery: expands backing stream to 8 MiB and initializes FreeSpaceTable post-replay
+        //    so subsequent allocations for Block 1 land at >= 8 MiB without colliding with Block 0 (4 MiB) or Block 512 (6 MiB).
         using var rwStream = new MemoryStream();
         rwStream.Write(rawFixture, 0, rawFixture.Length);
 
         using (var rwDisk = new Disk(rwStream, Ownership.None))
         {
-            Assert.Equal(6 * Sizes.OneMiB, rwStream.Length);
+            Assert.Equal(8 * Sizes.OneMiB, rwStream.Length);
 
             var block1Patch = new byte[4096];
             block1Patch.AsSpan().Fill(0xF6);
@@ -512,10 +540,11 @@ public class LogReplayTest
             rwDisk.Content.Flush();
         }
 
-        Assert.Equal(8 * Sizes.OneMiB, rwStream.Length);
+        Assert.Equal(10 * Sizes.OneMiB, rwStream.Length);
         var batOffset = GetBatOffset(rwStream);
         Assert.Equal(4 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 0));
-        Assert.Equal(6 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 1));
+        Assert.Equal(6 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 512));
+        Assert.Equal(8 * Sizes.OneMiB, ReadBlockFileOffset(rwStream, batOffset, 1));
 
         using (var reopened = new Disk(rwStream, Ownership.None))
         {
@@ -525,6 +554,9 @@ public class LogReplayTest
 
             reopened.Content.Position = blockSize;
             AssertAllBytesEqual(reopened.Content.ReadExactly(4096), 0xF6);
+
+            reopened.Content.Position = 512L * blockSize;
+            AssertAllBytesEqual(reopened.Content.ReadExactly(4096), 0x00);
         }
     }
 
@@ -715,22 +747,87 @@ public class LogReplayTest
         Assert.Empty(instrumented.Events);
     }
 
-    private static byte[] CreateDirtyExpandableDynamicVhdxBytes(out Guid activeLogGuid, out Guid originalFileWriteGuid)
+    [Fact]
+    public void OversizedActiveLogEntryLengthFailsSafelyWithoutFallingBackToOlderSequence()
     {
-        using var ms = new MemoryStream();
-        using (var _ = Disk.InitializeDynamic(ms, Ownership.None, 8 * Sizes.OneMiB))
+        // Use a SparseMemoryStream so a 3 GiB log region requires only a few KiB of RAM.
+        using var sparse = new SparseMemoryStream();
+        using (var _ = Disk.InitializeDynamic(sparse, Ownership.None, 8 * Sizes.OneMiB))
         {
         }
 
-        // Empty dynamic VHDX is 4 MiB (headers + log + BAT + metadata, 0 blocks allocated).
-        var initialLength = ms.Length;
-        var expandedLength = initialLength + 2 * Sizes.OneMiB; // Allocate Block 0 at [4 MiB .. 6 MiB)
+        const long largeLogOffset = 4 * Sizes.OneMiB;
+        const uint largeLogLength = 0xC0000000u; // 3 GiB (> Int32.MaxValue)
+        var totalLength = largeLogOffset + largeLogLength;
+        sparse.SetLength(totalLength);
+
+        var activeHeaderOffset = GetActiveHeaderAndLogLocation(sparse, out _, out _);
+        var logGuid = Guid.NewGuid();
+
+        // Place a valid older active-LogGuid entry (Seq=1) at offset 0.
+        var olderValidEntry = BuildEmptyLogEntry(
+            tail: 0,
+            sequenceNumber: 1,
+            logGuid: logGuid,
+            flushedFileOffset: (ulong)totalLength,
+            lastFileOffset: (ulong)totalLength);
+        sparse.Position = largeLogOffset;
+        sparse.Write(olderValidEntry, 0, olderValidEntry.Length);
+
+        // Place a newer active-LogGuid entry header (Seq=2) at offset 4096 whose EntryLength exceeds Int32.MaxValue
+        // (2 GiB + 4 KiB = 0x80001000). Recovery must fail safely instead of attempting an invalid/oversized allocation
+        // or silently falling back to Seq=1.
+        var oversizedHeader = new byte[4096];
+        WriteLogEntryHeader(
+            oversizedHeader,
+            entryLength: 0x80001000u,
+            tail: 4096,
+            sequenceNumber: 2,
+            descriptorCount: 0,
+            logGuid: logGuid,
+            flushedFileOffset: (ulong)totalLength,
+            lastFileOffset: (ulong)totalLength);
+        sparse.Position = largeLogOffset + 4096;
+        sparse.Write(oversizedHeader, 0, oversizedHeader.Length);
+
+        SetHeaderLogGuid(sparse, activeHeaderOffset, logGuid, logLength: largeLogLength, logOffset: (ulong)largeLogOffset);
+
+        // Writable open must fail with IOException without clearing LogGuid or falling back to Seq=1.
+        Assert.Throws<IOException>(() => new DiskImageFile(sparse, Ownership.None));
+        Assert.Equal(logGuid, ReadHeaderLogGuid(sparse, activeHeaderOffset));
+    }
+
+    private static byte[] CreateDirtyExpandableDynamicVhdxBytes(out Guid activeLogGuid, out Guid originalFileWriteGuid)
+    {
+        const int blockSize = (int)(2 * Sizes.OneMiB);
+        using var ms = new MemoryStream();
+        using (var _ = Disk.InitializeDynamic(ms, Ownership.None, 4 * Sizes.OneGiB))
+        {
+        }
+
+        // Pre-write Block 0's payload at [4 MiB .. 6 MiB) directly in the file before BAT publishes it
+        // (MS-VHDX 2.3: log descriptors only update metadata such as BAT sectors, never payload blocks).
+        var block0FileOffset = MathUtilities.RoundUp(ms.Length, Sizes.OneMiB);
+        var initialLength = block0FileOffset + blockSize; // 6 MiB
+        var expandedLength = initialLength + blockSize;   // 8 MiB (extended via LastFileOffset for Block 512)
+        ms.SetLength(initialLength);
+
+        var payloadFirstSector = new byte[4096];
+        payloadFirstSector.AsSpan().Fill(0xE5);
+        ms.Position = block0FileOffset;
+        ms.Write(payloadFirstSector, 0, payloadFirstSector.Length);
+
         var batOffset = GetBatOffset(ms);
 
+        // Entry 1 (BAT sector 0): publish Block 0 -> 4 MiB | FullyPresent (6).
         ms.Position = batOffset;
-        var batSector = ms.ReadExactly(4096);
-        var block0BatEntry = ((ulong)(initialLength / Sizes.OneMiB) << 20) | 6UL;
-        EndianUtilities.WriteBytesLittleEndian(block0BatEntry, batSector, 0);
+        var batSector0 = ms.ReadExactly(4096);
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(block0FileOffset / Sizes.OneMiB) << 20) | 6UL, batSector0, 0);
+
+        // Entry 2 (BAT sector 1): publish Block 512 -> 6 MiB | FullyPresent (6) in the LastFileOffset-extended region.
+        ms.Position = batOffset + 4096;
+        var batSector1 = ms.ReadExactly(4096);
+        EndianUtilities.WriteBytesLittleEndian(((ulong)(initialLength / Sizes.OneMiB) << 20) | 6UL, batSector1, 0);
 
         var activeHeaderOffset = GetActiveHeaderAndLogLocation(ms, out var logOffset, out var logLength);
         ms.Position = activeHeaderOffset + 16;
@@ -745,23 +842,20 @@ public class LogReplayTest
             flushedFileOffset: (ulong)initialLength,
             lastFileOffset: (ulong)expandedLength,
             targetFileOffset: (ulong)batOffset,
-            sectorData: batSector);
+            sectorData: batSector0);
 
-        var payloadFirstSector = new byte[4096];
-        payloadFirstSector.AsSpan().Fill(0xE5);
         var entry2 = BuildDataDescriptorLogEntry(
             tail: 0,
             sequenceNumber: 2,
             logGuid: activeLogGuid,
             flushedFileOffset: (ulong)initialLength,
             lastFileOffset: (ulong)expandedLength,
-            targetFileOffset: (ulong)initialLength,
-            sectorData: payloadFirstSector);
+            targetFileOffset: (ulong)(batOffset + 4096),
+            sectorData: batSector1);
 
         WriteCircularLogBytes(ms, logOffset, logLength, 0, entry1);
         WriteCircularLogBytes(ms, logOffset, logLength, 8192, entry2);
 
-        // Synchronize both headers to the pre-crash active LogGuid state so inactive/active ordering is well-defined.
         SetHeaderLogGuid(ms, activeHeaderOffset, activeLogGuid);
         return ms.ToArray();
     }

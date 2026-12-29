@@ -1509,7 +1509,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
         for (long offset = 0; offset < logLength;)
         {
             logStream.Position = offset;
-            if (LogEntry.TryRead(logStream, out var logEntry))
+            if (LogEntry.TryRead(logStream, _header.LogGuid, out var logEntry))
             {
                 if (logEntry.LogGuid == _header.LogGuid)
                 {
