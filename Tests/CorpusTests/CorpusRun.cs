@@ -72,6 +72,8 @@ public sealed class CorpusRun<TFormat> : IDisposable
         }
     }
 
+    internal bool Candidate => _set?.Candidate == true;
+
     internal Baseline Baseline { get; }
 
     /// <summary>Waits for what the reader did with a fixture. The first call starts the reading of all.</summary>

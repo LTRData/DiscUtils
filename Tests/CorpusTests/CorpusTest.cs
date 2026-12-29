@@ -36,12 +36,20 @@ public abstract class CorpusTest<TFormat>(CorpusRun<TFormat> run) : IClassFixtur
     /// <summary>The names of the fixtures.</summary>
     public static IEnumerable<object[]> Fixtures => CorpusRun<TFormat>.Fixtures;
 
-    /// <summary>The verdicts of a fixture are those of the known failures.</summary>
+    /// <summary>Checks the evidence and, outside explicit candidate runs, agreement with the known failures.</summary>
     protected async Task Judge(string fixture)
     {
         var result = await run.Result(fixture);
         RunReport.PrintStatus(result);
-        result.AssertMatchesBaseline(run.Baseline);
+        if (run.Candidate)
+        {
+            // The runner reconciles comparison deltas separately. Execution failures still fail the run.
+            result.AssertValidEvidence();
+        }
+        else
+        {
+            result.AssertMatchesBaseline(run.Baseline);
+        }
     }
 
     /// <summary>Every file that a manifest of the set names is there.</summary>

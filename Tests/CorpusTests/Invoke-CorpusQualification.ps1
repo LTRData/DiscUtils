@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory)][string] $Assembly,
     [Parameter(Mandatory)][string] $Inventory,
-    [Parameter(Mandatory)][string] $Reports
+    [Parameter(Mandatory)][string] $Reports,
+    [switch] $Candidate
 )
 
 Set-StrictMode -Version Latest
@@ -31,6 +32,11 @@ $settings = @{
     DISCUTILS_CORPUS_RUN_ID = $id
     "DISCUTILS_CORPUS_$($format.ToUpperInvariant())_INVENTORY" = $inventoryPath
 }
+$mode = 'qualification'
+if ($Candidate) {
+    $mode = 'candidate'
+    $settings.DISCUTILS_CORPUS_CANDIDATE = $id
+}
 $previous = @{}
 try {
     foreach ($key in $settings.Keys) {
@@ -54,15 +60,18 @@ $files = @(Get-ChildItem -LiteralPath $root -File -Recurse -Filter completion.js
 if ($files.Count -ne 1 -or (Get-FileHash -LiteralPath $inventoryPath).Hash -cne $pin) {
     throw 'Missing or ambiguous completion evidence, or inventory changed during the run.'
 }
+$completionHash = (Get-FileHash -LiteralPath $files[0].FullName).Hash
 $record = Get-Content -LiteralPath $files[0].FullName -Raw -Encoding utf8 | ConvertFrom-Json
 if (([guid]$record.RunId).ToString('N') -cne $id -or $record.Format -cne $format -or
     $record.InventoryHash -cne $pin -or !$record.CorpusHash -or !$record.BaselineHash -or
-    $record.Mode -cne 'qualification' -or !$record.EligibleForRunnerCheck -or
+    $record.Mode -cne $mode -or !$record.EligibleForRunnerCheck -or
     $record.Fixtures.Count -ne $expected.Count -or !$expected.SetEquals([string[]]$record.Fixtures.Name)) {
     throw 'Run identity, execution or coverage reconciliation failed.'
 }
 
-[xml]$trx = Get-Content -LiteralPath (Join-Path $root run.trx) -Raw -Encoding utf8
+$trxPath = Join-Path $root run.trx
+$trxHash = (Get-FileHash -LiteralPath $trxPath).Hash
+[xml]$trx = Get-Content -LiteralPath $trxPath -Raw -Encoding utf8
 $results = @($trx.TestRun.Results.UnitTestResult)
 $facts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 [void]$facts.Add('SetIsComplete')
@@ -83,3 +92,37 @@ if ($facts.Count -or $expected.Count -or $trx.TestRun.ResultSummary.outcome -cne
     throw 'Runner did not finish both facts and all required fixtures.'
 }
 Write-Host "Reconciled $($results.Count) passing tests against $pin. Fully observed = $($record.FullyObserved)."
+
+if ($Candidate) {
+    # The receipt is the last artifact. An interrupted or failed runner cannot authorize promotion.
+    $folder = $files[0].DirectoryName
+    $candidatePath = Join-Path $folder candidate.tsv
+    if (!$record.CandidateHash -or $record.RetainAllPrior -or
+        (Get-FileHash -LiteralPath $candidatePath).Hash -cne $record.CandidateHash -or
+        (Get-FileHash -LiteralPath $record.Target).Hash -cne $record.BaselineHash -or
+        (Get-FileHash -LiteralPath $files[0].FullName).Hash -cne $completionHash -or
+        (Get-FileHash -LiteralPath $trxPath).Hash -cne $trxHash) {
+        throw 'Candidate evidence changed or is incomplete.'
+    }
+    $receipt = Join-Path $folder runner.json
+    $evidence = [ordered]@{
+        RunId = $id
+        Status = 'reconciled'
+        Passed = $results.Count
+        TrxHash = $trxHash
+        CompletionHash = $completionHash
+        IdentityHash = (Get-FileHash -LiteralPath (Join-Path $folder identity.json)).Hash
+    }
+    $stream = [IO.File]::Open("$receipt.partial", 'CreateNew', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($evidence | ConvertTo-Json -Compress))
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    [IO.File]::Move("$receipt.partial", $receipt)
+    Write-Host "Candidate only. Review comparison deltas in $folder before approving any hashes."
+    Write-Host "Prior $($record.BaselineHash) candidate $($record.CandidateHash) receipt $((Get-FileHash -LiteralPath $receipt).Hash)"
+}

@@ -37,6 +37,7 @@ public sealed class CorpusSet
     internal string? Report { get; init; }
     internal string? Inventory { get; init; }
     internal bool InProcess { get; init; }
+    internal bool Candidate { get; init; }
     internal Guid RunId { get; init; } = Guid.NewGuid();
 
     internal CorpusSet(string format, string manifestFolder, string? imagesFolder = null, IReadOnlyCollection<string>? only = null)
@@ -79,12 +80,20 @@ public sealed class CorpusSet
 
         var prefix = Variable(format);
         var only = Environment.GetEnvironmentVariable(prefix + "_ONLY") ?? Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_ONLY");
+        var runId = Setting("DISCUTILS_CORPUS_RUN_ID") is { } id ? Guid.Parse(id) : Guid.NewGuid();
+        var candidate = Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_CANDIDATE");
+        if (candidate is not null && (candidate != runId.ToString("N") || runId == Guid.Empty || Setting(prefix + "_INVENTORY") is null))
+        {
+            throw new InvalidOperationException("Candidate mode requires the qualification runner and a pinned inventory.");
+        }
+
         return new(format, folder, Environment.GetEnvironmentVariable(prefix + "_IMAGES"), only?.Split(';', StringSplitOptions.TrimEntries))
         {
             Report = Setting("DISCUTILS_CORPUS_REPORT"),
             Inventory = Environment.GetEnvironmentVariable(prefix + "_INVENTORY"),
             InProcess = Setting("DISCUTILS_CORPUS_INPROCESS") == "1",
-            RunId = Setting("DISCUTILS_CORPUS_RUN_ID") is { } id ? Guid.Parse(id) : Guid.NewGuid()
+            RunId = runId,
+            Candidate = candidate is not null
         };
     }
 

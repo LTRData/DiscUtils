@@ -33,9 +33,14 @@ public static class CorpusWorker
     /// <summary>The exit code when the test itself failed, and not the reader.</summary>
     internal const int Failed = 4;
 
-    /// <summary>Reads one fixture with a format of the assembly <paramref name="tests" />.</summary>
+    /// <summary>Runs a fixture worker or an explicit post-run baseline command from the adapter entry point.</summary>
     public static int Run(string[] args, Assembly tests)
     {
+        if (tests == Assembly.GetEntryAssembly() && args is ["--check-baseline" or "--promote-baseline", ..])
+        {
+            return BaselinePromotion.Run(args, tests);
+        }
+
         if (args is not [Switch, var formatName, var fixtureName])
         {
             Console.Error.WriteLine($"This is a test assembly: run it with dotnet test. (Its tests start it as {Switch} <format> <fixture>.)");

@@ -69,7 +69,7 @@ public sealed class Baseline
 
         try
         {
-            return new(file + ".lock", FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return new(file + ".lock", FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -77,7 +77,7 @@ public sealed class Baseline
         }
     }
 
-    private string? SourceFile { get; init; }
+    internal string? SourceFile { get; init; }
     internal string? Digest { get; private init; }
     internal string State => Digest is null ? "missing" : _failures.Count == 0 ? "empty" : "present";
 
@@ -201,12 +201,16 @@ public sealed class Baseline
     }
 
     /// <summary>Writes the list, sorted.</summary>
-    public void Write(string file)
+    public void Write(string file) => File.WriteAllText(file, SortedText());
+
+    internal byte[] Serialize() => new UTF8Encoding(false, true).GetBytes(SortedText());
+
+    private string SortedText()
     {
         var lines = _failures.SelectMany(f => f.Value.Select(c => (Fixture: f.Key, Case: c.Key, Failure: c.Value)))
             .OrderBy(l => l.Fixture, StringComparer.Ordinal).ThenBy(l => l.Case, StringComparer.Ordinal)
             .Select(l => $"{l.Fixture}\t{l.Case}\t{l.Failure[..^1].Replace(" [", "\t")}");
-        File.WriteAllText(file, string.Join('\n', lines.Prepend(Header)) + "\n");
+        return string.Join('\n', lines.Prepend(Header)) + "\n";
     }
 
     /// <summary>The cases of a fixture that are not as the list says: worse, of another kind, or right now.</summary>

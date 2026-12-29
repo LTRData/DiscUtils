@@ -75,6 +75,13 @@ public sealed record FixtureResult(Fixture Fixture, bool Opened, string? OpenErr
     /// <summary>Fails on invalid observations, exhausted budgets or changes relative to the known failures.</summary>
     public void AssertMatchesBaseline(Baseline baseline)
     {
+        AssertValidEvidence();
+        var changes = baseline.Compare(this);
+        Xunit.Assert.True(changes.Count == 0, Describe(changes));
+    }
+
+    internal void AssertValidEvidence()
+    {
         Xunit.Assert.True(!Events.Any(e => e.Kind == Judge.Timeout), $"{Fixture.Name}: worker reading budget exhausted.");
         if (InvalidEvidence)
         {
@@ -82,9 +89,6 @@ public sealed record FixtureResult(Fixture Fixture, bool Opened, string? OpenErr
                 .Select(f => $"{f.Phase} {f.Operation} {f.Path}: {f.Kind} {f.Type} ({f.Cause}) {f.Message}");
             Xunit.Assert.Fail(HalfPairs.Escape($"{Fixture.Name}: invalid observation evidence\n{string.Join('\n', causes)}"));
         }
-
-        var changes = baseline.Compare(this);
-        Xunit.Assert.True(changes.Count == 0, Describe(changes));
     }
 
     private string Describe(IReadOnlyList<Baseline.Change> changes)

@@ -83,7 +83,7 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS_ONLY` | Select an exact subset of fixtures in each configured format, separated by `;`. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
 | `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>/<run-id>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
-| `DISCUTILS_CORPUS_BASELINE` | Leave unset. Direct writes are disabled pending validated Windows-only promotion. |
+| `DISCUTILS_CORPUS_BASELINE` | Leave unset. Tests never publish baselines. Use the separate candidate and promotion workflow below. |
 | `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | Set to 1 to fail if this format has no dataset. |
 | `DISCUTILS_CORPUS_<FORMAT>_ONLY` | A format-specific selection takes precedence over the global selection and requires the format. |
 | `DISCUTILS_CORPUS_<FORMAT>_INVENTORY` | A reviewed coverage.jsonl for one isolated, unfiltered qualification. Set by the script below. |
@@ -97,7 +97,7 @@ A test is a fixture. It is read in a child process, so a reader that hangs, cras
 
 Unconfigured formats skip in ordinary CI. To exercise one format use its own folder or mark it required. Every requested name must match once. Empty tokens, duplicates and missing files fail even when running only the theory. Matching known hangs and crashes may pass regression comparison with incomplete execution. In-process debugging and filtered runs never qualify.
 
-Use a report directory to retain evidence. Each GUID directory is exclusive. A started.json without completion.json means interruption or unknown status. Read the completion record for selection errors, per-fixture states, attempts, cases and comparison deltas. The adjacent known-failures.tsv is a report-only projection. Runs with incomplete execution or unverified identity retain all prior failures, including changed or unselected rows. See the individual comparison deltas for current observations. Retention does not certify reproduction. Do not copy it over the project baseline. Shared framework baseline promotion remains disabled.
+Use a report directory to retain evidence. Each GUID directory is exclusive. A started.json without completion.json means interruption or unknown status. Read the completion record for selection errors, per-fixture states, attempts, cases and comparison deltas. The adjacent known-failures.tsv is a report-only projection. Runs with incomplete execution or unverified identity retain all prior failures, including changed or unselected rows. See the individual comparison deltas for current observations. Retention does not certify reproduction. Do not copy it over the project baseline. Only the separate Windows promotion command can publish a reviewed candidate.
 
 An expected refusal or operation failure describes observable behaviour. Even a data exception or I/O error cannot prove that a particular check ran. Unsupported operations and uncertain causes remain visible while the guide compares the observed behaviour. Explicit adapter errors have their own category. Clear programming faults, unsolicited cancellation, resource or dependency failures, known backing failures and framework faults invalidate the evidence. Inspect completion.json for worker and parent faults, per-attempt category counts and examples. An interrupted attempt can report only the examples delivered before termination. The worker retains up to three examples per category and limits their messages to 512 characters.
 
@@ -116,6 +116,20 @@ Qualification requires a stable read-only dataset throughout execution. Use one 
 Run below the solution with an existing reviewed baseline. Missing files compare as empty only for development. A header-only list represents an explicit empty baseline. Use UTF-8, the exact four-column header and unique fixture/case pairs with wrong, hang or crash and nonempty comma-separated kinds. Stale keys block qualification. An untested or obscured failure cannot count as fixed. Prior terminations need separate review even on a clean retry. No automatic bootstrap or termination waiver is available.
 
 The script assigns a fresh run ID and checks runner exit, completion identity, matching inventory, baseline agreement, both facts and each distinct passing fixture row in the TRX. Require successful script exit. Execution with reviewed exclusions still reports fully observed as false. Known terminations preclude qualification. Sharded reports may be compared externally as a disjoint union for analysis only.
+
+### Review and promote a corpus baseline
+
+Use the qualification command above with `-Candidate` and a private report root. Each run gets a new directory. Never set `DISCUTILS_CORPUS_CANDIDATE` yourself. The runner binds it to a fresh run ID. Ordinary qualification still requires baseline agreement. Candidate mode allows observed comparison changes while retaining all execution and inventory checks. An untested case, prior termination, unconfirmed removal, changed pin or incomplete run blocks generation. Existing reviewed gaps remain visible. A passing candidate run says nothing about baseline agreement or complete observation.
+
+Inspect `completion.json` for the per-fixture Changes, execution and coverage, compare `candidate.tsv` against the prior list, and review the TRX, `identity.json` and pin. Only a successful runner reconciliation emits `runner.json`. Treat reports without that receipt as incomplete. Use a trusted runner and private, immutable evidence. The receipt binds the hashes of completion, identity and TRX. It is not a signature. Human approval must cover this exact receipt and both TSV hashes independently. Never automatically feed generated hashes back into a promotion job.
+
+Run the same built adapter in the original checkout and runtime, with the original dataset variables. Use absolute paths and uppercase SHA-256 values from the reviewed evidence. This read-only command repeats the dataset preflight and checks the receipt and candidate.
+
+    dotnet Tests/Release/net10.0/CorpusTests.Ext4.dll --check-baseline <runner.json> <approved-inventory> <prior-sha256> <candidate-sha256> <receipt-sha256>
+
+After review, use `--promote-baseline` in place of `--check-baseline` with the same arguments on Windows. The destination is derived from the adapter project under the solution. Only an existing baseline on a local fixed NTFS volume is supported. Use a private checkout without redirection, links or concurrent editors. Hold the exclusive sibling lock through revalidation and replacement. No bootstrap, unchanged candidate, network share, copy fallback or acceptance of a stale baseline is supported.
+
+The command flushes and checks a unique sibling, replaces the existing file and verifies both destination and unique prior backup. No power-loss durability guarantee. Before replacement, failures may leave an uncommitted .new file. On interruption or ambiguous errors, preserve the .new and .bak files, compare all available bytes against both approved digests and investigate before retrying or restoring anything. A reporting error after verified replacement does not undo the operation. Review the resulting local diff separately. There is no automatic commit.
 
 ### Baseline and hosted verification
 

@@ -31,6 +31,11 @@ internal sealed class RunReport
     internal RunReport(CorpusSet set, Baseline baseline, Assembly adapter, int parallel)
     {
         _set = set;
+        if (set.Candidate && set.Inventory is null)
+        {
+            throw new InvalidOperationException("Candidates require qualification.");
+        }
+
         if (set.Report is { } root)
         {
             _folder = Path.Combine(root, set.Format, $"net{Environment.Version.ToString(2)}", set.RunId.ToString("N"));
@@ -95,20 +100,23 @@ internal sealed class RunReport
 
         var verification = _identity is null ? "unverified"
             : identityError is null && accounted && inventory.SequenceEqual(_identity.Lines) ? "matched" : "different";
-        var eligible = executed && !_set.InProcess && verification == "matched" && agreement;
-        var mode = _set.InProcess ? "debug" : _set.Subset ? "subset" : _identity is null ? "regression" : "qualification";
+        var complete = executed && !_set.InProcess && verification == "matched";
+        var eligible = complete && (_set.Candidate ? BaselinePromotion.Comparable(baseline, results) : agreement);
+        var mode = _set.InProcess ? "debug" : _set.Subset ? "subset" : _identity is null ? "regression" : _set.Candidate ? "candidate" : "qualification";
         var status = $"{format.Name} {mode}, {results.Count}/{scope.Selected.Count} judged, scope accounted {accounted}, " +
             $"execution complete {executed}, fully observed {observed}, invalid evidence {invalid.Length}, inventory {verification}, baseline agrees on available rows {agreement}.";
         Console.WriteLine(status);
 
         if (_folder is not null)
         {
-            var retainAll = verification != "matched" || !executed;
+            var retainAll = !complete || _set.Candidate && !eligible;
             var proposal = baseline.Project(results, baseline.Fixtures.ToHashSet(StringComparer.Ordinal), retainAll);
-            var retention = retainAll ? " All prior failures retained because execution or identity is unverified." : "";
+            var retention = _set.Candidate && !eligible ? " Candidate blocked. All prior failures retained."
+                : retainAll ? " All prior failures retained because execution or identity is unverified." : "";
             var warning = invalid.Length == 0 ? "" : $"\n\nDiagnostic verdicts only for invalid observations in {string.Join(", ", invalid)}.";
             CorpusReport.Write(_folder, format, results, baseline, proposal, $"\n{status} {Baseline.FileName} is a proposal only.{retention}{warning}", stale);
             File.WriteAllLines(Path.Combine(_folder, "coverage.jsonl"), inventory);
+            var candidateHash = _set.Candidate && eligible ? BaselinePromotion.Stage(_folder, proposal) : null;
             var final = Path.Combine(_folder, "completion.json");
             using (var stream = new FileStream(final + ".partial", FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -116,6 +124,9 @@ internal sealed class RunReport
                 {
                     _set.RunId, _set.Format, Mode = mode, _set.Requested, Discovered = scope.Names, scope.Problems, Runnable = scope.Runnable,
                     IdentityError = identityError, _identity?.InventoryHash, _identity?.CorpusHash, BaselineHash = baseline.Digest,
+                    ManifestRoot = _set.Candidate ? Path.GetFullPath(_set.ManifestFolder) : null,
+                    AssetRoot = _set.Candidate ? Path.GetFullPath(_set.ImagesFolder) : null,
+                    CandidateHash = candidateHash, Target = _set.Candidate ? baseline.SourceFile : null,
                     BaselineState = baseline.State, StaleKeys = baseline.StaleKeys(_set), RetainAllPrior = retainAll, PublicationEnabled = false,
                     InvalidEvidence = invalid, ScopeAccounted = accounted, ExecutionComplete = executed, FullyObserved = observed,
                     Inventory = verification, BaselineAgreement = agreement, Stale = stale, EligibleForRunnerCheck = eligible,
