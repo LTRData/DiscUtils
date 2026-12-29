@@ -33,6 +33,148 @@ namespace LibraryTests.Fat;
 
 public class FatFileSystemTest
 {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(512)]
+    [InlineData(513)]
+    [InlineData(2048)]
+    public void ResizePublishesAllocationBeforeReopen(int size)
+    {
+        using var image = new MemoryStream();
+        using (var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null))
+        {
+            fs.WriteAllBytes("A.TXT", Enumerable.Repeat((byte)7, 1024).ToArray());
+            using var file = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite);
+            file.SetLength(size);
+            Assert.Equal(size, fs.GetFileLength("A.TXT"));
+            file.Position = size + 100;
+            file.Write([], 0, 0);
+            Assert.Equal(size, file.Length);
+        }
+
+        using var reopened = new FatFileSystem(image);
+        Assert.Equal((size + 511) / 512, reopened.GetAllocatedClustersCount("A.TXT"));
+        var actual = reopened.ReadAllBytes("A.TXT");
+        Assert.Equal(size, actual.Length);
+        Assert.All(actual.Take(1024), value => Assert.Equal(7, value));
+        Assert.All(actual.Skip(1024), value => Assert.Equal(0, value));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task AsyncWriteUsesCurrentDataAndHonorsPreCancellation()
+    {
+        using var image = new MemoryStream();
+        using (var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null))
+        {
+            fs.WriteAllBytes("A.TXT", [1, 2, 3]);
+            using var first = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite);
+            using var second = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite);
+            Assert.Equal(1, first.ReadByte());
+            second.WriteByte(4);
+            await first.WriteAsync(new byte[] { 5 }.AsMemory());
+            first.Position = 2048;
+            var cancellationToken = new System.Threading.CancellationToken(true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => first.WriteAsync(new byte[] { 6 }.AsMemory(), cancellationToken).AsTask());
+            Assert.Equal(3, fs.GetFileLength("A.TXT"));
+        }
+
+        using var reopened = new FatFileSystem(image);
+        Assert.Equal([4, 5, 3], reopened.ReadAllBytes("A.TXT"));
+        Assert.Equal(1, reopened.GetAllocatedClustersCount("A.TXT"));
+    }
+
+    [Fact]
+    public void OverwriteOfOpenFileFailsWithoutChangingEitherFile()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null);
+        fs.WriteAllBytes("A.TXT", [1, 2]);
+        fs.WriteAllBytes("B.TXT", [3, 4]);
+        using (var file = fs.OpenFile("B.TXT", FileMode.Open, FileAccess.Read))
+        {
+            Assert.Throws<IOException>(() => fs.CopyFile("A.TXT", "B.TXT", true));
+            Assert.Throws<IOException>(() => fs.MoveFile("A.TXT", "B.TXT", true));
+            Assert.Equal([1, 2], fs.ReadAllBytes("A.TXT"));
+            Assert.Equal([3, 4], fs.ReadAllBytes("B.TXT"));
+            Assert.Equal(3, file.ReadByte());
+        }
+
+        fs.MoveFile("A.TXT", "B.TXT", true);
+        Assert.False(fs.FileExists("A.TXT"));
+        Assert.Equal([1, 2], fs.ReadAllBytes("B.TXT"));
+    }
+
+    [Fact]
+    public void DisposingFileSystemInvalidatesOpenHandles()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null);
+        using var file = fs.OpenFile("A.TXT", FileMode.Create, FileAccess.ReadWrite);
+        file.WriteByte(7);
+        fs.Dispose();
+        fs.Dispose();
+        Assert.False(file.CanWrite);
+        Assert.Throws<ObjectDisposedException>(() => file.WriteByte(9));
+        file.Dispose();
+
+        using var reopened = new FatFileSystem(image);
+        Assert.Equal([7], reopened.ReadAllBytes("A.TXT"));
+    }
+
+    [Fact]
+    public void RejectsResizeThroughAReadOnlyHandle()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null);
+        fs.WriteAllBytes("A.TXT", [1, 2]);
+        using var file = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.Read);
+        Assert.Throws<IOException>(() => file.SetLength(0));
+        Assert.Equal([1, 2], fs.ReadAllBytes("A.TXT"));
+    }
+
+    [Fact]
+    public void OpenFileFollowsRenameAndCloseCannotModifyReusedSlot()
+    {
+        using var image = new MemoryStream();
+        using (var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null))
+        {
+            fs.WriteAllBytes("A.TXT", [1, 2, 3]);
+            using var file = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite);
+            fs.MoveFile("A.TXT", "C.TXT");
+            fs.WriteAllBytes("B.TXT", [4, 5, 6, 7]);
+            file.SetLength(2);
+            file.Dispose();
+            file.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => file.WriteByte(9));
+        }
+
+        using var reopened = new FatFileSystem(image);
+        Assert.Equal([1, 2], reopened.ReadAllBytes("C.TXT"));
+        Assert.Equal([4, 5, 6, 7], reopened.ReadAllBytes("B.TXT"));
+    }
+
+    [Fact]
+    public void OpenHandlesObserveWritesAndPreventDeletion()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null);
+        fs.WriteAllBytes("A.TXT", [1, 2, 3]);
+        using (var first = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite))
+        using (var second = fs.OpenFile("A.TXT", FileMode.Open, FileAccess.ReadWrite))
+        {
+            Assert.Equal(1, first.ReadByte());
+            second.WriteByte(4);
+            first.WriteByte(5);
+            Assert.Equal(1, second.Position);
+            Assert.Throws<IOException>(() => fs.DeleteFile("A.TXT"));
+        }
+
+        Assert.Equal([4, 5, 3], fs.ReadAllBytes("A.TXT"));
+        fs.DeleteFile("A.TXT");
+        Assert.False(fs.FileExists("A.TXT"));
+    }
+
     [Fact]
     public void LogicalExtentFollowsGrowthTruncationAndReopen()
     {

@@ -45,6 +45,47 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     public static readonly DateTime Epoch = new(1980, 1, 1);
 
     private readonly Dictionary<uint, Directory> _dirCache;
+    private readonly Dictionary<DirectoryEntry, FatOpenFile> _openFiles = [];
+
+    private Exception _mutationFailure;
+
+    internal bool IsClosed => _data is null;
+
+    internal bool HasMutationFailure => _mutationFailure is not null;
+
+    /// <summary>Invalidates cached state after an operation may have partially changed the backing image.</summary>
+    internal void RecordMutationFailure(Exception failure) => _mutationFailure ??= failure;
+
+    internal void CheckMutationState()
+    {
+        if (_mutationFailure is { } failure)
+        {
+            throw new IOException("A FAT mutation failed and the cached state is uncertain. Reopen the filesystem before continuing.", failure);
+        }
+    }
+
+    internal FatFileStream AcquireOpenFile(Directory directory, long slot, FileAccess access)
+    {
+        ObjectDisposedException.ThrowIf(IsClosed, this);
+        var entry = directory.GetEntry(slot);
+        if (!_openFiles.TryGetValue(entry, out var file))
+        {
+            file = new FatOpenFile(directory, slot, entry);
+            _openFiles.Add(entry, file);
+        }
+
+        return file.Acquire(access);
+    }
+
+    internal void ReleaseOpenFile(DirectoryEntry entry) => _openFiles.Remove(entry);
+
+    internal void CheckFileNotOpen(DirectoryEntry entry)
+    {
+        if (_openFiles.ContainsKey(entry))
+        {
+            throw new IOException("The destination or deleted file is open");
+        }
+    }
     private readonly Ownership _ownsData;
 
     private readonly TimeConverter _timeConverter;
@@ -199,7 +240,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// Indicates if this file system is read-only or read-write.
     /// </summary>
     /// <returns>.</returns>
-    public override bool CanWrite => _data.CanWrite;
+    public override bool CanWrite => !HasMutationFailure && _data?.CanWrite == true;
 
     internal ClusterReader ClusterReader { get; private set; }
 
@@ -382,6 +423,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// <returns>The stream to the opened file.</returns>
     public override SparseStream OpenFile(string path, FileMode mode, FileAccess access)
     {
+        ObjectDisposedException.ThrowIf(IsClosed, this);
         Directory parent;
         long entryId;
         try
@@ -415,17 +457,20 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
 
     public IEnumerable<StreamExtent> PathToExtents(string path)
     {
-        var stream = (FatFileStream)OpenFile(path, FileMode.Open, FileAccess.Read);
-
-        return stream
-            .EnumerateAllocatedClusters()
+        return PathToClusters(path)
             .Select(range => new StreamExtent(ClusterReader.GetBaseStreamPositionForCluster((uint)range.Offset), ClusterSize * range.Count));
     }
 
     public IEnumerable<Range<long, long>> PathToClusters(string path)
     {
-        var stream = (FatFileStream)OpenFile(path, FileMode.Open, FileAccess.Read);
-        return stream.EnumerateAllocatedClusters();
+        var entry = GetDirectoryEntry(path) ?? throw new FileNotFoundException("File not found", path);
+        if (entry.Attributes.HasFlag(FatAttributes.Directory))
+        {
+            throw new IOException("Attempt to query file allocation for a directory");
+        }
+
+        using var content = new ClusterStream(this, FileAccess.Read, entry.FirstCluster, entry.FileSize, detectLength: false);
+        return content.EnumerateAllocatedClusters().ToArray();
     }
 
     public long GetAllocatedClustersCount(string path)
@@ -932,8 +977,12 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
                 throw new IOException("Destination file already exists");
             }
 
-            // Remove the old file
-            destDir.DeleteEntry(destEntryId, true);
+            if (ReferenceEquals(sourceEntry, destEntry))
+            {
+                throw new IOException("Source and destination are the same file");
+            }
+
+            CheckFileNotOpen(destEntry);
         }
 
         FatFileName sourceFileName;
@@ -946,17 +995,23 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
             throw new IOException($"Failed to create file name '{resolvedDestinationFile}'", ex);
         }
 
+        if (destEntryId >= 0)
+        {
+            destDir.DeleteEntry(destEntryId, true);
+        }
+
         var newEntry = new DirectoryEntry(sourceEntry, sourceFileName)
         {
-            FirstCluster = 0
+            FirstCluster = 0,
+            FileSize = 0
         };
 
         // Add the new file's entry
         destEntryId = destDir.AddEntry(newEntry);
 
         // Copy the contents...
-        using Stream sourceStream = new FatFileStream(this, sourceDir, sourceEntryId, FileAccess.Read),
-                      destStream = new FatFileStream(this, destDir, destEntryId, FileAccess.Write);
+        using Stream sourceStream = AcquireOpenFile(sourceDir, sourceEntryId, FileAccess.Read),
+                      destStream = AcquireOpenFile(destDir, destEntryId, FileAccess.Write);
         sourceStream.CopyTo(destStream);
     }
 
@@ -966,6 +1021,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// <param name="path">The directory to create.</param>
     public override void CreateDirectory(string path)
     {
+        CheckMutationState();
         var pathElements = path.AsMemory().TokenEnum('\\', '/', StringSplitOptions.RemoveEmptyEntries);
 
         var focusDir = _rootDir;
@@ -1305,8 +1361,12 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
                 throw new IOException("Destination file already exists");
             }
 
-            // Remove the old file
-            destDir.DeleteEntry(destEntryId, true);
+            if (ReferenceEquals(sourceEntry, destEntry))
+            {
+                throw new IOException("Source and destination are the same file");
+            }
+
+            CheckFileNotOpen(destEntry);
         }
 
         FatFileName sourceFileName;
@@ -1319,11 +1379,74 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
             throw new IOException($"Failed to create file name '{resolvedDestinationName}'", ex);
         }
 
-        var newEntry = new DirectoryEntry(sourceEntry, sourceFileName);
+        if (!CanWrite)
+        {
+            throw new IOException("The filesystem is read-only");
+        }
 
-        // Add the new file's entry and remove the old link to the file's contents
-        destDir.AddEntry(newEntry);
-        sourceDir.DeleteEntry(sourceEntryId, false);
+        // Reserve the destination slot without giving it ownership of the source chain.
+        // A failed source removal may leave the old name live on disk.
+        var newEntry = new DirectoryEntry(sourceEntry, sourceFileName)
+        {
+            FirstCluster = 0,
+            FileSize = 0
+        };
+        var newSlot = -1L;
+        try
+        {
+            if (destEntryId >= 0)
+            {
+                destDir.DeleteEntry(destEntryId, true);
+            }
+
+            newSlot = destDir.AddEntry(newEntry);
+            sourceDir.DeleteEntry(sourceEntryId, false);
+            PublishDestination();
+
+            if (_openFiles.TryGetValue(sourceEntry, out var file))
+            {
+                _openFiles.Remove(sourceEntry);
+                file.Rebind(destDir, newSlot, newEntry);
+                _openFiles.Add(newEntry, file);
+            }
+        }
+        catch (Exception error)
+        {
+            if (newSlot >= 0 && error is IOException)
+            {
+                try
+                {
+                    if (sourceDir.IsCurrentEntry(sourceEntryId, sourceEntry))
+                    {
+                        // Deletion may have written a partial tombstone. Restore the
+                        // source while the destination is still empty.
+                        sourceDir.UpdateEntry(sourceEntryId, sourceEntry);
+                    }
+                    else
+                    {
+                        // Removal retired the source slot. Only the destination
+                        // can publish this chain, even if a previous write tore.
+                        PublishDestination();
+                    }
+                }
+                catch (Exception recoveryError)
+                {
+                    error.Data["FatFileMoveRecoveryError"] = recoveryError;
+                }
+            }
+
+            // Even successful recovery only restores one directory entry. Other
+            // metadata writes may have failed and cached bindings are uncertain.
+            RecordMutationFailure(error);
+            throw;
+        }
+
+        void PublishDestination()
+        {
+            newEntry.FirstCluster = sourceEntry.FirstCluster;
+            newEntry.FileSize = sourceEntry.FileSize;
+            destDir.UpdateEntry(newSlot, newEntry);
+        }
     }
 
     internal DateTime ConvertToUtc(DateTime dateTime)
@@ -1338,6 +1461,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
 
     internal Directory GetDirectory(string path)
     {
+        CheckMutationState();
         if (string.IsNullOrWhiteSpace(path) || path is @"\" or "/")
         {
             return _rootDir;
@@ -1413,8 +1537,11 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     {
         try
         {
-            if (disposing)
+            if (disposing && !IsClosed)
             {
+                var data = _data;
+                _data = null;
+                _openFiles.Clear();
                 foreach (var dir in _dirCache.Values)
                 {
                     dir.Dispose();
@@ -1424,14 +1551,12 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
 
                 if (_ownsData == Ownership.Dispose)
                 {
-                    _data.Dispose();
+                    data.Dispose();
                 }
-                else if (_data.CanWrite)
+                else if (data.CanWrite)
                 {
-                    _data.Flush();
+                    data.Flush();
                 }
-
-                _data = null;
             }
         }
         finally
@@ -1760,6 +1885,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
 
     private long GetDirectoryEntry(Directory dir, string path, out Directory parent, out string lastPathName)
     {
+        CheckMutationState();
         var pathElements = path.AsMemory().TokenEnum('\\', '/', StringSplitOptions.RemoveEmptyEntries).ToArray();
         return GetDirectoryEntry(dir, pathElements, 0, out parent, out lastPathName);
     }

@@ -21,73 +21,211 @@
 //
 
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Fat;
 
-internal class FatFileStream : NonSparseStream
+internal sealed class FatFileStream : NonSparseStream
 {
-    private readonly Directory _dir;
-    private readonly long _dirId;
-    private readonly ClusterStream _stream;
+    private readonly FatOpenFile _file;
+    private readonly FileAccess _access;
+    private long _position;
+    private bool _closed;
 
-    private bool didWrite;
-
-    public FatFileStream(FatFileSystem fileSystem, Directory dir, long fileId, FileAccess access)
+    internal FatFileStream(FatOpenFile file, FileAccess access)
     {
-        _dir = dir;
-        _dirId = fileId;
+        _file = file;
+        _access = access;
+    }
 
-        var dirEntry = _dir.GetEntry(_dirId);
-        _stream = new ClusterStream(fileSystem, access, dirEntry.FirstCluster, (uint)dirEntry.FileSize);
-        _stream.FirstClusterChanged += FirstClusterAllocatedHandler;
+    private bool IsOpen => !_closed && !_file.FileSystem.IsClosed;
+
+    private bool IsUsable => IsOpen && !_file.FileSystem.HasMutationFailure;
+
+    private ClusterStream GetStream()
+    {
+        ObjectDisposedException.ThrowIf(!IsOpen, this);
+        _file.FileSystem.CheckMutationState();
+        _file.CheckBinding();
+        return _file.Content;
+    }
+
+    private ClusterStream GetStream(FileAccess access)
+    {
+        var stream = GetStream();
+        if ((_access & access) != access || (access == FileAccess.Write && !_file.FileSystem.CanWrite))
+        {
+            throw new IOException("The file was not opened with the required access");
+        }
+
+        stream.Position = _position;
+        return stream;
+    }
+
+    public override bool CanRead => IsUsable && (_access & FileAccess.Read) != 0;
+
+    public override bool CanSeek => IsUsable;
+
+    public override bool CanWrite => IsUsable && (_access & FileAccess.Write) != 0 && _file.FileSystem.CanWrite;
+
+    public override long Length => GetStream().Length;
+
+    public override long Position
+    {
+        get
+        {
+            _ = GetStream();
+            return _position;
+        }
+
+        set
+        {
+            _ = GetStream();
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _position = value;
+        }
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        Position = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => checked(Position + offset),
+            SeekOrigin.End => checked(Length + offset),
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
+        };
+
+        return _position;
     }
 
     public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
     {
-        if (ReferenceEquals(baseStream, this))
-        {
-            return virtualPosition;
-        }
-
-        return _stream?.GetPositionInBaseStream(baseStream, virtualPosition);
+        var stream = GetStream();
+        return ReferenceEquals(baseStream, this)
+            ? virtualPosition
+            : stream.GetPositionInBaseStream(baseStream, virtualPosition);
     }
 
-    public override bool CanRead => _stream.CanRead;
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 
-    public override bool CanSeek => _stream.CanSeek;
-
-    public override bool CanWrite => _stream.CanWrite;
-
-    public override long Length => _stream.Length;
-
-    public override long Position
+    public override int Read(Span<byte> buffer)
     {
-        get => _stream.Position;
-        set => _stream.Position = value;
+        var stream = GetStream(FileAccess.Read);
+        if (_position >= stream.Length || buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        var count = stream.Read(buffer);
+        _position = stream.Position;
+        return count;
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        var stream = GetStream(FileAccess.Read);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_position >= stream.Length || buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        var count = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        _position = stream.Position;
+        return count;
+    }
+
+    public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        var stream = GetStream(FileAccess.Write);
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
+        stream.Write(buffer);
+        _position = stream.Position;
+        _file.Publish(written: true);
+    }
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        var stream = GetStream(FileAccess.Write);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
+        await stream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+        _position = stream.Position;
+        _file.Publish(written: true);
+    }
+
+    public override void SetLength(long value)
+    {
+        var stream = GetStream(FileAccess.Write);
+        ArgumentOutOfRangeException.ThrowIfNegative(value);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(value, uint.MaxValue);
+        if (value == stream.Length)
+        {
+            return;
+        }
+
+        try
+        {
+            var shrinking = value < stream.Length;
+            stream.SetLength(value, () => _file.Publish(written: true));
+            _position = stream.Position;
+            if (!shrinking)
+            {
+                _file.Publish(written: true);
+            }
+        }
+        catch (Exception failure)
+        {
+            // A failed backing write can leave the directory entry, cached chain,
+            // and FAT copies out of agreement. In particular, close must not
+            // republish an entry from this instance.
+            _file.FileSystem.RecordMutationFailure(failure);
+            throw;
+        }
+    }
+
+    public override void Flush() => Flush(flushToDisk: false);
+
+    public override void Flush(bool flushToDisk)
+    {
+        _ = GetStream();
+        FlushWrappedStream(_file.FileSystem.ClusterReader.BaseStream, flushToDisk);
+    }
+
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        _ = GetStream();
+        return _file.FileSystem.ClusterReader.BaseStream.FlushAsync(cancellationToken);
     }
 
     protected override void Dispose(bool disposing)
     {
+        if (!disposing || _closed)
+        {
+            return;
+        }
+
+        _closed = true;
         try
         {
-            if (disposing && _dir.FileSystem.CanWrite)
+            if (!_file.FileSystem.IsClosed)
             {
-                var now = _dir.FileSystem.ConvertFromUtc(DateTime.UtcNow);
-
-                var dirEntry = _dir.GetEntry(_dirId);
-                dirEntry.LastAccessTime = now;
-                if (didWrite)
-                {
-                    dirEntry.FileSize = (int)_stream.Length;
-                    dirEntry.LastWriteTime = now;
-                }
-
-                _dir.UpdateEntry(_dirId, dirEntry);
+                _file.Release();
             }
         }
         finally
@@ -95,84 +233,93 @@ internal class FatFileStream : NonSparseStream
             base.Dispose(disposing);
         }
     }
+}
 
-    public override void SetLength(long value)
+/// <summary>Holds the shared content and current directory binding of an open file.</summary>
+/// <remarks>Operations on a FAT filesystem instance must be serialized by the caller.</remarks>
+internal sealed class FatOpenFile
+{
+    private int _handles;
+    private uint _firstCluster;
+
+    internal FatOpenFile(Directory directory, long slot, DirectoryEntry entry)
     {
-        didWrite = true;
-        _stream.SetLength(value);
+        Directory = directory;
+        Slot = slot;
+        Entry = entry;
+        _firstCluster = entry.FirstCluster;
+        Content = new ClusterStream(FileSystem, FileAccess.ReadWrite, _firstCluster, entry.FileSize, detectLength: false);
+        Content.FirstClusterChanged += cluster => _firstCluster = cluster;
     }
 
-    public override void Write(byte[] buffer, int offset, int count)
+    internal Directory Directory { get; private set; }
+
+    internal FatFileSystem FileSystem => Directory.FileSystem;
+
+    internal long Slot { get; private set; }
+
+    internal DirectoryEntry Entry { get; private set; }
+
+    internal ClusterStream Content { get; }
+
+    internal FatFileStream Acquire(FileAccess access)
     {
-        didWrite = true;
-        _stream.Write(buffer, offset, count);
+        var stream = new FatFileStream(this, access);
+        _handles++;
+        return stream;
     }
 
-    public override void Flush()
+    internal void Rebind(Directory directory, long slot, DirectoryEntry entry)
     {
-        _stream.Flush();
+        Directory = directory;
+        Slot = slot;
+        Entry = entry;
     }
 
-    public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
+    internal void CheckBinding()
     {
-        didWrite = true;
-        return _stream.BeginWrite(buffer, offset, count, callback, state);
+        if (!Directory.IsCurrentEntry(Slot, Entry))
+        {
+            throw new IOException("The open file has lost its directory binding");
+        }
     }
 
-    public override void EndWrite(IAsyncResult asyncResult) => _stream.EndWrite(asyncResult);
-
-    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    internal void Publish(bool written)
     {
-        didWrite = true;
-        return _stream.WriteAsync(buffer, offset, count, cancellationToken);
+        CheckBinding();
+        if (!FileSystem.CanWrite)
+        {
+            return;
+        }
+
+        var now = FileSystem.ConvertFromUtc(DateTime.UtcNow);
+        Entry.LastAccessTime = now;
+        if (written)
+        {
+            Entry.FirstCluster = _firstCluster;
+            Entry.FileSize = checked((uint)Content.Length);
+            Entry.LastWriteTime = now;
+        }
+
+        Directory.UpdateEntry(Slot, Entry);
     }
 
-    public override Task FlushAsync(CancellationToken cancellationToken) => _stream.FlushAsync(cancellationToken);
-
-    public override void Write(ReadOnlySpan<byte> buffer)
+    internal void Release()
     {
-        didWrite = true;
-        _stream.Write(buffer);
+        try
+        {
+            if (!FileSystem.HasMutationFailure && Directory.IsCurrentEntry(Slot, Entry))
+            {
+                Publish(written: false);
+            }
+        }
+        finally
+        {
+            if (--_handles == 0)
+            {
+                FileSystem.ReleaseOpenFile(Entry);
+                Content.Dispose();
+            }
+        }
     }
-
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-    {
-        didWrite = true;
-        return _stream.WriteAsync(buffer, cancellationToken);
-    }
-
-    public override int Read(byte[] buffer, int offset, int count)
-    {
-        return _stream.Read(buffer, offset, count);
-    }
-
-    public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback callback, object state) =>
-        _stream.BeginRead(buffer, offset, count, callback, state);
-
-    public override int EndRead(IAsyncResult asyncResult) =>
-        _stream.EndRead(asyncResult);
-
-    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-        _stream.ReadAsync(buffer, offset, count, cancellationToken);
-
-    public override int Read(Span<byte> buffer) =>
-        _stream.Read(buffer);
-
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        _stream.ReadAsync(buffer, cancellationToken);
-
-    public override long Seek(long offset, SeekOrigin origin)
-    {
-        return _stream.Seek(offset, origin);
-    }
-
-    private void FirstClusterAllocatedHandler(uint cluster)
-    {
-        var dirEntry = _dir.GetEntry(_dirId);
-        dirEntry.FirstCluster = cluster;
-        _dir.UpdateEntry(_dirId, dirEntry);
-    }
-
-    public IEnumerable<Range<long, long>> EnumerateAllocatedClusters()
-        => _stream.EnumerateAllocatedClusters();
 }
