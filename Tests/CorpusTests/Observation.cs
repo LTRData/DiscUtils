@@ -53,6 +53,7 @@ public sealed class Observation
     private JsonObject? _current;
     internal FailureLog Failures { get; } = new();
     internal string Phase { get; set; } = "adapter";
+    internal OperationDiagnostics? Diagnostics { get; init; }
     private int _count;
     private bool _mountStarted;
     private long _progress = Environment.TickCount64;
@@ -104,23 +105,48 @@ public sealed class Observation
     public bool Step(string operation, JsonObject line, Action action)
     {
         var path = line == Volume ? VolumePath : Judge.PathOf(line);
+        var counts = Diagnostics?.For(operation);
+        var row = _count;
         if (_skip.TryGetValue((operation, path), out var reason))
         {
+            if (counts is not null)
+            {
+                counts.Skipped++;
+                Diagnostics?.Sample(row, operation, path, "skip", reason);
+            }
+
             SetError(line, operation, reason);
             return false;
         }
 
         Begin(operation, path);
+        if (counts is not null)
+        {
+            counts.Entered++;
+        }
+
         var previous = Phase;
         Phase = "operation";
         try
         {
             action();
+            if (counts is not null)
+            {
+                counts.Returned++;
+            }
+
             return true;
         }
         catch (Exception e)
         {
-            Record(FailureEvidence.From(e, Phase, operation, path));
+            var failure = FailureEvidence.From(e, Phase, operation, path);
+            Record(failure);
+            if (counts is not null)
+            {
+                counts.Threw++;
+                Diagnostics?.Sample(row, operation, path, "exception", failure.Message, e);
+            }
+
             SetError(line, operation, Text(e));
             if (e is OutOfMemoryException)
             {
@@ -139,7 +165,14 @@ public sealed class Observation
     /// <summary>Gives the object an error at an operation.</summary>
     public void Fail(JsonObject line, string operation, string what)
     {
-        Record(new("explicit", operation, line == Volume ? VolumePath : Judge.PathOf(line), FailureKind.Explicit,
+        var path = line == Volume ? VolumePath : Judge.PathOf(line);
+        if (Diagnostics is { } diagnostics)
+        {
+            diagnostics.For(operation).ManualFailures++;
+            diagnostics.Sample(_count, operation, path, "manual", what);
+        }
+
+        Record(new("explicit", operation, path, FailureKind.Explicit,
             string.Empty, string.Empty, FailureEvidence.Bound(what)));
         SetError(line, operation, what);
     }
@@ -185,14 +218,32 @@ public sealed class Observation
     {
         Progress();
         BeginMount();
+        var counts = Diagnostics?.For(Mount);
+        if (counts is not null)
+        {
+            counts.Entered++;
+        }
+
         try
         {
             reader = open();
+            if (counts is not null)
+            {
+                counts.Returned++;
+            }
+
             return true;
         }
         catch (Exception e)
         {
-            Record(FailureEvidence.From(e, "open", Mount, VolumePath));
+            var failure = FailureEvidence.From(e, "open", Mount, VolumePath);
+            Record(failure);
+            if (counts is not null)
+            {
+                counts.Threw++;
+                Diagnostics?.Sample(0, Mount, VolumePath, "exception", failure.Message, e);
+            }
+
             Report(e is OutOfMemoryException ? "memory" : "refused", Mount, VolumePath, Text(e));
             reader = default;
             return false;
@@ -232,8 +283,11 @@ public sealed class Observation
         return $"{{\"path\":{HalfPairs.ToJson(Judge.PathOf(line))}{(rest.Count > 0 ? "," : "")}{text[1..]}";
     }
 
-    internal void Report(string kind, string operation, string path, string what) =>
+    internal void Report(string kind, string operation, string path, string what)
+    {
+        Diagnostics?.Count(kind);
         Write($"! {HalfPairs.ToJson(new ReadEvent(kind, operation, path, what))}");
+    }
 
     private void BeginMount()
     {
@@ -335,6 +389,7 @@ public sealed class Observation
         var contents = ContentsOf(line, size);
         if (contents.Count == 0)
         {
+            Diagnostics?.Count(size > UnknownContentLimit ? "unknownCapped" : "unknown");
             return new() { ["sha256"] = HashOutside(stream, Math.Min(size, UnknownContentLimit), []) };
         }
 
@@ -356,6 +411,7 @@ public sealed class Observation
         var result = new JsonObject { ["sha256"] = hashes[0]!["sha256"]!.DeepClone() };
         if (hashes.Count > 1)
         {
+            Diagnostics?.Count("alternateHoles");
             result["by_holes"] = hashes;
         }
 
@@ -367,7 +423,9 @@ public sealed class Observation
     {
         // Where names cannot be compared the object is none of the listing's by name: then it can be any of its folder with the same size.
         var path = Judge.PathOf(line);
-        var objects = _expectedByPath.Contains(path)
+        var exact = _expectedByPath.Contains(path);
+        Diagnostics?.Count(exact ? "exactPath" : "folderSizeSearch");
+        var objects = exact
             ? _expectedByPath[path]
             : _expectedByFolder.Value[FolderOf(path)].Where(e => e.Size == size);
         return [.. objects.Select(e => e.Content).OfType<JsonObject>().DistinctBy(content => (content["holes"]?.ToJsonString() ?? "[]", string.Join(',', Undefined(content))))];
@@ -427,6 +485,7 @@ public sealed class Observation
                 Progress();
                 if (read <= 0)
                 {
+                    Diagnostics?.Count("earlyEof");
                     return "the content ends early";
                 }
 
@@ -448,6 +507,12 @@ public sealed class Observation
         var buffer = new byte[HoleSample];
         foreach (var (offset, length) in holes.Where(hole => hole.Length > 0 && hole.Offset < size).Take(HolesSampled))
         {
+            Diagnostics?.Count("holesProbed");
+            if (length > size - offset)
+            {
+                Diagnostics?.Count("clippedHole");
+            }
+
             var end = length > size - offset ? size : offset + length;
             foreach (var start in new[] { offset, Math.Max(offset, end - HoleSample) }.Distinct())
             {
@@ -464,13 +529,17 @@ public sealed class Observation
                 Progress();
                 if (sample[..read].IndexOfAnyExcept((byte)0) is >= 0 and var index)
                 {
+                    Diagnostics?.Count("nonzeroHole");
                     return string.Create(CultureInfo.InvariantCulture, $"the byte at {start + index} in a hole is not zero");
                 }
 
                 if (read != sample.Length)
                 {
+                    Diagnostics?.Count("shortHole");
                     return string.Create(CultureInfo.InvariantCulture, $"the stream ends early in a hole at {start + read} (read {read} of {sample.Length} bytes)");
                 }
+
+                Diagnostics?.Count("zeroSample");
             }
         }
 

@@ -13,7 +13,11 @@ namespace CorpusTests;
 /// <param name="Idle">How long the reader may go without getting on.</param>
 /// <param name="Total">How long the child may read. The parent kills it before that, if there still is one.</param>
 /// <param name="Skip">The operations that ended an earlier child.</param>
-internal sealed record WorkerOrder(TimeSpan Idle, TimeSpan Total, IReadOnlyList<ReadEvent> Skip);
+internal sealed record WorkerOrder(TimeSpan Idle, TimeSpan Total, IReadOnlyList<ReadEvent> Skip)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Diagnostics { get; init; }
+}
 
 /// <summary>
 /// The child process that reads one fixture, so that a reader that hangs or dies costs an object and not the test run. It writes to its
@@ -57,7 +61,7 @@ public static class CorpusWorker
                 .Select(type => (ICorpusFormat)Activator.CreateInstance(type)!)
                 .Single(f => f.Name == formatName);
             Console.SetOut(TextWriter.Null);
-            Read(format, CorpusSet.Locate(formatName)!.Load(fixtureName), order.Skip, output, into => Watch(into, order));
+            Read(format, CorpusSet.Locate(formatName)!.Load(fixtureName), order.Skip, output, into => Watch(into, order), order.Diagnostics);
             return 0;
         }
         catch (Exception e)
@@ -69,12 +73,12 @@ public static class CorpusWorker
         }
     }
 
-    internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null)
+    internal static void Read(ICorpusFormat format, Fixture fixture, IReadOnlyList<ReadEvent> skip, TextWriter output, Action<Observation>? watch = null, bool diagnostics = false)
     {
         Observation? into = null;
         try
         {
-            into = new(format, fixture, skip, output) { Phase = "disk-setup" };
+            into = new(format, fixture, skip, output) { Phase = "disk-setup", Diagnostics = diagnostics ? new() : null };
             using (var disks = FixtureDisks.Open(fixture.Images, file => new FixtureInput(fixture.Set.OpenFile(file), into)))
             {
                 watch?.Invoke(into);
@@ -86,6 +90,11 @@ public static class CorpusWorker
             }
 
             // A cleanup failure must leave the transcript unfinished.
+            if (into.Diagnostics is { } totals)
+            {
+                into.Write(OperationDiagnostics.Prefix + HalfPairs.ToJson(totals));
+            }
+
             if (into.Failures.Counts.Count != 0)
             {
                 into.Write("# failures " + HalfPairs.ToJson(into.Failures.Counts));

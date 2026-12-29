@@ -193,9 +193,11 @@ public sealed class JudgeTests : IDisposable
         // Include fixture loading and the full comparison. Re-decoding 1,024 JSON path strings
         // per difference alone would allocate more than this allowance.
         var before = GC.GetAllocatedBytesForCurrentThread();
-        var result = Result("'ok','cases':[]", listing, answer);
+        var trace = new FixtureDiagnostics();
+        var result = Judge.Evaluate(new SelfTestFormat(), _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume, .. listing]), answer, trace);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
+        Assert.Equal(count, trace.DistinctPaths);
         var differences = Assert.Single(result.Cases).Differences;
         Assert.Equal(count, differences.Count);
         Assert.Equal("/object-0000", differences[0].Path);

@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 namespace CorpusTests;
 
 /// <summary>Validates one worker's records in arrival order. Only complete records contribute observations.</summary>
-internal sealed class WorkerOutput
+internal sealed class WorkerOutput(AttemptDiagnostics? diagnostics = null)
 {
     internal FailureLog Failures { get; } = new();
     internal FailureEvidence? Fault { get; private set; }
@@ -39,6 +39,29 @@ internal sealed class WorkerOutput
             return;
         }
 
+        if (diagnostics is not null)
+        {
+            if (line.StartsWith(OperationDiagnostics.Prefix, StringComparison.Ordinal))
+            {
+                if (_counted)
+                {
+                    diagnostics.Invalidate();
+                }
+                else
+                {
+                    diagnostics.Receive(line, Lines.Count);
+                }
+
+                return;
+            }
+
+            if (diagnostics.Totals is not null && !line.StartsWith("# failures ", StringComparison.Ordinal)
+                && line != Observation.Done + "\t" && !line.StartsWith("# fault ", StringComparison.Ordinal))
+            {
+                diagnostics.Invalidate();
+            }
+        }
+
         if (line.StartsWith("# fault ", StringComparison.Ordinal))
         {
             Fault = HalfPairs.FromJson<FailureEvidence>(line.AsSpan(8)) ?? throw new InvalidDataException("Missing worker fault.");
@@ -53,6 +76,11 @@ internal sealed class WorkerOutput
             if (line != "@ mount \"volume\"\t")
             {
                 throw new InvalidDataException("Expected the initial mount marker.");
+            }
+
+            if (diagnostics is not null)
+            {
+                diagnostics.Starts++;
             }
 
             _marker = line;
@@ -106,6 +134,11 @@ internal sealed class WorkerOutput
             _decodedPath = text.IndexOfAny('"', '\\') >= 0 || text.IndexOfAnyInRange('\0', '\u001f') >= 0
                 ? HalfPairs.FromJson<string>(path)
                 : null;
+            if (diagnostics is not null)
+            {
+                diagnostics.Starts++;
+            }
+
             _marker = line;
             _separator = space;
         }

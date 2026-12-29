@@ -52,6 +52,18 @@ public sealed class WalkerTests : IDisposable
     }
 
     [Fact]
+    public void DiagnosticSummaryFollowsTheSameWalk()
+    {
+        var fixture = _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume, "{'path':'/DIR','type':'symlink'}"]);
+        using var output = new StringWriter();
+        CorpusWorker.Read(new FloppyFormat { Floppy = new MemoryStream(_floppy.ToArray()) }, fixture, [], output, diagnostics: true);
+        var summary = Assert.Single(output.ToString().Split('\n'), line => line.StartsWith(OperationDiagnostics.Prefix, StringComparison.Ordinal));
+        var totals = Assert.IsType<OperationDiagnostics>(OperationDiagnostics.Parse(summary[OperationDiagnostics.Prefix.Length..^1]));
+        Assert.Equal(1, totals.Decisions["expectedLink"]);
+        Assert.Equal(1, totals.Operations["readdir"].Entered);
+    }
+
+    [Fact]
     public void DoesNotEnterALink()
     {
         var lines = Walk(new MemoryStream(_floppy.ToArray()), "{'path':'/DIR','type':'symlink'}");

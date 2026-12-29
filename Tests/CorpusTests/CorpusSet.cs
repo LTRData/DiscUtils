@@ -37,6 +37,7 @@ public sealed class CorpusSet
     internal string? Report { get; init; }
     internal string? Inventory { get; init; }
     internal bool InProcess { get; init; }
+    internal bool Diagnostics { get; init; }
     internal bool Candidate { get; init; }
     internal Guid RunId { get; init; } = Guid.NewGuid();
 
@@ -93,6 +94,7 @@ public sealed class CorpusSet
             Inventory = Environment.GetEnvironmentVariable(prefix + "_INVENTORY"),
             InProcess = Setting("DISCUTILS_CORPUS_INPROCESS") == "1",
             RunId = runId,
+            Diagnostics = Setting("DISCUTILS_CORPUS_DIAGNOSTICS") == "1",
             Candidate = candidate is not null
         };
     }

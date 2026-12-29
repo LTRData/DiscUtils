@@ -30,6 +30,7 @@ public sealed class WorkerProtocolTests : IDisposable
         var records = mode switch
         {
             "wire-empty" or "wire-start" or "wire-unknown" => "",
+            "wire-summary-crash" => Mount + Volume + OperationDiagnostics.Prefix + HalfPairs.ToJson(new OperationDiagnostics()) + "\t\n",
             "wire-no-mount" => Volume + Done,
             "wire-no-volume" => Mount + Done,
             "wire-no-done" => Mount + Volume,
@@ -61,7 +62,7 @@ public sealed class WorkerProtocolTests : IDisposable
         Environment.Exit(mode switch
         {
             "wire-late" => CorpusWorker.Failed,
-            "wire-unknown" or "wire-crash" or "wire-after-crash" => 9,
+            "wire-summary-crash" or "wire-unknown" or "wire-crash" or "wire-after-crash" => 9,
             "wire-timeout" => CorpusWorker.TimedOut,
             _ => 0
         });

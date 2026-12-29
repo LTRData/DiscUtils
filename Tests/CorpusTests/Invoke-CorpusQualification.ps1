@@ -10,6 +10,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Candidate -and $env:DISCUTILS_CORPUS_DIAGNOSTICS -eq "1") {
+    throw "Candidate generation cannot be combined with optional diagnostics."
+}
 $assemblyPath = (Get-Item -LiteralPath $Assembly).FullName
 $inventoryPath = (Get-Item -LiteralPath $Inventory).FullName
 $pin = (Get-FileHash -LiteralPath $inventoryPath).Hash

@@ -83,6 +83,7 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS_ONLY` | Select an exact subset of fixtures in each configured format, separated by `;`. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
 | `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>/<run-id>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
+| `DISCUTILS_CORPUS_DIAGNOSTICS` | Set to `1` with a report folder for an optional operation and coverage companion. Leave unset for candidate generation. |
 | `DISCUTILS_CORPUS_BASELINE` | Leave unset. Tests never publish baselines. Use the separate candidate and promotion workflow below. |
 | `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | Set to 1 to fail if this format has no dataset. |
 | `DISCUTILS_CORPUS_<FORMAT>_ONLY` | A format-specific selection takes precedence over the global selection and requires the format. |
@@ -116,6 +117,17 @@ Qualification requires a stable read-only dataset throughout execution. Use one 
 Run below the solution with an existing reviewed baseline. Missing files compare as empty only for development. A header-only list represents an explicit empty baseline. Use UTF-8, the exact four-column header and unique fixture/case pairs with wrong, hang or crash and nonempty comma-separated kinds. Stale keys block qualification. An untested or obscured failure cannot count as fixed. Prior terminations need separate review even on a clean retry. No automatic bootstrap or termination waiver is available.
 
 The script assigns a fresh run ID and checks runner exit, completion identity, matching inventory, baseline agreement, both facts and each distinct passing fixture row in the TRX. Require successful script exit. Execution with reviewed exclusions still reports fully observed as false. Known terminations preclude qualification. Sharded reports may be compared externally as a disjoint union for analysis only.
+
+### Inspect optional corpus diagnostics
+
+Set `DISCUTILS_CORPUS_DIAGNOSTICS=1` and `DISCUTILS_CORPUS_REPORT` together. This works for a subset, a debugger run or a pinned qualification. An unconfigured format still skips. Candidate generation rejects diagnostics. The switch is off by default. It adds no reader calls and gives the worker no extra time. Reports can include paths, error messages and mount options. Keep them private.
+
+Use `diagnostics.jsonl` in the same run directory as `completion.json`. Ignore partial files. Require a version 2 run row and an end row with the same RunId, matching fixture, attempt and case totals, ReportsWritten true and InvalidSummaries zero. The companion cannot authorize promotion or replace the ordinary reports, coverage inventory, TRX or runner receipt. A requested diagnostic failure can fail the test run independently of conformance.
+
+* Version 2 uses the mandatory RunId and selected fixture states. This replaces version 1's separate Run and LegacyWritten flag. Join to completion.json for classified failures, events and baseline changes, including removals. Check the run's selection problems even if there are no fixture rows.
+* Within each fixture, attempts and actual cases have separate one-based ordinals. Keep the fixture name with each case ID. The conditional dash row has no named expectation. Split denotes eligibility, Answer records the held alternative where applicable. Coverage flags may overlap. Reason is the existing primary explanation. Missing counts mean unavailable evidence.
+* Attempt elapsed milliseconds use a monotonic clock from immediately before launch through process cleanup, or around the in-process read and transcript parsing for a debug pass. Debug has no child exit. Keep retries separate. Starts counts intact markers including one initial mount marker. The mount operation counters count actual opener calls, which can differ. A received summary can precede a crash. Check Stop and Done separately. An interrupted attempt may have unavailable totals.
+* Returned includes calls reporting an explicit error. Skips never enter the reader. Samples retain operation and path at the decision site, with volume row zero and file rows starting at one. Up to eight clipped examples are kept across attempts with omissions counted. Worker detail is bounded to 16 KiB of samples and a 32,768-character summary payload. This limit applies after line framing. Hole samples describe content only.
 
 ### Review and promote a corpus baseline
 

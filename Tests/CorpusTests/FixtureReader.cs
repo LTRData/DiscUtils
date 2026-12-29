@@ -45,6 +45,7 @@ internal sealed class WorkerAttempt(int skipKeys)
 {
     internal FailureLog Failures { get; set; } = new();
     internal FailureEvidence? Fault { get; set; }
+    internal AttemptDiagnostics? Diagnostics { get; init; }
     internal int SkipKeys { get; } = skipKeys;
     internal bool Final { get; set; } = true;
     internal WorkerStop Stop { get; set; }
@@ -95,17 +96,26 @@ internal static class FixtureReader
     /// <summary>
     /// Reads a fixture. When the child hangs or dies, another one leaves out the operation that did it, and reads the rest, while there is time.
     /// </summary>
-    public static async Task<Answer> Read(ICorpusFormat format, CorpusSet set, string fixture, ReaderLimits limits, CancellationToken cancel)
+    public static async Task<Answer> Read(ICorpusFormat format, CorpusSet set, string fixture, ReaderLimits limits, CancellationToken cancel, FixtureDiagnostics? diagnostics = null)
     {
         limits = limits.For(set.Load(fixture).ListingBytes);
+        if (diagnostics is not null)
+        {
+            diagnostics.Limits = limits;
+        }
+
         var ends = new List<ReadEvent>();
         var attempts = new List<WorkerAttempt>();
         var clock = new Stopwatch();
         for (var number = 1; ; number++)
         {
-            var attempt = new WorkerAttempt(ends.DistinctBy(e => (e.Operation, e.Path)).Count());
+            var attempt = new WorkerAttempt(ends.DistinctBy(e => (e.Operation, e.Path)).Count())
+            {
+                Diagnostics = diagnostics is null ? null : new()
+            };
             attempts.Add(attempt);
-            var output = new WorkerOutput();
+            var output = new WorkerOutput(attempt.Diagnostics);
+            var start = diagnostics is null ? 0 : Stopwatch.GetTimestamp();
             try
             {
                 var end = await RunChild(StartInfo(format, set, fixture, limits), output, attempt, ends, limits, clock, cancel).ConfigureAwait(false);
@@ -142,15 +152,43 @@ internal static class FixtureReader
 
                 throw failure;
             }
+            finally
+            {
+                if (diagnostics is not null && attempt.Diagnostics is { } detail)
+                {
+                    detail.ElapsedMilliseconds = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    detail.Finish(output.Done, diagnostics);
+                }
+            }
         }
     }
 
     /// <summary>Reads a fixture in this process, for a debugger. A hang hangs, and a crash ends the test run.</summary>
-    public static Answer ReadHere(ICorpusFormat format, CorpusSet set, string fixture)
+    public static Answer ReadHere(ICorpusFormat format, CorpusSet set, string fixture, FixtureDiagnostics? diagnostics = null)
+    {
+        if (diagnostics is null)
+        {
+            return ReadDirect(format, set, fixture, new(), false);
+        }
+
+        var start = Stopwatch.GetTimestamp();
+        var detail = diagnostics.DebugPass = new();
+        var output = new WorkerOutput(detail);
+        try
+        {
+            return ReadDirect(format, set, fixture, output, true);
+        }
+        finally
+        {
+            detail.ElapsedMilliseconds = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            detail.Finish(output.Done, diagnostics);
+        }
+    }
+
+    private static Answer ReadDirect(ICorpusFormat format, CorpusSet set, string fixture, WorkerOutput output, bool diagnostics)
     {
         using var writer = new StringWriter();
-        CorpusWorker.Read(format, set.Load(fixture), [], writer);
-        var output = new WorkerOutput();
+        CorpusWorker.Read(format, set.Load(fixture), [], writer, diagnostics: diagnostics);
         using var reader = new StringReader(writer.ToString());
         while (reader.ReadLine() is { } line)
         {
@@ -201,7 +239,7 @@ internal static class FixtureReader
             deadline.CancelAfter(Later(limits.Budget - clock.Elapsed));
         });
         var errors = ReadErrors(process.StandardError, attempt, drain.Token);
-        var writing = WriteOrder(process, new(limits.Idle, limits.Budget + TimeSpan.FromSeconds(30), skip), stop.Token);
+        var writing = WriteOrder(process, new(limits.Idle, limits.Budget + TimeSpan.FromSeconds(30), skip) { Diagnostics = attempt.Diagnostics is not null }, stop.Token);
         var exit = process.WaitForExitAsync();
         Task[] tasks = [reading, errors, writing, exit];
         try

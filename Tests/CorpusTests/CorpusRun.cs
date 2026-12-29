@@ -133,7 +133,7 @@ public sealed class CorpusRun<TFormat> : IDisposable
         var waiting = new Queue<FixtureExecution>();
         foreach (var name in set.Fixtures)
         {
-            var job = new FixtureExecution(name);
+            var job = new FixtureExecution(name) { Diagnostics = set.Diagnostics ? new() : null };
             _jobs.Add(name, job);
             waiting.Enqueue(job);
         }
@@ -159,12 +159,12 @@ public sealed class CorpusRun<TFormat> : IDisposable
                     using var room = await Room.For(loaded, _cancel.Token).ConfigureAwait(false);
                     phase = "worker";
                     var answer = set.InProcess
-                        ? FixtureReader.ReadHere(Format, set, job.Name)
-                        : await FixtureReader.Read(Format, set, job.Name, ReaderLimits.Default, _cancel.Token).ConfigureAwait(false);
+                        ? FixtureReader.ReadHere(Format, set, job.Name, job.Diagnostics)
+                        : await FixtureReader.Read(Format, set, job.Name, ReaderLimits.Default, _cancel.Token, job.Diagnostics).ConfigureAwait(false);
                     job.Attempts = answer.History;
                     job.InProcessFailures = answer.InProcessFailures;
                     phase = "judge";
-                    var result = Judge.Of(Format, loaded, answer);
+                    var result = Judge.Evaluate(Format, loaded, answer, job.Diagnostics);
                     job.State = "judged";
                     job.Source.SetResult(result);
                 }
@@ -218,6 +218,7 @@ internal sealed class FixtureExecution(string name)
     internal TaskCompletionSource<FixtureResult> Source { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal bool Requested { get; set; }
     internal string State { get; set; } = "scheduled";
+    internal FixtureDiagnostics? Diagnostics { get; init; }
     internal string? Error { get; set; }
     internal FailureEvidence? Fault { get; set; }
     internal FailureLog? InProcessFailures { get; set; }

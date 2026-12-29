@@ -31,6 +31,11 @@ internal sealed class RunReport
     internal RunReport(CorpusSet set, Baseline baseline, Assembly adapter, int parallel)
     {
         _set = set;
+        if (set.Diagnostics && (set.Report is null || set.Candidate))
+        {
+            throw new InvalidOperationException("Diagnostics require a report destination and cannot accompany candidate generation.");
+        }
+
         if (set.Candidate && set.Inventory is null)
         {
             throw new InvalidOperationException("Candidates require qualification.");
@@ -77,6 +82,34 @@ internal sealed class RunReport
     }
 
     internal void Finish(ICorpusFormat format, IReadOnlyDictionary<string, FixtureExecution> jobs, Baseline baseline)
+    {
+        var written = false;
+        try
+        {
+            WriteReports(format, jobs, baseline, ref written);
+        }
+        catch (Exception primary) when (_set.Diagnostics)
+        {
+            try
+            {
+                CorpusDiagnostics.Write(_folder!, _set, jobs, baseline, _identity, written);
+            }
+            catch (Exception secondary)
+            {
+                primary.Data[nameof(CorpusDiagnostics)] = secondary;
+                Console.Error.WriteLine(secondary);
+            }
+
+            throw;
+        }
+
+        if (_set.Diagnostics)
+        {
+            CorpusDiagnostics.Write(_folder!, _set, jobs, baseline, _identity, written);
+        }
+    }
+
+    private void WriteReports(ICorpusFormat format, IReadOnlyDictionary<string, FixtureExecution> jobs, Baseline baseline, ref bool written)
     {
         var scope = _set.Scope;
         var results = scope.Runnable.Select(name => jobs.GetValueOrDefault(name)?.Result).OfType<FixtureResult>().ToList();
@@ -135,6 +168,7 @@ internal sealed class RunReport
             }
 
             File.Move(final + ".partial", final);
+            written = true;
         }
 
         if (_identity is not null && !eligible || jobs.Values.Any(j => !j.Requested && j.State == "faulted"))
