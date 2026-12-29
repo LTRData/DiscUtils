@@ -716,6 +716,49 @@ public static class Guide
     internal static bool Covers(string path, string other) =>
         path == "/" || other == path || other.Length > path.Length && other[path.Length] == '/' && other.StartsWith(path, StringComparison.Ordinal);
 
+    /// <summary>
+    /// Whether a different path in the set covers this path. Check component boundaries
+    /// instead of scanning all failed folders for each missing or unexpected object.
+    /// </summary>
+    internal static bool HasAncestor(HashSet<string> folders, string path)
+    {
+        if (folders.Count == 0)
+        {
+            return false;
+        }
+
+        // Avoid hashing an unbounded series of long prefixes when only a few folders failed.
+        if (path.AsSpan().Count('/') > folders.Count)
+        {
+            foreach (var folder in folders)
+            {
+                if (path != folder && Covers(folder, path))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Covers treats the root as covering even non-filesystem names.
+        if (path != "/" && folders.Contains("/"))
+        {
+            return true;
+        }
+
+        var lookup = folders.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (var slash = path.IndexOf('/'); slash >= 0; slash = path.IndexOf('/', slash + 1))
+        {
+            if (lookup.Contains(path.AsSpan(0, slash)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>The ids of the cases to name: the entries with the longest path that covers this one, else those of the whole volume.</summary>
     public static IReadOnlyList<string> Owners(JsonArray cases, string path) => Owners(Objects(cases), path);
 
@@ -793,15 +836,16 @@ public static class Guide
         List<JsonObject> entries, HashSet<string> forced, Dictionary<string, JsonNode?> still,
         Dictionary<string, List<JsonObject>> listing, Dictionary<string, List<JsonObject>> mine)
     {
-        var unknown = listing.Where(p => !forced.Contains(p.Key) && !still.ContainsKey(p.Key) && p.Value.Any(Shut)).Select(p => p.Key).ToList();
-        var closed = listing.Where(p => !still.ContainsKey(p.Key) && p.Value.Any(Shut)).Select(p => p.Key).ToList();
-        closed.AddRange(mine.Where(p => p.Value.Any(Shut)                                                  // the reader's own error, which is a difference
+        var unknown = listing.Where(p => !forced.Contains(p.Key) && !still.ContainsKey(p.Key) && p.Value.Any(Shut)).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+        var closed = listing.Where(p => !still.ContainsKey(p.Key) && p.Value.Any(Shut)).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+        // The reader's own error is a difference.
+        closed.UnionWith(mine.Where(p => p.Value.Any(Shut)
             && !listing.GetValueOrDefault(p.Key, []).Any(line => HasToFail(entries, p.Key, line))).Select(p => p.Key));
         foreach (var path in listing.Keys.Union(mine.Keys, StringComparer.Ordinal).Order(CodePointOrder.Instance))
         {
             var right = listing.GetValueOrDefault(path, []);
             var got = mine.GetValueOrDefault(path, []);
-            if (right.Count != 0 && got.Count != 0 || !(right.Count != 0 ? closed : unknown).Any(folder => path != folder && Covers(folder, path)))
+            if ((right.Count != 0 && got.Count != 0) || !HasAncestor(right.Count != 0 ? closed : unknown, path))
             {
                 yield return (path, right, got);
             }

@@ -162,10 +162,26 @@ internal static partial class Judge
         var closed = check.Wrong.Where(w => w.Field == "errors").Select(w => w.Path).Concat(ended).ToHashSet(StringComparer.Ordinal);
         var read = mine.Skip(1).Select(PathOf).ToHashSet(StringComparer.Ordinal);
         var unread = refused ? [] : corrected.Skip(1).Select(PathOf)
-            .Where(path => !read.Contains(path) && (!answer.IsComplete || closed.Any(c => c != path && Guide.Covers(c, path))))
+            .Where(path => !read.Contains(path) && (!answer.IsComplete || Guide.HasAncestor(closed, path)))
             .ToHashSet(StringComparer.Ordinal);
+
+        // The same path may have several observations. Index only actual errors, and only
+        // if a surviving difference needs diagnostics. Keep observation order within a path.
+        ILookup<string, JsonObject>? errors = null;
+        string ErrorsOf(string path)
+        {
+            errors ??= mine.Skip(1).Where(line => line["errors"] is JsonObject).ToLookup(PathOf, StringComparer.Ordinal);
+            if (errors.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            return string.Concat(errors[path].SelectMany(line => line["errors"]!.AsObject())
+                .Select(error => $"; {error.Key}: {error.Value}").Distinct(StringComparer.Ordinal));
+        }
+
         var differences = check.Wrong.Where(w => !ended.Contains(w.Path) && (KindOf(w) != "missing" || !unread.Contains(w.Path)))
-            .Select(w => w.Field == "errors" ? w with { What = w.What + ErrorsOf(mine, w.Path) } : w)
+            .Select(w => w.Field == "errors" ? w with { What = w.What + ErrorsOf(w.Path) } : w)
             .ToList();
 
         var entries = expect["cases"]!.AsArray();
@@ -268,11 +284,6 @@ internal static partial class Judge
         hidden.ExceptWith(seen);
         return (expect, [listing[0], .. lines], hidden, unseen);
     }
-
-    /// <summary>The errors that the reader gave for an object, for the report.</summary>
-    private static string ErrorsOf(IReadOnlyList<JsonObject> mine, string path) =>
-        string.Concat(mine.Skip(1).Where(line => PathOf(line) == path).Select(line => line["errors"]).OfType<JsonObject>()
-            .SelectMany(errors => errors).Select(error => $"; {error.Key}: {error.Value}").Distinct());
 
     private static IEnumerable<(JsonArray List, JsonObject Change)> ChangesOf(JsonObject expect) =>
         expect["cases"]!.AsArray().Select(entry => entry!["lenient"]).Prepend(expect["right"])
