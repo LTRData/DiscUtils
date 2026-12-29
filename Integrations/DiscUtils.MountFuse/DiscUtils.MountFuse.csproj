@@ -8,7 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="LTRData.FuseDotNet" Version="2.*" />
+    <PackageReference Include="LTRData.FuseDotNet" Version="3.*" />
   </ItemGroup>
 
   <ItemGroup>

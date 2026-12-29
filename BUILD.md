@@ -15,12 +15,13 @@ pwsh -File tools/Verify-PackageReadmes.ps1
 
 ## Tests
 
-After the solution build and package check, CI runs each project against its own assembly in `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
+After the solution build and package check, CI runs each project against its own assembly. Most projects share `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
 
 | Project | Windows | Linux and macOS |
 | --- | --- | --- |
 | LibraryTests, RegistrationTests | net46, net48, net10.0, net11.0 | net10.0, net11.0 |
 | SourceGeneratorTests | net11.0 | net11.0 |
+| MountFuseTests | Build only | net10.0, net11.0 on Linux. Build only on macOS. |
 
 To reproduce a CI framework group after the Release build, use a fresh results directory, for example `pwsh -File tools/Invoke-CiTests.ps1 -Framework net10.0 -ResultsDirectory ./TestResults/local-run`. To verify its summary after running **all** frameworks for the host, pass `-Summary` with the same directory. For portable targeted verification:
 
@@ -93,3 +94,11 @@ Follow [.editorconfig](.editorconfig) even for style rules configured as suggest
 Build output paths and package generation are defined in the shared MSBuild props/targets, including `LocalNuGetPath` when configured. Release library builds generate packages with the LTRData.DiscUtils prefix. The [publish workflow](.github/workflows/publish-nuget.yml) is the authoritative automation entry point; building packages does not authorize publishing, signing policy changes or release tags.
 
 Report the SDK, OS, configuration, target framework, exact commands and skipped tests. Compilation alone does not demonstrate format interoperability, crash durability or actual mounted behavior.
+
+### MountFuse verification
+
+Run `dotnet test Tests/MountFuseTests -c Release` on Linux or FreeBSD for callback and disposable image tests. This project uses its own `bin/Release/<framework>` directory. The managed tests require no mount permissions. The CI runner includes these tests on supported hosts.
+
+Run `bash Tests/MountFuseTests/mount-guard-tests.sh` to check cleanup against simulated Linux and FreeBSD mount tables without mounting anything. The live script requires an exact FUSE source name, a unique unchanged record, a running child and matching fixture bytes before unmounting. If the platform omits the source name, cleanup refuses to unmount.
+
+After building, `bash Tests/MountFuseTests/live.sh net10.0` checks native mount failure handling. It requires a loadable libfuse3 and the timeout utility. Set `DISCUTILS_LIVE_FUSE=1` to also run foreground mount cycles with a disposable FAT volume and the test-only rename provider. These checks require a C compiler, /dev/fuse, mount permissions and fusermount3 on Linux or umount on FreeBSD. Use a private local TMPDIR. Inspect any retained mount point reported by the script before cleanup.

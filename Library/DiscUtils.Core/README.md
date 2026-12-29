@@ -104,3 +104,28 @@ continue to describe the earlier set.
 ## Documentation
 
 [Repository and capability matrix](https://github.com/LTRData/DiscUtils) · [Wiki](https://github.com/LTRData/DiscUtils/wiki) · [Migration guide](https://github.com/LTRData/DiscUtils/wiki/Migration-from-DiscUtils-to-LTRData.DiscUtils) · [Format registration and Native AOT](https://github.com/LTRData/DiscUtils/blob/HEAD/docs/native-aot-format-registration.md)
+
+## Atomic rename
+
+An optional `IRenameFileSystem` accepts exact source and destination paths within one filesystem. `RenameOptions.None` moves the entry and replaces a compatible destination atomically. `NoReplace` requires an absent destination and `Exchange` swaps two existing entries. Advanced modes can return `Unsupported`. Combined flags are invalid.
+
+```csharp
+if (fileSystem is IRenameFileSystem atomic)
+{
+    var result = atomic.Rename(source, destination, RenameOptions.NoReplace);
+    switch (result)
+    {
+        case RenameResult.Success:
+            // Publish the new binding.
+            break;
+        case RenameResult.NoChange:
+            // The original bindings are still valid.
+            break;
+        default:
+            // Report the result and handle unknown outcomes conservatively.
+            break;
+    }
+}
+```
+
+A defined refusal leaves entries, data and open handles unchanged. A successful operation preserves every open object's identity, including a displaced destination. Atomic visibility applies to observers using the provider. Crash durability depends on storage. An unexpected I/O exception, `Unknown` or an unrecognized result requires inspection before assuming which names survived. Avoid retrying through another move operation. Existing providers continue to expose their ordinary move methods. This release adds the contract with a test implementation only.
