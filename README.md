@@ -131,7 +131,7 @@ Optional mounting adapters live under [Integrations](Integrations). They require
 | Package | Platform | Purpose |
 | --- | --- | --- |
 | [LTRData.DiscUtils.MountDokan](Integrations/DiscUtils.MountDokan/README.md) | Windows with Dokan | Exposes DiscUtils IFileSystem implementations through the Dokan driver |
-| [LTRData.DiscUtils.MountFuse](Integrations/DiscUtils.MountFuse/README.md) | FUSE environments supported by LTRData.FuseDotNet | Exposes DiscUtils IFileSystem implementations through FUSE |
+| [LTRData.DiscUtils.MountFuse](Integrations/DiscUtils.MountFuse/README.md) | FUSE environments supported by LTRData.FuseDotNet | Exposes DiscUtils IFileSystem implementations through FuseDotNet 3.x. Rebuild hosts and plug-ins together. |
 
 The mounted view is constrained by the underlying filesystem, backing-stream access, mount settings and implemented adapter callbacks. An adapter does not make a read-only filesystem writable. See each package README for prerequisites and limitations.
 
