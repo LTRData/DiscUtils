@@ -36,7 +36,7 @@ if [[ ${DISCUTILS_LIVE_FUSE:-0} != 1 || ! -c /dev/fuse ]]; then
 fi
 
 cc -std=c11 -Wall -Wextra -Werror "$(dirname "$0")/descriptor.c" -o "$work/client"
-for mode in rw ro identity; do
+for mode in rw ro identity ntfs ntfs-ro; do
     marker="${work##*/}.$mode"
     vacant
     timeout -k 5 90 dotnet "$host" "$mode" "$point" "$marker" &
@@ -55,6 +55,15 @@ for mode in rw ro identity; do
         cd "$1"
         if [[ $2 == identity ]]; then
             "$3"
+        elif [[ $2 == ntfs || $2 == ntfs-ro ]]; then
+            cd ./DATA
+            export LC_ALL=C
+            streams=(*:extra)
+            if [[ ${streams[*]} != "ALIAS.TXT:extra BASE.TXT:extra DROP.TXT:extra" ]]; then
+                echo "Unexpected NTFS stream listing: ${streams[*]}" >&2
+                exit 1
+            fi
+            "$3" "$2"
         elif [[ $2 == rw ]]; then
             printf abc > DATA.TXT
             printf d >> DATA.TXT
@@ -71,4 +80,5 @@ for mode in rw ro identity; do
     wait "$child"
     child=''
     vacant
+    echo "$mode passed"
 done

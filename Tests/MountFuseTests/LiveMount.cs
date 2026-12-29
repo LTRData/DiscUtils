@@ -1,6 +1,7 @@
 ﻿using DiscUtils;
 using DiscUtils.Fat;
 using DiscUtils.MountFuse;
+using DiscUtils.Ntfs;
 using FuseDotNet;
 using System;
 using System.IO;
@@ -16,9 +17,14 @@ internal static class LiveMount
 {
     public static int Main(string[] args)
     {
-        if (args is not [var mode, var mount, var marker] || mode is not ("failure" or "rw" or "ro" or "identity"))
+        if (args is not [var mode, var mount, var marker] || mode is not ("failure" or "rw" or "ro" or "identity" or "ntfs" or "ntfs-ro"))
         {
             return 2;
+        }
+
+        if (mode is "ntfs" or "ntfs-ro")
+        {
+            return MountNtfs(mount, marker, readOnly: mode == "ntfs-ro");
         }
 
         if (mode == "identity")
@@ -71,5 +77,57 @@ internal static class LiveMount
         }
 
         return mode == "ro" && bytes.AsSpan().SequenceEqual(image.ToArray()) ? 0 : 1;
+    }
+
+    private static int MountNtfs(string mount, string marker, bool readOnly)
+    {
+        using var image = new MemoryStream();
+        var geometry = Geometry.FromCapacity(16L * 1024 * 1024);
+        using (var seed = NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong))
+        {
+            seed.WriteAllBytes("MARK.TXT", Encoding.ASCII.GetBytes(marker));
+            seed.CreateDirectory("DATA");
+            seed.WriteAllBytes("DATA/BASE.TXT", "base"u8);
+            seed.WriteAllBytes("DATA/BASE.TXT:extra", "stream"u8);
+            // The adapter exposes existing hard links but does not implement link(2).
+            seed.CreateHardLink("DATA/BASE.TXT", "DATA/ALIAS.TXT");
+            seed.CreateHardLink("DATA/BASE.TXT", "DATA/DROP.TXT");
+        }
+
+        var bytes = image.ToArray();
+        using (var backing = new MemoryStream(bytes, writable: !readOnly))
+        using (var fs = new NtfsFileSystem(backing))
+        using (var adapter = new FuseDiscUtils(fs, FuseDiscUtilsOptions.LeaveFSOpen))
+        {
+            // Force fresh lookups through each name. Compare NTFS file IDs on reopen.
+            var options = $"fsname={marker},attr_timeout=0,entry_timeout=0";
+            adapter.Mount(["DiscUtils", "-f", "-o", readOnly ? $"ro,{options}" : options, mount]);
+        }
+
+        if (readOnly)
+        {
+            return bytes.AsSpan().SequenceEqual(image.ToArray()) ? 0 : 1;
+        }
+
+        using var copy = new MemoryStream(bytes, writable: false);
+        using var reopened = new NtfsFileSystem(copy);
+        if (reopened.FileExists("DATA/DROP.TXT") ||
+            reopened.GetFileId("DATA/BASE.TXT") != reopened.GetFileId("DATA/ALIAS.TXT") ||
+            reopened.GetHardLinkCount("DATA/BASE.TXT") != 2)
+        {
+            throw new InvalidDataException("Unexpected NTFS hard links after unmount");
+        }
+
+        foreach (var path in new[] { "DATA/BASE.TXT", "DATA/ALIAS.TXT" })
+        {
+            if (!reopened.ReadAllBytes(path).AsSpan().SequenceEqual("Base"u8) ||
+                !reopened.ReadAllBytes($"{path}:extra").AsSpan().SequenceEqual("stX"u8) ||
+                reopened.FileExists($"{path}:temp"))
+            {
+                throw new InvalidDataException($"Unexpected NTFS stream contents for {path} after unmount");
+            }
+        }
+
+        return 0;
     }
 }
