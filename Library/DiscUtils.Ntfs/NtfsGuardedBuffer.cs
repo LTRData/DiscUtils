@@ -19,12 +19,12 @@ internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, At
         }
     }
 
-    public override bool CanRead => !state.IsFaulted && record?.Retired != true && buffer.CanRead;
-    public override bool CanWrite => !state.IsFaulted && record?.Retired != true && buffer.CanWrite;
+    public override bool CanRead => !state.IsUnavailable && record?.Retired != true && buffer.CanRead;
+    public override bool CanWrite => !state.IsUnavailable && record?.Retired != true && buffer.CanWrite;
     public override long Capacity => Storage.Capacity;
-    public override IEnumerable<StreamExtent> Extents => state.GuardEnumeration(Storage.Extents);
+    public override IEnumerable<StreamExtent> Extents => state.GuardEnumeration(Storage.Extents, ValidateRecord);
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count) =>
-        state.GuardEnumeration(Storage.GetExtentsInRange(start, count));
+        state.GuardEnumeration(Storage.GetExtentsInRange(start, count), ValidateRecord);
     public override int Read(long pos, byte[] bytes, int offset, int count) => Storage.Read(pos, bytes, offset, count);
     public override int Read(long pos, Span<byte> bytes) => Storage.Read(pos, bytes);
     public override ValueTask<int> ReadAsync(long pos, Memory<byte> bytes, CancellationToken token) =>
@@ -37,6 +37,8 @@ internal sealed class NtfsGuardedBuffer(NtfsMountState state, IBuffer buffer, At
     public override void Clear(long pos, int count) => Storage.Clear(pos, count);
     public override ValueTask ClearAsync(long pos, int count, CancellationToken token) => Storage.ClearAsync(pos, count, token);
     public override void Flush() => Storage.Flush();
+
+    private void ValidateRecord() => _ = Storage;
 
     void IFlushGuard.ValidateFlush() => (Storage as IFlushGuard)?.ValidateFlush();
 }

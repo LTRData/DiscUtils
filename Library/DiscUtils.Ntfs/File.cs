@@ -582,6 +582,7 @@ internal class File
             throw new InvalidOperationException($"Attempt to delete in-use file: {ToString()}");
         }
 
+        State.CheckCanUnlink(MftReference, 0);
         _context.ForgetFile(this);
 
         var objIdStream = GetStream(AttributeType.ObjectId, null);
@@ -607,6 +608,7 @@ internal class File
         {
             attr.GetDataBuffer().SetCapacity(0);
             attr.PrimaryRecord.Retired = true;
+            attr.IsDeleted = true;
         }
 
         // If the attribute list record remains, free any possible clusters it owns.  We've now freed
@@ -616,6 +618,7 @@ internal class File
         {
             attrList.GetDataBuffer().SetCapacity(0);
             attrList.PrimaryRecord.Retired = true;
+            attrList.IsDeleted = true;
         }
 
         // Now go through the MFT records, freeing them up
@@ -1341,6 +1344,7 @@ internal class File
             RemoveAttributeExtents(attr);
 
             _attributes.Remove(attr);
+            attr.IsDeleted = true;
             MarkMftRecordDirty();
             UpdateAttributeList();
         }
@@ -1552,6 +1556,40 @@ internal class File
         private readonly SparseStream _wrapped;
         private readonly FileAccess _access;
         private bool _disposed;
+        private IDisposable _lease;
+
+        internal static SparseStream OpenPublic(File file, NtfsAttribute attribute, FileAccess access, bool append = false)
+        {
+            var lease = file.State.Acquire(file.MftReference, attribute);
+            FileStream stream = null;
+            try
+            {
+                stream = new FileStream(file, attribute, access) { _lease = lease };
+                if (append)
+                {
+                    stream.Position = stream.Length;
+                }
+
+                return stream;
+            }
+            catch (Exception failure)
+            {
+                try
+                {
+                    stream?.Dispose();
+                }
+                catch (Exception cleanup)
+                {
+                    throw new AggregateException(failure, cleanup);
+                }
+                finally
+                {
+                    lease.Dispose();
+                }
+
+                throw;
+            }
+        }
 
         public FileStream(File file, NtfsAttribute attr, FileAccess access)
         {
@@ -1607,13 +1645,15 @@ internal class File
             return _attr.OffsetToAbsolutePos(virtualPosition);
         }
 
-        public override bool CanRead => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
+        private bool IsUsable => !_disposed && !_file.State.IsUnavailable && !_attr.IsDeleted;
 
-        public override bool CanSeek => !_file.State.IsFaulted && _wrapped.CanSeek;
+        public override bool CanRead => IsUsable && (_access & FileAccess.Read) != 0 && _wrapped.CanRead;
 
-        public override bool CanWrite => !_disposed && !_file.State.IsFaulted && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
+        public override bool CanSeek => IsUsable && _wrapped.CanSeek;
 
-        public override IEnumerable<StreamExtent> Extents => _file.State.GuardEnumeration(CheckedStream.Extents);
+        public override bool CanWrite => IsUsable && (_access & FileAccess.Write) != 0 && !_file.Context.ReadOnly && _wrapped.CanWrite;
+
+        public override IEnumerable<StreamExtent> Extents => _file.State.GuardEnumeration(CheckedStream.Extents, CheckMount);
 
         public override long Length => CheckedStream.Length;
 
@@ -1626,26 +1666,25 @@ internal class File
 
         protected override void Dispose(bool disposing)
         {
-            base.Dispose(disposing);
-
-            if (disposing && _file.State.IsFaulted)
+            if (!disposing || _disposed)
             {
-                if (_disposed)
-                    return;
-                _disposed = true;
-                try
-                {
-                    _wrapped.Dispose();
-                }
-                catch (IOException error) when (_file.State.IsFaultRejection(error))
-                {
-                    // The selected handler tried to use the restricted mount during release.
-                }
+                return;
             }
-            else if (disposing)
+
+            _disposed = true;
+            try
             {
                 _wrapped.Dispose();
-                _disposed = true;
+            }
+            catch (IOException error) when (_file.State.IsFaultRejection(error))
+            {
+                // The selected handler tried to publish into a faulted mount.
+            }
+            finally
+            {
+                _lease?.Dispose();
+                _lease = null;
+                base.Dispose(disposing);
             }
         }
 
@@ -1857,36 +1896,32 @@ internal class File
 
         private void CheckMount()
         {
-            if (_file.State.IsFaulted)
+            if (_disposed)
             {
-                if (_disposed)
-                    throw new ObjectDisposedException(nameof(FileStream));
-                _file.State.ThrowIfFaulted();
+                throw new ObjectDisposedException(nameof(FileStream));
+            }
+
+            _file.State.ThrowIfFaulted();
+            if (_attr.IsDeleted)
+            {
+                throw new IOException("The open NTFS attribute has been removed.");
             }
         }
 
         private void AssertReadable()
         {
-            if (_disposed)
-            {
-                throw new ObjectDisposedException(nameof(FileStream));
-            }
+            CheckMount();
             if (!CanRead)
             {
-                _file.State.ThrowIfFaulted();
                 throw new IOException("Attempt to read from write-only stream");
             }
         }
 
         private void AssertWritable()
         {
-            if (_disposed)
-            {
-                throw new ObjectDisposedException(nameof(FileStream));
-            }
+            CheckMount();
             if (!CanWrite)
             {
-                _file.State.ThrowIfFaulted();
                 throw new IOException("Attempt to write to read-only stream");
             }
         }
