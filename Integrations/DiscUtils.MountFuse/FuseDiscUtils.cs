@@ -411,10 +411,14 @@ public partial class FuseDiscUtils : IFuseOperations
                 return PosixResult.EBADF;
             }
 
-            if (handle.Stream.CanWrite)
+            if (!handle.Stream.CanWrite)
             {
-                handle.Stream.Flush();
+                // A provider fault can revoke write access. The original grant survives
+                // even when only read-only views of the shared stream remain.
+                return handle.Granted.HasFlag(FileAccess.Write) ? PosixResult.EIO : PosixResult.Success;
             }
+
+            handle.Stream.Flush();
 
             return PosixResult.Success;
         });

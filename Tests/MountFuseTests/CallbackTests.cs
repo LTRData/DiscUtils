@@ -323,6 +323,90 @@ public sealed class CallbackTests : IDisposable
         Assert.Equal(new byte[] { 1, 2, 4 }, bytes);
     }
 
+    private sealed class FaultingImage : MemoryStream
+    {
+        public bool FailNextWrite { get; set; }
+
+        private void CheckWrite()
+        {
+            if (FailNextWrite)
+            {
+                FailNextWrite = false;
+                throw new IOException("Injected backing write failure");
+            }
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            CheckWrite();
+            base.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            CheckWrite();
+            base.Write(buffer);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SyncReportsProviderFaultUntilLastSharedHandleCloses(bool ntfs)
+    {
+        using var image = new FaultingImage();
+        var geometry = Geometry.FromCapacity(16L * 1024 * 1024);
+        var expected = Enumerable.Repeat((byte)42, 600).ToArray();
+        using (DiscFileSystem seed = ntfs
+            ? NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong)
+            : FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "FUSETEST   "))
+        {
+            seed.WriteAllBytes("A.TXT", expected);
+            seed.WriteAllBytes("B.TXT", [3]);
+        }
+
+        using (DiscFileSystem fs = ntfs ? new NtfsFileSystem(image) : new FatFileSystem(image))
+        using (IFuseOperations api = new FuseDiscUtils(fs, FuseDiscUtilsOptions.LeaveFSOpen))
+        {
+            var name = Name("/A.TXT");
+            var writer = Info(PosixOpenFlags.ReadWrite);
+            FuseFileInfo reader = default;
+            Assert.Equal(PosixResult.Success, api.Open(name, ref writer));
+            Assert.Equal(PosixResult.Success, api.Open(name, ref reader));
+            AssertSync(api, ref writer, PosixResult.Success);
+            AssertSync(api, ref reader, PosixResult.Success);
+
+            // FAT retires the resized file. NTFS also retires unrelated handles on a structural fault.
+            image.FailNextWrite = true;
+            Assert.Equal(PosixResult.EIO, ntfs
+                ? api.Unlink(Name("/B.TXT"))
+                : api.Truncate(default, 0, ref writer));
+            Assert.False(image.FailNextWrite);
+            Assert.False(fs.CanWrite);
+            var afterFailure = image.ToArray();
+            AssertSync(api, ref writer, PosixResult.EIO);
+            Assert.Equal(PosixResult.Success, api.Release(default, ref writer));
+            AssertSync(api, ref writer, PosixResult.EBADF);
+            AssertSync(api, ref reader, PosixResult.EIO);
+            Assert.Equal(PosixResult.Success, api.Release(default, ref reader));
+            AssertSync(api, ref reader, PosixResult.EBADF);
+            Assert.Equal(afterFailure, image.ToArray());
+        }
+
+        using var copy = new MemoryStream(image.ToArray(), writable: false);
+        using DiscFileSystem reopened = ntfs ? new NtfsFileSystem(copy) : new FatFileSystem(copy);
+        Assert.Equal(expected, reopened.ReadAllBytes("A.TXT"));
+        Assert.Equal([3], reopened.ReadAllBytes("B.TXT"));
+    }
+
+    private static void AssertSync(IFuseOperations api, ref FuseFileInfo info, PosixResult expected)
+    {
+        Assert.Equal(expected, api.Flush(default, ref info));
+        Assert.Equal(expected, api.FSync(default, false, ref info));
+        Assert.Equal(expected, api.FSync(default, true, ref info));
+        Assert.Equal(expected, api.Flush(default, ref info));
+    }
+
     [Fact]
     public void ImmutableIsoRejectsMutations()
     {
@@ -346,6 +430,7 @@ public sealed class CallbackTests : IDisposable
             info = default;
             Assert.Equal(PosixResult.Success, api.Open(name, ref info));
             Assert.Equal(PosixResult.EROFS, api.Truncate(default, 0, ref info));
+            AssertSync(api, ref info, PosixResult.Success);
             Assert.Equal(PosixResult.EROFS, api.UTime(default, default, default, ref info));
             Assert.Equal(PosixResult.Success, api.Release(default, ref info));
         }
