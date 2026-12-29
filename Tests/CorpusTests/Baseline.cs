@@ -97,7 +97,23 @@ public sealed class Baseline
         var failures = _failures.Where(f => kept.Contains(f.Key)).ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
         foreach (var result in results)
         {
-            failures.Remove(result.Fixture.Name);
+            var name = result.Fixture.Name;
+            failures.Remove(name);
+            // Missing, blocked and unobserved answers cannot retire a known failure in the proposal.
+            if (_failures.TryGetValue(name, out var previous))
+            {
+                var current = result.Cases.ToDictionary(c => c.Case, StringComparer.Ordinal);
+                foreach (var (id, value) in previous)
+                {
+                    if (current.TryGetValue(id, out var row)
+                        ? row.Verdict == Verdict.NotTested || row.Verdict == Verdict.Right && !result.CanClear(id)
+                        : id != Judge.NoCase || !result.CanClear(id))
+                    {
+                        Cases(failures, name).Add(id, value);
+                    }
+                }
+            }
+
             foreach (var verdict in result.Cases.Where(c => !c.IsFine))
             {
                 Cases(failures, result.Fixture.Name).Add(verdict.Case, Text(verdict));
@@ -124,7 +140,8 @@ public sealed class Baseline
         foreach (var verdict in result.Cases)
         {
             var before = known.GetValueOrDefault(verdict.Case);
-            var now = verdict.IsFine ? verdict.VerdictText : Text(verdict);
+            var now = before is not null && verdict.Verdict == Verdict.Right && !result.CanClear(verdict.Case)
+                ? "not-tested" : verdict.IsFine ? verdict.VerdictText : Text(verdict);
             if (before is null ? !verdict.IsFine : before != now)
             {
                 changes.Add(new(verdict.Case, before ?? "right", now));
@@ -133,7 +150,7 @@ public sealed class Baseline
 
         // The cases of the list that the result has no verdict for: objects without a case have one only when they differ.
         changes.AddRange(known.Where(k => result.Cases.All(c => c.Case != k.Key))
-            .Select(k => new Change(k.Key, k.Value, k.Key == Judge.NoCase ? "right" : "no such case")));
+            .Select(k => new Change(k.Key, k.Value, k.Key != Judge.NoCase ? "no such case" : result.CanClear(k.Key) ? "right" : "not-tested")));
         return changes;
     }
 

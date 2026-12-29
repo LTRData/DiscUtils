@@ -40,23 +40,21 @@ public abstract class CorpusTest<TFormat>(CorpusRun<TFormat> run) : IClassFixtur
     protected async Task Judge(string fixture)
     {
         var result = await run.Result(fixture);
-        if (!CorpusRun<TFormat>.WritesBaseline)
-        {
-            result.AssertMatchesBaseline(run.Baseline);
-        }
+        RunReport.PrintStatus(result);
+        result.AssertMatchesBaseline(run.Baseline);
     }
 
     /// <summary>Every file that a manifest of the set names is there.</summary>
     protected static void CheckSet()
     {
         var set = CorpusRun<TFormat>.Set;
-        Assert.True(set.Missing.Count == 0, Shown($"{set.Missing.Count} files are missing:", [.. set.Missing.Select(m => $"{m.File} of {m.Fixture}")]));
-        Assert.NotEmpty(set.Fixtures);
+        Assert.True(set.Scope.Problems.Count == 0, Shown("Invalid corpus selection", set.Scope.Problems));
     }
 
     /// <summary>The right answer itself is judged right, for every fixture. This has no reader read an image.</summary>
     protected static void CheckListings()
     {
+        CheckSet();
         var format = new TFormat();
         var set = CorpusRun<TFormat>.Set;
         var wrong = set.Fixtures.AsParallel().WithDegreeOfParallelism(Room.Parallel).SelectMany(name =>

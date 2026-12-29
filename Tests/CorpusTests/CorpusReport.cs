@@ -7,21 +7,16 @@ using System.Linq;
 namespace CorpusTests;
 
 /// <summary>
-/// The files of a run, in &lt;DISCUTILS_CORPUS_REPORT&gt;/&lt;format&gt;/&lt;framework&gt;: summary.md, results.tsv with a line per case, differences/ with a file per
+/// The files of a run, in &lt;DISCUTILS_CORPUS_REPORT&gt;/&lt;format&gt;/&lt;framework&gt;/&lt;run&gt;: summary.md, results.tsv with a line per case, differences/ with a file per
 /// fixture that has any, and known-failures.tsv as it would be after the run.
 /// </summary>
 internal static class CorpusReport
 {
     private const int DifferencesPerFixture = 10_000;
 
-    public static void Write(string folder, ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, Baseline after)
+    public static void Write(string folder, ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, Baseline after, string status, IReadOnlyList<string> stale)
     {
         var differences = Path.Combine(folder, "differences");
-        if (Directory.Exists(differences))
-        {
-            Directory.Delete(differences, true);
-        }
-
         Directory.CreateDirectory(differences);
         File.WriteAllLines(Path.Combine(folder, "results.tsv"), results
             .SelectMany(result => result.Cases.Select(verdict => Row(result, verdict, before)))
@@ -35,7 +30,7 @@ internal static class CorpusReport
         }
 
         after.Write(Path.Combine(folder, Baseline.FileName));
-        File.WriteAllLines(Path.Combine(folder, "summary.md"), Summary(format, results, before));
+        File.WriteAllLines(Path.Combine(folder, "summary.md"), Summary(format, results, before, stale).Append(status));
     }
 
     private static string Row(FixtureResult result, CaseVerdict verdict, Baseline before)
@@ -45,7 +40,7 @@ internal static class CorpusReport
             known is null ? "" : known.Proven ? "proven" : "unproven", before.Has(result.Fixture.Name, verdict.Case) ? "known" : "");
     }
 
-    private static IEnumerable<string> Summary(ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before)
+    private static IEnumerable<string> Summary(ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, IReadOnlyList<string> stale)
     {
         var verdicts = results.SelectMany(r => r.Cases).ToList();
         yield return $"# {format.Name}";
@@ -87,7 +82,6 @@ internal static class CorpusReport
             yield return $"- {name} {change.Case}: {change.Before} -> {change.Now}";
         }
 
-        var stale = CorpusSet.IsNarrowed ? [] : before.Fixtures.Except(results.Select(r => r.Fixture.Name)).ToList();
         foreach (var name in stale)
         {
             yield return $"- {name}: listed, and not in the set";

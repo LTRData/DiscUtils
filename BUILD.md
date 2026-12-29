@@ -80,17 +80,32 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS` | A folder with a subfolder for each format. It goes before `DISCUTILS_DATASET`. |
 | `DISCUTILS_CORPUS_<FORMAT>` | The folder with one format's manifests, for example `DISCUTILS_CORPUS_EXT4`. It goes before both. |
 | `DISCUTILS_CORPUS_<FORMAT>_IMAGES` | The folder with the listings and images, when they are not beside the manifests. |
-| `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. |
+| `DISCUTILS_CORPUS_ONLY` | Select an exact subset of fixtures in each configured format, separated by `;`. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
-| `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
-| `DISCUTILS_CORPUS_BASELINE` | `write`: write `known-failures.tsv` from this run instead of comparing with it. |
+| `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>/<run-id>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
+| `DISCUTILS_CORPUS_BASELINE` | Leave unset. Direct writes are disabled pending validated Windows-only promotion. |
+| `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | Set to 1 to fail if this format has no dataset. |
+| `DISCUTILS_CORPUS_<FORMAT>_ONLY` | A format-specific selection takes precedence over the global selection and requires the format. |
+| `DISCUTILS_CORPUS_<FORMAT>_INVENTORY` | A reviewed coverage.jsonl for one isolated, unfiltered qualification. Set by the script below. |
 | `DISCUTILS_CORPUS_INPROCESS` | `1`: read in the test process, for a debugger. A hang or crash then ends the run. |
 
 ```sh
 dotnet test Tests/CorpusTests.SquashFs/CorpusTests.SquashFs.csproj -c Release -f net10.0
 ```
 
-A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With `DISCUTILS_CORPUS_ONLY` only the lines of those fixtures change.
+A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. The lists describe Windows behaviour. Other hosts can differ, for example on backslashes in names.
+
+Unconfigured formats skip in ordinary CI. To exercise one format use its own folder or mark it required. Every requested name must match once. Empty tokens, duplicates and missing files fail even when running only the theory. Matching known hangs and crashes may pass regression comparison with incomplete execution. In-process debugging and filtered runs never qualify.
+
+Use a report directory to retain evidence. Each GUID directory is exclusive. A started.json without completion.json means interruption or unknown status. Read the completion record for selection errors, per-fixture states, attempts, cases and comparison deltas. The adjacent known-failures.tsv is only a proposal. It retains unobserved prior failures. Do not copy it over the project baseline. Shared framework baseline promotion remains disabled.
+
+Review coverage.jsonl against the intended complete fixture generation and allowed exclusions before pinning it independently. Each line identifies one fixture by name and manifest SHA-256, with its ordered case IDs, open state, gap declarations, hidden and blocked counts, case exclusions and untested cases. Verify the actual assets separately against their manifests. Without an approved inventory coverage remains unverified. A changed inventory warrants review even if the failure list still agrees.
+
+For explicit qualification set the dataset and run one built format project per invocation with PowerShell 7. Use a reviewed inventory outside the fresh output and leave filters, debug mode and baseline-writing mode unset.
+
+    pwsh -File Tests/CorpusTests/Invoke-CorpusQualification.ps1 -Assembly Tests/Release/net10.0/CorpusTests.Ext4.dll -Inventory /path/to/approved/coverage.jsonl -Reports /path/to/reports
+
+The script assigns a fresh run ID and checks runner exit, completion identity, matching inventory, baseline agreement, both facts and each distinct passing fixture row in the TRX. Require successful script exit. Execution with reviewed exclusions still reports fully observed as false. Known terminations preclude qualification. Sharded reports may be compared externally as a disjoint union for analysis only.
 
 ### Baseline and hosted verification
 

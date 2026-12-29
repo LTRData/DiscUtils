@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
 namespace CorpusTests;
@@ -16,14 +17,35 @@ public sealed class CorpusSet
 
     private const string ManifestSuffix = ".manifest.json";
 
-    private readonly Lazy<(List<string> Fixtures, List<(string, string)> Missing)> _fixtures;
+    private readonly Lazy<Discovery> _fixtures;
+
+    internal sealed class Discovery
+    {
+        internal List<string> Names { get; } = [];
+        internal List<string> Selected { get; } = [];
+        internal List<string> Runnable { get; } = [];
+        internal List<(string, string)> Missing { get; } = [];
+        internal List<string> Problems { get; } = [];
+        internal Dictionary<string, string> Errors { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, string> Digests { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, string[]> Cases { get; } = new(StringComparer.Ordinal);
+    }
+
+    internal Discovery Scope => _fixtures.Value;
+    internal IReadOnlyList<string> Requested { get; }
+    internal bool Subset => Requested.Count != 0;
+    internal string? Report { get; init; }
+    internal string? Inventory { get; init; }
+    internal bool InProcess { get; init; }
+    internal Guid RunId { get; init; } = Guid.NewGuid();
 
     internal CorpusSet(string format, string manifestFolder, string? imagesFolder = null, IReadOnlyCollection<string>? only = null)
     {
         Format = format;
         ManifestFolder = manifestFolder;
         ImagesFolder = imagesFolder ?? manifestFolder;
-        _fixtures = new(() => FindFixtures(only ?? []));
+        Requested = Array.AsReadOnly(only?.ToArray() ?? []);
+        _fixtures = new(FindFixtures);
     }
 
     /// <summary>The name of the format.</summary>
@@ -36,21 +58,35 @@ public sealed class CorpusSet
     public string ImagesFolder { get; }
 
     /// <summary>The fixtures with all their files, in ordinal order, narrowed by <c>DISCUTILS_CORPUS_ONLY</c>.</summary>
-    public IReadOnlyList<string> Fixtures => _fixtures.Value.Fixtures;
+    public IReadOnlyList<string> Fixtures => Scope.Runnable.AsReadOnly();
 
     /// <summary>The files that a manifest names and that are not there.</summary>
-    public IReadOnlyList<(string Fixture, string File)> Missing => _fixtures.Value.Missing;
+    public IReadOnlyList<(string Fixture, string File)> Missing => Scope.Missing.AsReadOnly();
 
-    /// <summary>Whether <c>DISCUTILS_CORPUS_ONLY</c> narrows the fixtures.</summary>
-    public static bool IsNarrowed => Only().Length != 0;
+    /// <summary>Whether the global filter is set. Runs retain their own selection, including any format override.</summary>
+    public static bool IsNarrowed => Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_ONLY") is not null;
 
     /// <summary>The variable that names the folder of a format's set.</summary>
     internal static string Variable(string format) => "DISCUTILS_CORPUS_" + format.ToUpperInvariant();
 
-    /// <summary>The set of a format ("squashfs"), or null when none is configured (its tests are then skipped).</summary>
-    public static CorpusSet? Locate(string format) => Folder(format) is { } folder
-        ? new(format, folder, Setting(Variable(format) + "_IMAGES"), Only())
-        : null;
+    /// <summary>The set of a format, or null when none is configured. Format-specific settings require a set.</summary>
+    public static CorpusSet? Locate(string format)
+    {
+        if (Folder(format) is not { } folder)
+        {
+            return null;
+        }
+
+        var prefix = Variable(format);
+        var only = Environment.GetEnvironmentVariable(prefix + "_ONLY") ?? Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_ONLY");
+        return new(format, folder, Environment.GetEnvironmentVariable(prefix + "_IMAGES"), only?.Split(';', StringSplitOptions.TrimEntries))
+        {
+            Report = Setting("DISCUTILS_CORPUS_REPORT"),
+            Inventory = Environment.GetEnvironmentVariable(prefix + "_INVENTORY"),
+            InProcess = Setting("DISCUTILS_CORPUS_INPROCESS") == "1",
+            RunId = Setting("DISCUTILS_CORPUS_RUN_ID") is { } id ? Guid.Parse(id) : Guid.NewGuid()
+        };
+    }
 
     /// <summary>Why the tests of a format are skipped, or null when it has a set.</summary>
     public static string? SkipReason(string format) => Folder(format) is null
@@ -58,8 +94,23 @@ public sealed class CorpusSet
         : null;
 
     /// <summary>Reads the manifest of a fixture.</summary>
-    public Fixture Load(string fixture) =>
-        new(this, fixture, JsonNode.Parse(File.ReadAllBytes(Path.Combine(ManifestFolder, fixture + ManifestSuffix)))!.AsObject());
+    public Fixture Load(string fixture)
+    {
+        var loaded = Read(fixture, out var digest);
+        if (_fixtures.IsValueCreated && Scope.Digests.TryGetValue(fixture, out var previous) && previous != digest)
+        {
+            throw new InvalidDataException($"{fixture} changed after discovery.");
+        }
+
+        return loaded;
+    }
+
+    private Fixture Read(string name, out string digest)
+    {
+        var bytes = File.ReadAllBytes(Path.Combine(ManifestFolder, name + ManifestSuffix));
+        digest = Convert.ToHexString(SHA256.HashData(bytes));
+        return new(this, name, JsonNode.Parse(bytes)!.AsObject());
+    }
 
     /// <summary>Opens a listing or an image: the file itself, or its published form &lt;file&gt;.zst.</summary>
     public Stream OpenFile(string file)
@@ -73,7 +124,7 @@ public sealed class CorpusSet
     private static string? Folder(string format)
     {
         // A folder that is named for the format is taken as it is, so that a mistake in it fails instead of skipping.
-        if (Setting(Variable(format)) is { } folder)
+        if (Environment.GetEnvironmentVariable(Variable(format)) is { } folder)
         {
             return folder;
         }
@@ -83,41 +134,101 @@ public sealed class CorpusSet
             return child;
         }
 
-        return Setting(DatasetVariable) is { } root && Path.Combine(root, "images", format) is var images
+        var found = Setting(DatasetVariable) is { } root && Path.Combine(root, "images", format) is var images
             && Directory.Exists(images) && Directory.EnumerateFiles(images, "*" + ManifestSuffix).Any()
                 ? images
                 : null;
+        var prefix = Variable(format);
+        return found ?? (Setting(prefix + "_REQUIRED") == "1"
+            || Environment.GetEnvironmentVariable(prefix + "_ONLY") is not null
+            || Environment.GetEnvironmentVariable(prefix + "_INVENTORY") is not null
+            || Environment.GetEnvironmentVariable(prefix + "_IMAGES") is not null ? string.Empty : null);
     }
 
     private static string? Setting(string variable) => Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value ? value : null;
-
-    private static string[] Only() =>
-        (Setting("DISCUTILS_CORPUS_ONLY") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private string? Find(string file) =>
         new[] { ManifestFolder, ImagesFolder }
             .SelectMany(folder => new[] { Path.Combine(folder, file), Path.Combine(folder, file + ".zst") })
             .FirstOrDefault(File.Exists);
 
-    private (List<string> Fixtures, List<(string Fixture, string File)> Missing) FindFixtures(IReadOnlyCollection<string> only)
+    private Discovery FindFixtures()
     {
-        var names = Directory.EnumerateFiles(ManifestFolder, "*" + ManifestSuffix)
-            .Select(path => Path.GetFileName(path)[..^ManifestSuffix.Length])
-            .Where(name => only.Count == 0 || only.Contains(name))
-            .Order(StringComparer.Ordinal);
-        var fixtures = new List<string>();
-        var missing = new List<(string, string)>();
-        foreach (var name in names)
+        var scope = new Discovery();
+        var requested = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var token in Requested)
         {
-            var fixture = Load(name);
-            var absent = fixture.Images.Select(image => image.File).Prepend(fixture.ListingFile).Where(file => Find(file) is null).ToList();
-            missing.AddRange(absent.Select(file => (name, file)));
-            if (absent.Count == 0)
+            if (string.IsNullOrWhiteSpace(token) || !requested.Add(token))
             {
-                fixtures.Add(name);
+                scope.Problems.Add($"Blank or duplicate fixture selection '{token}'.");
             }
         }
 
-        return (fixtures, missing);
+        try
+        {
+            scope.Names.AddRange(Directory.EnumerateFiles(ManifestFolder, "*" + ManifestSuffix)
+                .Select(path => Path.GetFileName(path)[..^ManifestSuffix.Length]).Order(StringComparer.Ordinal));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            scope.Problems.Add($"Cannot discover {Format} in '{ManifestFolder}': {e.Message}");
+        }
+
+        if (ImagesFolder != ManifestFolder && !Directory.Exists(ImagesFolder))
+        {
+            scope.Problems.Add($"Missing image folder '{ImagesFolder}'.");
+        }
+
+        scope.Selected.AddRange(Subset ? requested.Order(StringComparer.Ordinal) : scope.Names);
+        var discovered = scope.Names.ToHashSet(StringComparer.Ordinal);
+        foreach (var name in scope.Selected)
+        {
+            try
+            {
+                if (!discovered.Contains(name))
+                {
+                    throw new InvalidDataException("No matching manifest.");
+                }
+
+                if (!ValidKey(name) || name.StartsWith('#') || name.Contains(';'))
+                {
+                    throw new InvalidDataException("Invalid fixture name.");
+                }
+
+                var fixture = Read(name, out var digest);
+                scope.Digests.Add(name, digest);
+                var ids = fixture.Cases.Select(c => c.Id).ToArray();
+                scope.Cases.Add(name, ids);
+                if (ids.Any(id => !ValidKey(id) || id == Judge.NoCase) || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
+                {
+                    throw new InvalidDataException("Invalid or duplicate case ID.");
+                }
+
+                var files = fixture.Images.Select(image => image.File).Prepend(fixture.ListingFile);
+                var absent = files.Where(file => string.IsNullOrWhiteSpace(file) || Find(file) is null).ToList();
+                if (absent.Count != 0)
+                {
+                    scope.Missing.AddRange(absent.Select(file => (name, file)));
+                    throw new InvalidDataException($"Missing {string.Join(", ", absent)}.");
+                }
+
+                scope.Runnable.Add(name);
+            }
+            catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+            {
+                var error = $"{e.GetType().Name}: {e.Message}";
+                scope.Errors.Add(name, error);
+                scope.Problems.Add($"{name}: {error}");
+            }
+        }
+
+        if (scope.Runnable.Count == 0)
+        {
+            scope.Problems.Add($"No runnable {Format} fixtures.");
+        }
+
+        return scope;
     }
+
+    private static bool ValidKey(string key) => !string.IsNullOrWhiteSpace(key) && !key.Any(char.IsControl);
 }

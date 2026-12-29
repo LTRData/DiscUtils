@@ -8,8 +8,8 @@ using System.Threading.Tasks;
 namespace CorpusTests;
 
 /// <summary>
-/// One run of a format's reader over its set. xunit runs the rows of a theory one after the other, so the first row starts the reading of
-/// all fixtures, a few at a time, and each row waits for its own. At the end it writes the report, and the known failures when asked.
+/// One run of a format's reader. The first theory row starts a bounded pool for the selected fixtures.
+/// Disposal settles even the queued tasks and reports every selected name.
 /// </summary>
 /// <typeparam name="TFormat">The format.</typeparam>
 public sealed class CorpusRun<TFormat> : IDisposable
@@ -17,102 +17,196 @@ public sealed class CorpusRun<TFormat> : IDisposable
 {
     private static readonly TFormat Format = new();
 
-    private static readonly Lazy<CorpusSet?> LocatedSet = new(() => CorpusSet.Locate(Format.Name));
+    private static Lazy<CorpusSet?> _located = Locate();
 
-    private readonly Lazy<Dictionary<string, TaskCompletionSource<FixtureResult>>> _results;
-    private readonly CancellationTokenSource _cancel = new();
-    private readonly string? _baselineFile = CorpusTests.Baseline.FileOf(typeof(TFormat).Assembly);
-    private readonly FileStream? _baselineLock;
-    private Task _reading = Task.CompletedTask;
+    private readonly object _gate = new();
+    private readonly CorpusSet? _set;
+    private readonly CancellationTokenSource _cancel;
+    private readonly Dictionary<string, FixtureExecution> _jobs = new(StringComparer.Ordinal);
+    private readonly RunReport? _report;
+    private readonly int _parallel;
+    private Task? _reading;
+    private bool _disposed;
 
     /// <summary>Made by xunit for the class of a format's tests.</summary>
     public CorpusRun()
+        : this(_located.Value, Baseline.Load(Baseline.FileOf(typeof(TFormat).Assembly)), Room.Parallel)
     {
-        _baselineLock = WritesBaseline ? Baseline.LockForWriting(_baselineFile) : null;
-        Baseline = Baseline.Load(_baselineFile);
-        _results = new(Start);
     }
 
-    /// <summary>The set of the format. The tests are skipped where there is none.</summary>
-    internal static CorpusSet Set => LocatedSet.Value ?? throw new InvalidOperationException(CorpusSet.SkipReason(Format.Name));
+    internal CorpusRun(CorpusSet? set, Baseline baseline, int parallel, CancellationToken cancel = default)
+    {
+        if (Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_BASELINE") == "write")
+        {
+            throw new InvalidOperationException("Baseline publication disabled. Use DISCUTILS_CORPUS_REPORT for a proposal.");
+        }
 
-    /// <summary>The names of the fixtures as theory data. Empty when there is no set.</summary>
-    public static IEnumerable<object[]> Fixtures => LocatedSet.Value?.Fixtures.Select(fixture => new object[] { fixture }) ?? [];
+        _set = set;
+        Baseline = baseline;
+        _parallel = parallel;
+        _report = set is null ? null : new(set);
+        _cancel = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+    }
+
+    private static Lazy<CorpusSet?> Locate() => new(() => CorpusSet.Locate(Format.Name));
+
+    internal static CorpusSet Set => _located.Value ?? throw new InvalidOperationException(CorpusSet.SkipReason(Format.Name));
+
+    /// <summary>One row per runnable fixture and an additional failing row for invalid selections, even with theory-only filters.</summary>
+    public static IEnumerable<object[]> Fixtures
+    {
+        get
+        {
+            if (_located.Value is { } set)
+            {
+                foreach (var name in set.Fixtures)
+                {
+                    yield return [name];
+                }
+
+                if (set.Scope.Problems.Count != 0)
+                {
+                    yield return [string.Empty];
+                }
+            }
+        }
+    }
 
     internal Baseline Baseline { get; }
 
-    /// <summary>Whether the known failures are written from this run, and not compared with it.</summary>
-    internal static bool WritesBaseline => Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_BASELINE") == "write";
-
     /// <summary>Waits for what the reader did with a fixture. The first call starts the reading of all.</summary>
-    public Task<FixtureResult> Result(string fixture) => _results.Value[fixture].Task;
-
-    /// <summary>Stops the reading, and writes the report and the known failures.</summary>
-    public void Dispose()
+    public Task<FixtureResult> Result(string fixture)
     {
-        using var locked = _baselineLock;
-        _cancel.Cancel();
-        _reading.Wait();
-        _cancel.Dispose();
-        var results = _results.IsValueCreated
-            ? Set.Fixtures.Select(f => _results.Value[f].Task).Where(t => t.IsCompletedSuccessfully).Select(t => t.Result).ToList()
-            : [];
-        if (results.Count == 0)
+        lock (_gate)
         {
-            return;
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var set = _set ?? throw new InvalidOperationException("No configured corpus.");
+            _reading ??= Start(set);
+            if (fixture.Length == 0)
+            {
+                return Task.FromException<FixtureResult>(new InvalidDataException(string.Join(Environment.NewLine, set.Scope.Problems.Take(20))));
+            }
 
-        // A narrowed run says nothing about the other fixtures; a full one drops those that are gone.
-        var kept = CorpusSet.IsNarrowed ? Baseline.Fixtures : Set.Fixtures;
-        var after = Baseline.With(results, kept.ToHashSet(StringComparer.Ordinal));
-        if (Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_REPORT") is { Length: > 0 } folder)
-        {
-            // Two frameworks can run at the same time.
-            CorpusReport.Write(Path.Combine(folder, Format.Name, $"net{Environment.Version.ToString(2)}"), Format, results, Baseline, after);
-        }
-
-        if (WritesBaseline)
-        {
-            after.Write(_baselineFile!);
+            var job = _jobs[fixture];
+            job.Requested = true;
+            return job.Source.Task;
         }
     }
 
-    private Dictionary<string, TaskCompletionSource<FixtureResult>> Start()
+    /// <summary>Stops outstanding work and publishes the run evidence. No baseline is promoted here.</summary>
+    public void Dispose()
     {
-        var results = Set.Fixtures.ToDictionary(f => f, _ => new TaskCompletionSource<FixtureResult>(TaskCreationOptions.RunContinuationsAsynchronously));
-        var here = Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_INPROCESS") == "1";
-        var waiting = new Queue<string>(Set.Fixtures);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+        }
+
+        try
+        {
+            _cancel.Cancel();
+            _reading?.GetAwaiter().GetResult();
+            if (_report is not null)
+            {
+                _report.Finish(Format, _jobs, Baseline);
+            }
+        }
+        finally
+        {
+            _cancel.Dispose();
+            var located = _located;
+            if (located.IsValueCreated && ReferenceEquals(located.Value, _set))
+            {
+                Interlocked.CompareExchange(ref _located, Locate(), located);
+            }
+        }
+    }
+
+    private async Task Start(CorpusSet set)
+    {
+        var waiting = new Queue<FixtureExecution>();
+        foreach (var name in set.Fixtures)
+        {
+            var job = new FixtureExecution(name);
+            _jobs.Add(name, job);
+            waiting.Enqueue(job);
+        }
 
         async Task ReadOnes()
         {
             while (true)
             {
-                string? fixture;
+                FixtureExecution? job;
                 lock (waiting)
                 {
-                    if (_cancel.IsCancellationRequested || !waiting.TryDequeue(out fixture))
+                    if (_cancel.IsCancellationRequested || !waiting.TryDequeue(out job))
                     {
                         return;
                     }
                 }
 
+                job.State = "running";
                 try
                 {
-                    var loaded = Set.Load(fixture);
+                    var loaded = set.Load(job.Name);
                     using var room = await Room.For(loaded, _cancel.Token).ConfigureAwait(false);
-                    var answer = here
-                        ? FixtureReader.ReadHere(Format, Set, fixture)
-                        : await FixtureReader.Read(Format, Set, fixture, ReaderLimits.Default, _cancel.Token).ConfigureAwait(false);
-                    results[fixture].SetResult(Judge.Of(Format, loaded, answer));
+                    var answer = set.InProcess
+                        ? FixtureReader.ReadHere(Format, set, job.Name)
+                        : await FixtureReader.Read(Format, set, job.Name, ReaderLimits.Default, _cancel.Token).ConfigureAwait(false);
+                    job.Attempts = answer.History;
+                    var result = Judge.Of(Format, loaded, answer);
+                    job.State = "judged";
+                    job.Source.SetResult(result);
                 }
                 catch (Exception e)
                 {
-                    results[fixture].SetException(e);
+                    job.Error = e.ToString();
+                    if (e.Data[nameof(WorkerAttempt)] is IReadOnlyList<WorkerAttempt> history)
+                    {
+                        job.Attempts = history;
+                    }
+
+                    if (e is OperationCanceledException && _cancel.IsCancellationRequested)
+                    {
+                        job.State = "cancelled";
+                        job.Source.SetCanceled(_cancel.Token);
+                    }
+                    else
+                    {
+                        job.State = "faulted";
+                        job.Source.SetException(e);
+                    }
                 }
             }
         }
 
-        _reading = Task.WhenAll(Enumerable.Range(0, here ? 1 : Room.Parallel).Select(_ => Task.Run(ReadOnes)));
-        return results;
+        try
+        {
+            var count = set.InProcess ? 1 : Math.Min(_parallel, waiting.Count);
+            await Task.WhenAll(Enumerable.Range(0, count).Select(_ => Task.Run(ReadOnes))).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var job in waiting)
+            {
+                job.State = "cancelled-before-start";
+                job.Source.SetCanceled(_cancel.Token);
+            }
+        }
     }
+}
+
+internal sealed class FixtureExecution(string name)
+{
+    internal string Name { get; } = name;
+    internal TaskCompletionSource<FixtureResult> Source { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal bool Requested { get; set; }
+    internal string State { get; set; } = "scheduled";
+    internal string? Error { get; set; }
+    internal IReadOnlyList<WorkerAttempt> Attempts { get; set; } = [];
+    internal FixtureResult? Result => Source.Task.IsCompletedSuccessfully ? Source.Task.Result : null;
 }

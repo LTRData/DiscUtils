@@ -59,6 +59,13 @@ public sealed record FixtureResult(Fixture Fixture, bool Opened, string? OpenErr
 {
     internal IReadOnlyList<WorkerAttempt> History { get; init; } = [];
 
+    internal ObservationCoverage Coverage { get; init; } = new();
+
+    internal bool Incomplete => !Coverage.Completed || Events.Any(e => e.Kind is "hang" or "crash" or Judge.Timeout or "memory");
+
+    internal bool CanClear(string id) => !Incomplete && !Coverage.Reasons.ContainsKey(id)
+        && (id != Judge.NoCase || Opened && Coverage.Hidden == 0 && Coverage.Blocked == 0);
+
     private const int DifferencesShown = 10;
 
     /// <summary>Fails when a case is worse, better or other than the list of known failures says.</summary>
@@ -135,12 +142,30 @@ internal static partial class Judge
             && (fixture.Open == ExpectOpen.Refuses || corrected.Count > 1);
         var openError = answer.OpenError ?? (refused ? "it gives no object" : null);
 
-        FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts) { History = answer.History };
+        var coverage = new ObservationCoverage
+        {
+            WorkerOpened = answer.Opened,
+            Completed = answer.IsComplete,
+            Gaps = gaps,
+            Hidden = hidden.Count
+        };
+
+        FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts)
+        {
+            History = answer.History,
+            Coverage = coverage
+        };
 
         // A reader that hangs or dies while it opens the volume has no answer at all. That is never the refusal that is asked for.
         if (answer.Events.FirstOrDefault(e => e.Operation == Observation.Mount) is { } end)
         {
-            return Result(fixture.Cases.Select(c => c.Id).DefaultIfEmpty(NoCase).Select(id => new CaseVerdict(id, VerdictOf([end], []), [end.Kind], null, [])));
+            var ids = fixture.Cases.Select(c => c.Id).DefaultIfEmpty(NoCase);
+            foreach (var id in ids)
+            {
+                coverage.Reasons.Add(id, end.Kind);
+            }
+
+            return Result(ids.Select(id => new CaseVerdict(id, VerdictOf([end], []), [end.Kind], null, [])));
         }
 
         IReadOnlyList<JsonObject> mine = answer.Lines.Count > 0
@@ -161,6 +186,8 @@ internal static partial class Judge
         var unread = refused ? [] : corrected.Skip(1).Select(PathOf)
             .Where(path => !read.Contains(path) && (!answer.IsComplete || Guide.HasAncestor(closed, path)))
             .ToHashSet(StringComparer.Ordinal);
+
+        coverage.Blocked = unread.Count;
 
         // The same path may have several observations. Index only actual errors, and only
         // if a surviving difference needs diagnostics. Keep observation order within a path.
@@ -192,6 +219,11 @@ internal static partial class Judge
             var isOpen = refused && fixture.Open == ExpectOpen.Refuses && known.Result != CaseResult.Refuses
                 || unseen.Contains(known.Id)
                 || (known.WholeVolume ? !answer.IsComplete && unread.Count > 0 : unread.Any(path => known.Paths.Any(p => Guide.Covers(p, path))));
+            if (isOpen || refused || happened.Count != 0 || known.WholeVolume && unread.Count != 0)
+            {
+                coverage.Reasons[known.Id] = Reason(happened, unseen.Contains(known.Id));
+            }
+
             if (verdict == Verdict.Right && isOpen)
             {
                 verdict = Verdict.NotTested;
@@ -208,7 +240,18 @@ internal static partial class Judge
             verdicts.Add(new(NoCase, VerdictOf(othersHappened, others), KindsOf(othersHappened, others), null, others));
         }
 
+        if (othersHappened.Count != 0 || fixture.Cases.Count == 0 && (refused || !answer.IsComplete))
+        {
+            coverage.Reasons[NoCase] = Reason(othersHappened, false);
+        }
+
         return Result(verdicts);
+
+        string Reason(List<ReadEvent> happened, bool invisible) =>
+            happened.Count > 0 ? string.Join(',', happened.Select(e => e.Kind).Distinct().Order(StringComparer.Ordinal))
+            : invisible ? "hidden"
+            : refused ? check.Wrong.Count == 0 ? "allowed-refusal" : "refused"
+            : answer.IsComplete ? "blocked-ancestor" : "unfinished";
     }
 
     /// <summary>
