@@ -1,16 +1,23 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <TargetFrameworks>net11.0;net10.0;netstandard2.1;net48</TargetFrameworks>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <SignAssembly>false</SignAssembly>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <IsPackable>false</IsPackable>
+    <Description>Mount disk images and virtual file systems through Dokan or FUSE.</Description>
   </PropertyGroup>
 
   <ItemGroup>
-	<PackageReference Include="LTRData.DiscUtils" Version="*" />
-	<PackageReference Include="LTRData.DiscUtils.MountDokan" Version="*" />
-	<PackageReference Include="LTRData.DiscUtils.MountFuse" Version="*" />
-	<PackageReference Include="LTRData.FuseDotNet" Version="*" />
-	<PackageReference Include="DokanNet" Version="*" />
+    <InternalsVisibleTo Include="LibraryTests" />
+    <ProjectReference Include="../../Library/DiscUtils/DiscUtils.csproj" />
+    <ProjectReference Include="../../Integrations/DiscUtils.MountDokan/DiscUtils.MountDokan.csproj" />
+    <ProjectReference Include="../../Integrations/DiscUtils.MountFuse/DiscUtils.MountFuse.csproj" />
+    <PackageReference Include="LTRData.FuseDotNet" Version="3.*" />
+    <PackageReference Include="DokanNet" Version="2.3.0.3" />
   </ItemGroup>
 
 </Project>

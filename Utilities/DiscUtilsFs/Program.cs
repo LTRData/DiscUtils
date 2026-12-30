@@ -44,41 +44,8 @@ public static class Program
         {
             DiscUtils.Complete.SetupHelper.SetupComplete();
 
-            var arguments = args
-                .Where(x => x.StartsWith("-", StringComparison.Ordinal))
-                .Select(x =>
-                {
-                    var pos = x.IndexOf('=');
-
-                    if (pos < 0)
-                    {
-                        pos = x.IndexOf(':');
-                    }
-
-                    if (pos < 0)
-                    {
-                        return new KeyValuePair<string, string?>(x, null);
-                    }
-                    else
-                    {
-                        return new KeyValuePair<string, string?>(x.Remove(pos), x.Substring(pos + 1));
-                    }
-                })
-                .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
-
-            var fuse_args = args.Where(arg =>
-                !arg.StartsWith(VhdKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(WimKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(TmpKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(DiscardKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(FsKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(PartKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(IndexKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(NoExecKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(MetaFilesKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(NetRedirKey, StringComparison.Ordinal) &&
-                !arg.StartsWith(WritableKey, StringComparison.Ordinal))
-                .Prepend(typeof(Program).Assembly.GetName().Name ?? "DiscUtilsFs");
+            var arguments = ParseArguments(args);
+            var fuse_args = GetFuseArguments(args);
 
             if (arguments.ContainsKey(VersionKey))
             {
@@ -346,22 +313,7 @@ mountdir    Directory where to mount the file system.
 
                 logger?.Debug($"Now calling Fuse to mount the file system.");
 
-                try
-                {
-                    fuse_discutils.Mount(fuse_args, logger);
-
-                    Console.WriteLine("Dismounted.");
-
-                    logger?.Debug("Dismounted.");
-                }
-                catch (PosixException ex)
-                {
-                    Console.ForegroundColor = ConsoleColor.Red;
-                    Console.Error.WriteLine($@"Error: {ex.JoinMessages()}");
-                    Console.ResetColor();
-
-                    return (int)ex.NativeErrorCode;
-                }
+                return RunFuseMount(() => fuse_discutils.Mount(fuse_args, logger), logger);
             }
             else
             {
@@ -382,6 +334,63 @@ mountdir    Directory where to mount the file system.
         }
     }
 
+    internal static Dictionary<string, string?> ParseArguments(IEnumerable<string> args)
+        => args
+            .Where(x => x.StartsWith("-", StringComparison.Ordinal))
+            .Select(x =>
+            {
+                var pos = x.IndexOf('=');
+
+                if (pos < 0)
+                {
+                    pos = x.IndexOf(':');
+                }
+
+                if (pos < 0)
+                {
+                    return new KeyValuePair<string, string?>(x, null);
+                }
+                else
+                {
+                    return new KeyValuePair<string, string?>(x.Remove(pos), x.Substring(pos + 1));
+                }
+            })
+            .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+
+    internal static IEnumerable<string> GetFuseArguments(IEnumerable<string> args)
+        => args.Where(arg =>
+            !arg.StartsWith(VhdKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(WimKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(TmpKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(DiscardKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(FsKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(PartKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(IndexKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(NoExecKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(MetaFilesKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(NetRedirKey, StringComparison.Ordinal) &&
+            !arg.StartsWith(WritableKey, StringComparison.Ordinal))
+            .Prepend(typeof(Program).Assembly.GetName().Name ?? "DiscUtilsFs");
+
+    // Report the libfuse main result verbatim, including unknown future result values.
+    internal static int RunFuseMount(Action mount, ConsoleLogger? logger)
+    {
+        try
+        {
+            mount();
+            Console.WriteLine("Dismounted.");
+            logger?.Debug("Dismounted.");
+            return 0;
+        }
+        catch (FuseMountException ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.Error.WriteLine($"Error: {ex.Message}");
+            Console.ResetColor();
+            return (int)ex.Result;
+        }
+    }
+
     private class MemoryBasedVirtualFileSystem(VirtualFileSystemOptions options) : VirtualFileSystem(options)
     {
 #if NETCOREAPP
@@ -391,7 +400,7 @@ mountdir    Directory where to mount the file system.
 #endif
     }
 
-    private static MemoryBasedVirtualFileSystem InitializeDiscardFs()
+    internal static DiscFileSystem InitializeDiscardFs()
     {
         var vfs = new MemoryBasedVirtualFileSystem(new VirtualFileSystemOptions
         {
@@ -413,7 +422,7 @@ mountdir    Directory where to mount the file system.
         return vfs;
     }
 
-    private static MemoryBasedVirtualFileSystem InitializeTmpFs()
+    internal static DiscFileSystem InitializeTmpFs()
     {
         var vfs = new MemoryBasedVirtualFileSystem(new VirtualFileSystemOptions
         {
@@ -451,6 +460,11 @@ mountdir    Directory where to mount the file system.
             ? OpenDevice(fsPath, access)
             : File.Open(fsPath, FileMode.Open, access, FileShare.Read);
 
+        return DetectFileSystem(fsPath, part_content);
+    }
+
+    internal static IFileSystem? DetectFileSystem(string fsPath, Stream part_content)
+    {
         if (Path.GetExtension(fsPath).Equals(".iso", StringComparison.OrdinalIgnoreCase))
         {
             if (DiscUtils.Udf.UdfReader.Detect(part_content))
@@ -482,11 +496,21 @@ mountdir    Directory where to mount the file system.
 
         Console.WriteLine($"Opened image '{wimPath}', type WIM");
 
-        var fs = disk.GetImage(partNo - 1);
+        var fs = SelectWimFileSystem(disk, partNo);
 
         Console.WriteLine($"Opened index {partNo}");
 
         return fs;
+    }
+
+    internal static WimFileSystem SelectWimFileSystem(WimFile disk, int index)
+    {
+        if (index <= 0 || index > disk.ImageCount)
+        {
+            throw new ArgumentException($"No such image: {index}", nameof(index));
+        }
+
+        return disk.GetImage(index - 1);
     }
 
     private static DiscFileSystem? InitializeFromVhd(string vhdPath, string partNoStr, FileAccess access)
@@ -508,11 +532,16 @@ mountdir    Directory where to mount the file system.
 
         Console.WriteLine($"Opened image '{vhdPath}', type {disk.DiskTypeInfo.Name}");
 
+        return SelectDiskFileSystem(disk, partNo);
+    }
+
+    internal static DiscFileSystem? SelectDiskFileSystem(VirtualDisk disk, int partNo)
+    {
         var volmgr = new VolumeManager(disk);
 
         var volumes = volmgr.GetLogicalVolumes();
 
-        if (partNo > 0 && (volumes is null || partNo > volumes.Length))
+        if (partNo < 0 || (partNo > 0 && (volumes is null || partNo > volumes.Length)))
         {
             throw new DriveNotFoundException($"Volume {partNo} not found");
         }
