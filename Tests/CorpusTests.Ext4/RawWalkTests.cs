@@ -394,7 +394,7 @@ public sealed class RawWalkTests
         using var output = new StringWriter();
         var format = new Ext4Format();
         var into = new Observation(format, fixture, skip, output);
-        format.Walk(fs, into);
+        format.Walk(fs, fixture, into);
         into.WriteCurrent();
         return [.. output.ToString().Split('\n').Where(line => line.StartsWith('{')).Skip(1).Select(line => JsonNode.Parse(line)!.AsObject())];
     }

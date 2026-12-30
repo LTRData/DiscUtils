@@ -151,6 +151,11 @@ internal static partial class Judge
 
         FixtureResult Result(IEnumerable<CaseVerdict> verdicts) => new(fixture, !refused, openError, [.. verdicts], answer.Events, answer.Attempts);
 
+        if (!format.CanAsk(fixture) && !answer.Events.Any(e => e.Kind is "hang" or "crash" or "memory"))
+        {
+            return Result(fixture.Cases.Select(c => new CaseVerdict(c.Id, Verdict.NotTested, [], null, [])));
+        }
+
         // A reader that hangs or dies while it opens the volume has no answer at all. That is never the refusal that is asked for.
         if (answer.Events.FirstOrDefault(e => e.Operation == Observation.Mount) is { } end)
         {
@@ -158,11 +163,12 @@ internal static partial class Judge
         }
 
         IReadOnlyList<JsonObject> mine = answer.Lines.Count > 0
-            ? [answer.Lines[0], .. answer.Lines.Skip(1).Where(line => !hidden.Contains(PathOf(line)))]
+            ? [answer.Lines[0].DeepClone().AsObject(), .. answer.Lines.Skip(1).Where(line => !hidden.Contains(PathOf(line)))]
             : [new() { ["volume"] = new JsonObject() }];
+        LeaveOut(gaps, mine[0]["volume"]!.AsObject(), Observation.VolumePath);
         foreach (var line in mine.Skip(1))
         {
-            LeaveOut(gaps, line);
+            LeaveOut(gaps, line, PathOf(line));
         }
 
         var check = Guide.Check(expect, listing, refused ? null : mine);
@@ -213,12 +219,18 @@ internal static partial class Judge
         {
             var own = differences.Where(w => w.Cases.Contains(known.Id)).ToList();
             var happened = events.Where(e => e.Owners.Contains(known.Id)).Select(e => e.Event).ToList();
+            var aside = format.Beside(fixture, known, refused ? null : answer.Lines.Count > 0 ? answer.Lines[0]["volume"]!.AsObject() : []);
+            if (aside is { Field: { } field })
+            {
+                own.Add(new([known.Id], Observation.VolumePath, field, aside.What));
+            }
+
             var verdict = VerdictOf(happened, own);
             var refusal = refused && fixture.Open == ExpectOpen.Refuses && known.Result != CaseResult.Refuses;
             var hiddenOnly = unseen.Contains(known.Id);
             var affected = (diagnostics is not null || !refusal && !hiddenOnly) &&
                 (known.WholeVolume ? unread.Count > 0 : unread.Any(path => known.Paths.Any(p => Guide.Covers(p, path))));
-            var isOpen = refusal || hiddenOnly || affected && (!known.WholeVolume || !answer.IsComplete);
+            var isOpen = aside is { Field: null } || refusal || hiddenOnly || affected && (!known.WholeVolume || !answer.IsComplete);
             if (diagnostics is not null)
             {
                 var blocked = affected && (answer.IsComplete || diagnostics.BlockedPaths > 0 && (known.WholeVolume ||
@@ -231,7 +243,7 @@ internal static partial class Judge
                 verdict = Verdict.NotTested;
             }
 
-            var held = !known.HasLenient || verdict == Verdict.NotTested ? null : check.Lenient.Contains(known.Id) ? "lenient" : "strict";
+            var held = !known.HasLenient || known.IsBootFault || verdict == Verdict.NotTested ? null : check.Lenient.Contains(known.Id) ? "lenient" : "strict";
             verdicts.Add(new(known.Id, verdict, KindsOf(happened, own), held, own));
         }
 
@@ -266,7 +278,10 @@ internal static partial class Judge
             return can;
         }
 
-        var lines = listing.Skip(1).Where(CanSee).ToList();
+        // What an object is can be known only from the corrections, where Linux does not say it.
+        var corrections = changes.Where(c => c.List == expect["right"] && c.Change["field"] is not null && !c.Change.ContainsKey("nth"))
+            .ToLookup(c => PathOf(c.Change), c => c.Change);
+        var lines = listing.Skip(1).Where(line => CanSee(Corrected(line, corrections[PathOf(line)]))).ToList();
         foreach (var (list, change) in changes)
         {
             if (change["line"] is JsonObject line)
@@ -309,15 +324,26 @@ internal static partial class Judge
         return (expect, [listing[0], .. lines], hidden, unseen);
     }
 
+    private static JsonObject Corrected(JsonObject line, IEnumerable<JsonObject> corrections)
+    {
+        foreach (var correction in corrections)
+        {
+            line = line.DeepClone().AsObject();
+            line[Guide.Str(correction["field"])] = correction["value"]?.DeepClone();
+        }
+
+        return line;
+    }
+
     private static IEnumerable<(JsonArray List, JsonObject Change)> ChangesOf(JsonObject expect) =>
         expect["cases"]!.AsArray().Select(entry => entry!["lenient"]).Prepend(expect["right"])
             .OfType<JsonArray>()
             .SelectMany(list => list.Select(change => (list, change!.AsObject())));
 
     /// <summary>Takes the fields of the gaps from a line of the reader.</summary>
-    private static void LeaveOut(IReadOnlyList<Gap> gaps, JsonObject line)
+    private static void LeaveOut(IReadOnlyList<Gap> gaps, JsonObject line, string path)
     {
-        foreach (var gap in gaps.Where(gap => gap.Precision is null))
+        foreach (var gap in gaps.Where(gap => gap.Precision is null && (gap.Path is null || gap.Path == path)))
         {
             line.Remove(gap.Field);
         }

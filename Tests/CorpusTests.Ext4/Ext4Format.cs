@@ -24,7 +24,7 @@ public sealed class Ext4Format : FileSystemFormat<ExtFileSystem>
         internal int Next { get; set; }
     }
 
-    internal override void Walk(ExtFileSystem fs, Observation into)
+    internal override void Walk(ExtFileSystem fs, Fixture fixture, Observation into)
     {
         var stack = new Stack<DirectoryFrame>();
         var ancestors = new HashSet<long>();

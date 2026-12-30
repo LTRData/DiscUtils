@@ -45,7 +45,9 @@ public enum CaseResult
 /// <param name="Paths">The objects it is about. A folder stands for all below it.</param>
 /// <param name="Mistake">What a wrong reader does. It is printed, and no test depends on it.</param>
 /// <param name="Proven">Whether a reader with that mistake was run and caught when the fixture was made.</param>
-public sealed record ExpectCase(string Id, CaseResult Result, bool HasLenient, bool WholeVolume, IReadOnlyList<string> Paths, string? Mistake, bool Proven)
+/// <param name="IsBootFault">Whether the fault is in the boot catalog of a disc, so that no object of the listing shows it.</param>
+public sealed record ExpectCase(
+    string Id, CaseResult Result, bool HasLenient, bool WholeVolume, IReadOnlyList<string> Paths, string? Mistake, bool Proven, bool IsBootFault)
 {
     /// <summary>The result in the word of the block.</summary>
     public string ResultText => Result switch
@@ -68,6 +70,7 @@ public sealed class Fixture
         Images = [.. manifest["images"]!.AsArray().Select(image => new FixtureImage((string)image!["file"]!, (string)image["role"]!))];
         _view = manifest["views"]![0]!.AsObject();
         Mount = [.. (_view["mount"] as JsonArray ?? []).Select(option => (string)option!)];
+        SectorSize = (int?)manifest["sector_size"] ?? 512;
         Expect = manifest["expect"]!.AsObject();
         Open = OpenOf((string)Expect["open"]!);
         if (Expect["linux"] is { } linux)
@@ -90,13 +93,16 @@ public sealed class Fixture
     /// <summary>The options that Linux was given to mount the volume.</summary>
     public IReadOnlyList<string> Mount { get; }
 
+    /// <summary>The bytes in a sector of the disk. A container can say another size than the disk is made for.</summary>
+    public int SectorSize { get; }
+
     /// <summary>The block as it stands in the manifest.</summary>
     public JsonObject Expect { get; }
 
     /// <summary>Whether the volume has to open.</summary>
     public ExpectOpen Open { get; }
 
-    /// <summary>The cases of the block. A few fixtures have none.</summary>
+    /// <summary>The cases of the block. It can be empty.</summary>
     public IReadOnlyList<ExpectCase> Cases { get; }
 
     /// <summary>The text about the fixture for people.</summary>
@@ -131,7 +137,14 @@ public sealed class Fixture
     internal long ListingBytes => (long?)_view["bytes"] ?? 0;
 
     /// <summary>What Linux shows of the volume: the volume's line, then one for each object.</summary>
-    public IEnumerable<JsonObject> Listing()
+    public IEnumerable<JsonObject> Listing() => Lines().Where(line => !IsBootLine(line));
+
+    /// <summary>The entries of a disc's boot catalog. They are in the listing, and are no objects of it.</summary>
+    public IEnumerable<JsonObject> BootEntries() => Lines().Where(IsBootLine);
+
+    internal static bool IsBootLine(JsonObject line) => line.ContainsKey("boot");
+
+    private IEnumerable<JsonObject> Lines()
     {
         using var reader = new StreamReader(Set.OpenFile(ListingFile));
         while (reader.ReadLine() is { } line)
@@ -168,5 +181,6 @@ public sealed class Fixture
         entry.ContainsKey("volume"),
         [.. (entry["paths"] as JsonArray ?? []).Select(Guide.Str)],
         (string?)entry["mistake"],
-        (bool?)entry["proven"] ?? false);
+        (bool?)entry["proven"] ?? false,
+        entry.ContainsKey("boot"));
 }
