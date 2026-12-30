@@ -50,13 +50,26 @@ public sealed class CorpusSet
     /// <summary>The variable that names the folder of a format's set.</summary>
     internal static string Variable(string format) => "DISCUTILS_CORPUS_" + format.ToUpperInvariant();
 
-    /// <summary>The set of a format ("squashfs"), or null when none is configured (its tests are then skipped).</summary>
-    public static CorpusSet? Locate(string format) => Folder(format) is { } folder
-        ? new(format, folder, Setting(Variable(format) + "_IMAGES"), Only())
-        : null;
+    /// <summary>The set of a format, or null when none is configured and the format is optional.</summary>
+    /// <exception cref="InvalidOperationException">A required dataset has no configured folder.</exception>
+    public static CorpusSet? Locate(string format)
+    {
+        var folder = Folder(format);
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            if (IsRequired(format))
+            {
+                throw new InvalidOperationException($"Required {format} dataset is not configured. Set {Variable(format)} or DISCUTILS_DATASET.");
+            }
+
+            return null;
+        }
+
+        return new(format, folder, Setting(Variable(format) + "_IMAGES"), Only(format));
+    }
 
     /// <summary>Why the tests of a format are skipped, or null when it has a set.</summary>
-    public static string? SkipReason(string format) => Folder(format) is null
+    public static string? SkipReason(string format) => !IsRequired(format) && Folder(format) is null
         ? $"No {format} fixtures: set {Variable(format)}, DISCUTILS_CORPUS or {DatasetVariable} (see \"Corpus sets\" in BUILD.md)."
         : null;
 
@@ -76,7 +89,7 @@ public sealed class CorpusSet
     private static string? Folder(string format)
     {
         // A folder that is named for the format is taken as it is, so that a mistake in it fails instead of skipping.
-        if (Setting(Variable(format)) is { } folder)
+        if (Environment.GetEnvironmentVariable(Variable(format)) is { } folder)
         {
             return folder;
         }
@@ -94,8 +107,21 @@ public sealed class CorpusSet
 
     private static string? Setting(string variable) => Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value ? value : null;
 
-    private static string[] Only() =>
-        (Setting("DISCUTILS_CORPUS_ONLY") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    internal static bool IsRequired(string format)
+    {
+        var prefix = Variable(format);
+        return Setting(prefix + "_REQUIRED") == "1"
+            || Environment.GetEnvironmentVariable(prefix) is not null
+            || Environment.GetEnvironmentVariable(prefix + "_IMAGES") is not null
+            || Environment.GetEnvironmentVariable(prefix + "_ONLY") is not null;
+    }
+
+    private static string[] Only(string? format = null)
+    {
+        var selection = (format is null ? null : Environment.GetEnvironmentVariable(Variable(format) + "_ONLY"))
+            ?? Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_ONLY");
+        return selection?.Split(';', StringSplitOptions.TrimEntries) ?? [];
+    }
 
     private string? Find(string file) =>
         new[] { ManifestFolder, ImagesFolder }
@@ -104,13 +130,27 @@ public sealed class CorpusSet
 
     private (List<string> Fixtures, List<(string Fixture, string File)> Missing) FindFixtures(IReadOnlyCollection<string> only)
     {
+        var requested = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var name in only)
+        {
+            if (string.IsNullOrWhiteSpace(name) || !requested.Add(name))
+            {
+                throw new InvalidDataException($"Blank or duplicate fixture selection '{name}'.");
+            }
+        }
+
         var names = Directory.EnumerateFiles(ManifestFolder, "*" + ManifestSuffix)
             .Select(path => Path.GetFileName(path)[..^ManifestSuffix.Length])
-            .Where(name => only.Count == 0 || only.Contains(name))
-            .Order(StringComparer.Ordinal);
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        var unknown = requested.Except(names, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        if (unknown.Count != 0)
+        {
+            throw new InvalidDataException($"Requested fixtures not found: {string.Join(", ", unknown)}.");
+        }
         var fixtures = new List<string>();
         var missing = new List<(string, string)>();
-        foreach (var name in names)
+        foreach (var name in names.Where(name => requested.Count == 0 || requested.Contains(name)))
         {
             var fixture = Load(name);
             var absent = fixture.Images.Select(image => image.File).Prepend(fixture.ListingFile).Where(file => Find(file) is null).ToList();

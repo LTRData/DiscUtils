@@ -84,6 +84,64 @@ public sealed class CorpusSetTests : IDisposable
         Assert.Equal(["a", "c"], _made.Set(only: ["c", "a"]).Fixtures);
     }
 
+    [Theory]
+    [InlineData("_REQUIRED", "1")]
+    [InlineData("_ONLY", "a")]
+    [InlineData("_IMAGES", "missing-images")]
+    public void RequiredFormatWithoutDatasetDoesNotSkip(string suffix, string value)
+    {
+        const string format = "qualification-unconfigured";
+        var variable = CorpusSet.Variable(format) + suffix;
+        var previous = Environment.GetEnvironmentVariable(variable);
+        Environment.SetEnvironmentVariable(variable, value);
+        try
+        {
+            Assert.Null(CorpusSet.SkipReason(format));
+            var error = Assert.Throws<InvalidOperationException>(() => CorpusSet.Locate(format));
+            Assert.Contains(format, error.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+        }
+    }
+
+    [Fact]
+    public void FormatSelectionUsesOnlyRequestedFixtures()
+    {
+        const string format = "qualification-selection";
+        _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume]);
+        _made.Add("b", "{'open':'ok','cases':[]}", [TemporarySet.Volume]);
+        var variable = CorpusSet.Variable(format);
+        var previous = Environment.GetEnvironmentVariable(variable);
+        var previousOnly = Environment.GetEnvironmentVariable(variable + "_ONLY");
+        Environment.SetEnvironmentVariable(variable, _made.Folder);
+        Environment.SetEnvironmentVariable(variable + "_ONLY", "b");
+        try
+        {
+            var set = Assert.IsType<CorpusSet>(CorpusSet.Locate(format));
+            Assert.Equal(["b"], set.Fixtures);
+            Assert.Equal(["b"], set.Selection);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, previous);
+            Environment.SetEnvironmentVariable(variable + "_ONLY", previousOnly);
+        }
+    }
+
+    [Theory]
+    [InlineData("a;missing")]
+    [InlineData("a;a")]
+    [InlineData("a;")]
+    [InlineData("")]
+    public void InvalidSelectionsMustNotSilentlyRunASubset(string selection)
+    {
+        _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume]);
+        var set = _made.Set(only: selection.Split(';'));
+        Assert.Throws<InvalidDataException>(() => set.Fixtures);
+    }
+
     [Fact]
     public void AFatManifest()
     {

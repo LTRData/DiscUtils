@@ -94,18 +94,20 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS` | A folder with a subfolder for each format. It goes before `DISCUTILS_DATASET`. |
 | `DISCUTILS_CORPUS_<FORMAT>` | The folder with one format's manifests, for example `DISCUTILS_CORPUS_EXT4`. It goes before both. |
 | `DISCUTILS_CORPUS_<FORMAT>_IMAGES` | The folder with the listings and images, when they are not beside the manifests. |
-| `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. |
+| `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. Unknown, duplicate or blank selections are errors. |
+| `DISCUTILS_CORPUS_<FORMAT>_ONLY` | Select fixtures for one format, overriding the global selection. A format with this setting must have a dataset. |
+| `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | `1`: fail when this format is absent instead of skipping and disallow writing the known-failure baseline. Use for qualification. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
 | `DISCUTILS_CORPUS_DIAGNOSTICS` | Set to `1` with `DISCUTILS_CORPUS_REPORT` for the optional [diagnostic report](#corpus-diagnostics). |
 | `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
-| `DISCUTILS_CORPUS_BASELINE` | `write`: write `known-failures.tsv` from this run instead of comparing with it. |
+| `DISCUTILS_CORPUS_BASELINE` | `write`: write `known-failures.tsv` from this run instead of comparing with it. Not permitted for required qualification runs. |
 | `DISCUTILS_CORPUS_INPROCESS` | `1`: read in the test process, for a debugger. A hang or crash then ends the run. |
 
 ```sh
 dotnet test Tests/CorpusTests.SquashFs/CorpusTests.SquashFs.csproj -c Release -f net10.0
 ```
 
-A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With `DISCUTILS_CORPUS_ONLY` only the lines of those fixtures change.
+A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With a fixture selection only the lines of those fixtures change. For qualification, set the format's required flag (e.g. `DISCUTILS_CORPUS_EXT4_REQUIRED=1`), leave `DISCUTILS_CORPUS_BASELINE` unset, verify the pinned fixture inventory, and give each run a distinct report directory. A missing dataset then fails instead of producing skipped tests.
 
 ### Corpus diagnostics
 

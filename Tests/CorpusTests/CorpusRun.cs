@@ -30,6 +30,11 @@ public sealed class CorpusRun<TFormat> : IDisposable
     /// <summary>Made by xunit for the class of a format's tests.</summary>
     public CorpusRun()
     {
+        if (WritesBaseline && Environment.GetEnvironmentVariable(CorpusSet.Variable(Format.Name) + "_REQUIRED") == "1")
+        {
+            throw new InvalidOperationException("Required corpus qualification cannot write the known-failure baseline.");
+        }
+
         _baselineLock = WritesBaseline ? Baseline.LockForWriting(_baselineFile) : null;
         Baseline = Baseline.Load(_baselineFile);
         _results = new(Start);
@@ -102,7 +107,7 @@ public sealed class CorpusRun<TFormat> : IDisposable
         }
 
         // A narrowed run says nothing about the other fixtures; a full one drops those that are gone.
-        var kept = CorpusSet.IsNarrowed ? Baseline.Fixtures : Set.Fixtures;
+        var kept = Set.Selection.Count != 0 ? Baseline.Fixtures : Set.Fixtures;
         var after = Baseline.With(results, kept.ToHashSet(StringComparer.Ordinal));
         var folder = ReportFolder;
         if (folder is not null)
