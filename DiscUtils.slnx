@@ -71,6 +71,7 @@
     <Project Path="Tests/ExFat.Generator/ExFat.Generator.csproj" />
     <Project Path="Tests/GeneratedRegistrationPlugin/GeneratedRegistrationPlugin.csproj" />
     <Project Path="Tests/LibraryTests/LibraryTests.csproj" />
+    <Project Path="Tests/MountFuseTests/MountFuseTests.csproj" />
     <Project Path="Tests/NativeAotSmoke/NativeAotSmoke.csproj" />
     <Project Path="Tests/RegistrationPlugin/RegistrationPlugin.csproj" />
     <Project Path="Tests/RegistrationTests/RegistrationTests.csproj" />

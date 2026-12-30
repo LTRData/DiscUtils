@@ -182,6 +182,9 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
     public string Name => _primaryRecord.Name;
 
+    // A residency change can replace the record while preserving this attribute.
+    internal bool IsDeleted { get; set; }
+
     public AttributeRecord PrimaryRecord => _primaryRecord;
 
     public Buffer RawBuffer

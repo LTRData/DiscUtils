@@ -43,26 +43,35 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 
     private NtfsMountState State => _file?.State;
 
-    public override bool CanRead => State?.IsFaulted != true;
+    public override bool CanRead => State?.IsUnavailable != true && !_attribute.IsDeleted;
 
-    public override bool CanWrite => !State.IsFaulted && _file.Context.RawStream.CanWrite;
+    public override bool CanWrite => CanRead && _file.Context.RawStream.CanWrite;
+
+    private void CheckAvailable()
+    {
+        State?.ThrowIfFaulted();
+        if (_attribute.IsDeleted)
+        {
+            throw new IOException("The open NTFS attribute has been removed.");
+        }
+    }
 
     public override long Capacity
     {
         get
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             return _attribute.PrimaryRecord.DataLength;
         }
     }
 
-    public override void Flush() => State?.ThrowIfFaulted();
+    public override void Flush() => CheckAvailable();
 
-    void IFlushGuard.ValidateFlush() => State?.ThrowIfFaulted();
+    void IFlushGuard.ValidateFlush() => CheckAvailable();
 
     public long MapPosition(long pos)
     {
-        State?.ThrowIfFaulted();
+        CheckAvailable();
         if (_attribute.IsNonResident)
         {
             return ((IMappedBuffer)_attribute.RawBuffer).MapPosition(pos);
@@ -80,7 +89,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         var record = _attribute.PrimaryRecord;
 
-        State?.ThrowIfFaulted();
+        CheckAvailable();
 
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
@@ -120,7 +129,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         var record = _attribute.PrimaryRecord;
 
-        State?.ThrowIfFaulted();
+        CheckAvailable();
 
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -160,7 +169,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         var record = _attribute.PrimaryRecord;
 
-        State?.ThrowIfFaulted();
+        CheckAvailable();
 
         if (pos >= record.DataLength)
         {
@@ -198,7 +207,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to change length of file not opened for write");
         }
 
@@ -217,7 +226,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -242,7 +251,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -267,7 +276,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -290,7 +299,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
 
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to write to file not opened for write");
         }
 
@@ -316,7 +325,7 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         if (!CanWrite)
         {
-            State?.ThrowIfFaulted();
+            CheckAvailable();
             throw new IOException("Attempt to write to file not opened for write");
         }
         if (count < 0)
@@ -341,6 +350,6 @@ internal sealed class NtfsAttributeBuffer : Buffer, IMappedBuffer, IFlushGuard
     {
         var extents = StreamExtent.Intersect(_attribute.RawBuffer.GetExtentsInRange(start, count),
             new StreamExtent(0, Capacity));
-        return State?.GuardEnumeration(extents) ?? extents;
+        return State?.GuardEnumeration(extents, CheckAvailable) ?? extents;
     }
 }

@@ -75,20 +75,36 @@ internal static class Wof
             return null;
         }
 
+        var materialize = access.HasFlag(FileAccess.Write);
+        if (materialize)
+        {
+            // Materialization removes the payload. Check before opening the
+            // decompressor or changing the unnamed data stream.
+            file.State.CheckCanRemoveAttribute(file.MftReference, compressedStream.Attribute);
+        }
+
         var metadata = new WofExternalInfo(reparsePoint.Content);
+        // A logical reader needs the payload until its decoder is closed.
+        // The temporary reader used by materialization owns no lease.
+        var payload = materialize
+            ? compressedStream.Open(FileAccess.Read)
+            : File.FileStream.OpenPublic(file, compressedStream.Attribute, FileAccess.Read);
+        var decompressed = WofStream.Open(payload, attr.Length, metadata.compressionFormat);
+        AligningStream aligningStream;
+        try
+        {
+            aligningStream = new AligningStream(decompressed, Ownership.Dispose, decompressed.ChunkSize);
+        }
+        catch
+        {
+            decompressed.Dispose();
+            throw;
+        }
 
-        var decompressed = WofStream.Open(compressedStream.Open(FileAccess.Read), attr.Length, metadata.compressionFormat);
-        var aligningStream = new AligningStream(decompressed, Ownership.Dispose, decompressed.ChunkSize);
-
-        // If opened for reading only, return this stream in place of primary stream to get seamless
-        // decompressing behavior
-
-        if (!access.HasFlag(FileAccess.Write))
+        if (!materialize)
         {
             return aligningStream;
         }
-
-        // If opened for writing, we decompress all into primary stream and remove the compressed data stream
 
         SparseStream stream = null;
         try

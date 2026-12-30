@@ -39,42 +39,60 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
     private readonly File _file;
 
     private bool _isDirty;
+    private IDisposable _lease;
+    private NtfsAttribute _attribute;
 
     public static SparseStream Open(File file, DirectoryEntry entry, NtfsAttribute attribute,
-                                    FileAccess access, bool truncate)
+                                    FileAccess access, bool truncate, bool append = false)
     {
-        var baseStream = new File.FileStream(file, attribute, access);
         if (file.Context.ReadOnly)
         {
-            return baseStream;
+            return File.FileStream.OpenPublic(file, attribute, access, append);
         }
 
-        var stream = new NtfsFileStream(entry, file, baseStream);
-        if (truncate)
+        var lease = file.State.Acquire(file.MftReference, attribute);
+        File.FileStream baseStream = null;
+        try
         {
-            try
+            baseStream = new File.FileStream(file, attribute, access);
+            var stream = new NtfsFileStream(entry, file, baseStream) { _lease = lease, _attribute = attribute };
+            if (truncate && baseStream.Length != 0)
             {
-                if (baseStream.Length != 0)
+                baseStream.TruncateOnOpen();
+                stream._isDirty = true;
+                if (access == FileAccess.Read && baseStream.HasAttributeCursor)
                 {
-                    baseStream.TruncateOnOpen();
-                    stream._isDirty = true;
-                    if (access == FileAccess.Read && baseStream.HasAttributeCursor)
-                    {
-                        // Publish the built-in initialization before returning the read handle.
-                        stream.UpdateMetadata();
-                    }
+                    // Publish the built-in initialization before returning the read handle.
+                    stream.UpdateMetadata();
                 }
             }
-            catch
-            {
-                // The caller never received this handle. Release the selected stream
-                // without publishing an access or modification for a failed open.
-                baseStream.Dispose();
-                throw;
-            }
-        }
 
-        return stream;
+            if (append)
+            {
+                stream.Position = stream.Length;
+            }
+
+            return stream;
+        }
+        catch (Exception failure)
+        {
+            // The caller never received this handle. Release the selected stream
+            // without publishing an access or modification for a failed open.
+            try
+            {
+                baseStream?.Dispose();
+            }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException(failure, cleanup);
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+
+            throw;
+        }
     }
 
     internal NtfsFileStream(DirectoryEntry entry, File file, SparseStream baseStream)
@@ -87,21 +105,8 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
     public static SparseStream Open(File file, DirectoryEntry entry, AttributeType attrType, ushort attrId,
                           FileAccess access)
     {
-        var baseStream = file.OpenStream(attrId, attrType, access);
-
-        if (baseStream is null)
-        {
-            return null;
-        }
-
-        if (file.Context.ReadOnly)
-        {
-            return baseStream;
-        }
-        else
-        {
-            return new NtfsFileStream(entry, file, baseStream);
-        }
+        var attribute = file.GetAttribute(attrId, attrType);
+        return attribute is null ? null : Open(file, entry, attribute, access, truncate: false);
     }
 
     public override long? GetPositionInBaseStream(Stream baseStream, long virtualPosition)
@@ -115,18 +120,20 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
         return BaseStream.GetPositionInBaseStream(baseStream, virtualPosition);
     }
 
-    public override bool CanRead => !_file.State.IsFaulted && BaseStream is { CanRead: true };
+    private bool IsUsable => !_file.State.IsUnavailable && _attribute?.IsDeleted != true;
 
-    public override bool CanSeek => !_file.State.IsFaulted && BaseStream is { CanSeek: true };
+    public override bool CanRead => IsUsable && BaseStream is { CanRead: true };
 
-    public override bool CanWrite => !_file.State.IsFaulted && BaseStream is { CanWrite: true };
+    public override bool CanSeek => IsUsable && BaseStream is { CanSeek: true };
+
+    public override bool CanWrite => IsUsable && BaseStream is { CanWrite: true };
 
     public override IEnumerable<StreamExtent> Extents
     {
         get
         {
             AssertOpen();
-            return _file.State.GuardEnumeration(BaseStream.Extents);
+            return _file.State.GuardEnumeration(BaseStream.Extents, AssertOpen);
         }
     }
 
@@ -162,42 +169,38 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 
     protected override void Dispose(bool disposing)
     {
-        if (BaseStream == null)
+        if (!disposing || BaseStream is not { } stream)
         {
+            return;
+        }
+
+        // Retire the public handle before invoking any callback or metadata I/O.
+        BaseStream = null;
+        try
+        {
+            if (!IsUsable)
+            {
+                var release = new NtfsResourceRelease(_file.State);
+                release.Close(stream);
+                release.ThrowIfFailed();
+            }
+            else
+            {
+                using (NtfsTransaction.Begin(_file.Context))
+                {
+                    stream.Dispose();
+                    if (IsUsable)
+                    {
+                        UpdateMetadata();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _lease?.Dispose();
+            _lease = null;
             base.Dispose(disposing);
-            return;
-        }
-
-        if (disposing && _file.State.IsFaulted)
-        {
-            var stream = BaseStream;
-            BaseStream = null;
-            try
-            {
-                stream.Dispose();
-            }
-            catch (IOException error) when (_file.State.IsFaultRejection(error))
-            {
-                // A wrapped stream attempted ordinary publication while closing.
-            }
-            finally
-            {
-                base.Dispose(disposing);
-            }
-            return;
-        }
-
-        if (disposing)
-        {
-            using (NtfsTransaction.Begin(_file.Context))
-            {
-                base.Dispose(disposing);
-                BaseStream.Dispose();
-
-                UpdateMetadata();
-
-                BaseStream = null;
-            }
         }
     }
 
@@ -239,7 +242,7 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        if (_file.State.IsFaulted)
+        if (!IsUsable)
             AssertOpen();
         return base.ReadAsync(buffer, offset, count, cancellationToken);
     }
@@ -348,7 +351,7 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 #if NETSTANDARD2_1_OR_GREATER || NETCOREAPP
     public override void CopyTo(Stream destination, int bufferSize)
     {
-        if (_file.State.IsFaulted)
+        if (!IsUsable)
             AssertOpen();
         base.CopyTo(destination, bufferSize);
     }
@@ -356,7 +359,7 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
 
     public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
     {
-        if (_file.State.IsFaulted)
+        if (!IsUsable)
             AssertOpen();
         return base.CopyToAsync(destination, bufferSize, cancellationToken);
     }
@@ -463,5 +466,9 @@ internal sealed class NtfsFileStream : SparseStream, IFlushGuard
     {
         ObjectDisposedException.ThrowIf(BaseStream is null, this);
         _file.State.ThrowIfFaulted();
+        if (_attribute?.IsDeleted == true)
+        {
+            throw new IOException("The open NTFS attribute has been removed.");
+        }
     }
 }

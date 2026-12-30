@@ -7,653 +7,539 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
 namespace DiscUtils.MountFuse;
 
+/// <summary>Exposes an exclusively managed filesystem through FuseDotNet.</summary>
 #if NET5_0_OR_GREATER
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("freebsd")]
 #endif
-public class FuseDiscUtils : IFuseOperations
+public partial class FuseDiscUtils : IFuseOperations
 {
+    // One gate covers namespace changes, positioning plus transfer, and handle retirement.
+    private readonly object gate = new();
+    private readonly HashSet<Handle> handles = [];
+    private readonly ILogger logger;
+    private bool uncertain;
+    private bool directWriteOnly;
+
+    private sealed class Handle(object owner, string path, Stream? stream, FileAccess access, bool append, FileAccess granted)
+    {
+        public object Owner { get; } = owner;
+        public string Path { get; set; } = path;
+        public Stream? Stream { get; } = stream;
+        public FileAccess Access { get; } = access;
+        public bool Append { get; } = append;
+        public FileAccess Granted { get; } = granted;
+    }
+
+    /// <summary>The mounted filesystem. Serialize all access through this adapter.</summary>
     public IFileSystem FileSystem { get; }
 
-    private readonly ILogger logger;
-
+    /// <summary>Whether the filesystem distinguishes name case.</summary>
     public bool CaseSensitive { get; }
 
+    /// <summary>Whether Unix metadata is available.</summary>
     public bool PosixFileSystem { get; }
 
+    /// <summary>Whether file execution is disabled in access checks and reported modes.</summary>
     public bool BlockExecute { get; }
 
+    /// <summary>Leave the supplied filesystem open when disposing this adapter.</summary>
     public bool LeaveFSOpen { get; set; }
 
-    private PosixResult Trace(string method, string fileName, PosixResult result)
-    {
-        if (logger.DebugEnabled)
-        {
-            logger.Debug($"{method}('{fileName}') -> {result}");
-        }
+    /// <summary>Whether this adapter has retired its handles.</summary>
+    public bool IsDisposed { get; private set; }
 
-        return result;
-    }
-
-    private PosixResult Trace(string method, ReadOnlyNativeMemory<byte> fileNamePtr, PosixResult result)
-    {
-        if (logger.DebugEnabled)
-        {
-            logger.Debug($"{method}('{FuseHelper.GetString(fileNamePtr)}') -> {result}");
-        }
-
-        return result;
-    }
-
-    private PosixResult Trace(string method, ReadOnlyNativeMemory<byte> fileNamePtr, in FuseFileInfo info, PosixResult result)
-    {
-        if (logger.DebugEnabled)
-        {
-            logger.Debug($"{method}('{FuseHelper.GetString(fileNamePtr)}', {info}) -> {result}");
-        }
-
-        return result;
-    }
-
+    /// <summary>Creates an adapter and takes ownership of the logger and, unless requested otherwise, the filesystem.</summary>
     public FuseDiscUtils(IFileSystem fileSystem, FuseDiscUtilsOptions options, ILogger? logger = null)
     {
         FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
-
-        if (fileSystem is IUnixFileSystem ||
-            (fileSystem is VirtualFileSystem.VirtualFileSystem vfs && vfs.Options.CaseSensitive))
-        {
-            CaseSensitive = true;
-        }
-
-        if (fileSystem is IUnixFileSystem &&
-            (fileSystem is not Iso9660.CDReader cdReader ||
-            cdReader.ActiveVariant == Iso9660.Iso9660Variant.RockRidge))
-        {
-            PosixFileSystem = true;
-        }
-
-        if (options.HasFlag(FuseDiscUtilsOptions.BlockExecute))
-        {
-            BlockExecute = true;
-        }
-
         if (options.HasFlag(FuseDiscUtilsOptions.AccessCheck))
         {
             throw new NotImplementedException("Access check not implemented");
-            //AccessCheck = true;
         }
 
-        if (options.HasFlag(FuseDiscUtilsOptions.LeaveFSOpen))
-        {
-            LeaveFSOpen = true;
-        }
-
+        CaseSensitive = fileSystem is VirtualFileSystem.VirtualFileSystem vfs
+            ? vfs.Options.CaseSensitive
+            : fileSystem is IUnixFileSystem;
+        PosixFileSystem = fileSystem is IUnixFileSystem &&
+            (fileSystem is not Iso9660.CDReader cdReader || cdReader.ActiveVariant == Iso9660.Iso9660Variant.RockRidge);
+        BlockExecute = options.HasFlag(FuseDiscUtilsOptions.BlockExecute);
+        LeaveFSOpen = options.HasFlag(FuseDiscUtilsOptions.LeaveFSOpen);
         this.logger = logger ?? new NullLogger();
     }
 
-    public PosixResult Access(ReadOnlyNativeMemory<byte> fileNamePtr, PosixAccessMode mask)
+    private static bool IsLinux => RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+
+    private static PosixResult Overflow => IsLinux ? LinuxResult.EOVERFLOW : FreeBSDResult.EOVERFLOW;
+
+    private PosixResult Failure(Exception error)
     {
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        if (!FileSystem.Exists(path))
+        try
         {
-            return Trace(nameof(Access), path, PosixResult.ENOENT);
+            logger.Error(error.ToString());
+        }
+        catch
+        {
+            // Diagnostics must not obscure the original error.
         }
 
-        if (BlockExecute &&
-            mask.HasFlag(PosixAccessMode.Execute) &&
-            !FileSystem.GetAttributes(path).HasFlag(FileAttributes.Directory))
+        return error switch
         {
-            return Trace(nameof(Access), path, PosixResult.EPERM);
-        }
-
-        if (mask.HasFlag(PosixAccessMode.Write) &&
-            !FileSystem.CanWrite)
-        {
-            return Trace(nameof(Access), path, PosixResult.EROFS);
-        }
-
-        return Trace(nameof(Access), path, PosixResult.Success);
-    }
-
-    public PosixResult Create(ReadOnlyNativeMemory<byte> fileNamePtr, int mode, ref FuseFileInfo fileInfo)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(Create), fileNamePtr, PosixResult.EROFS);
-        }
-
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        fileInfo.Context = FileSystem.OpenFile(path, fileInfo.flags.ToFileMode(), fileInfo.flags.ToFileAccess());
-
-        return Trace(nameof(Create), path, PosixResult.Success);
-    }
-
-    public PosixResult Flush(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
-    {
-        if (fileInfo.Context is Stream stream)
-        {
-            if (!stream.CanWrite)
-            {
-                return Trace(nameof(Flush), fileNamePtr, fileInfo, PosixResult.Success);
-            }
-
-            stream.Flush();
-            return Trace(nameof(Flush), fileNamePtr, fileInfo, PosixResult.Success);
-        }
-
-        return Trace(nameof(Flush), fileNamePtr, fileInfo, PosixResult.EBADF);
-    }
-
-    public PosixResult ChMod(NativeMemory<byte> fileNamePtr, PosixFileMode mode)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(ChMod), fileNamePtr, PosixResult.EROFS);
-        }
-
-        return Trace(nameof(ChMod), fileNamePtr, PosixResult.Success);
-    }
-
-    public PosixResult ChOwn(NativeMemory<byte> fileNamePtr, int uid, int gid)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(ChOwn), fileNamePtr, PosixResult.EROFS);
-        }
-
-        return Trace(nameof(ChOwn), fileNamePtr, PosixResult.Success);
-    }
-
-    public PosixResult FAllocate(NativeMemory<byte> fileNamePtr, FuseAllocateMode mode, long offset, long length, ref FuseFileInfo fileInfo)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(FAllocate), fileNamePtr, PosixResult.EROFS);
-        }
-
-        if (mode != 0)
-        {
-            return Trace(nameof(FAllocate), fileNamePtr, PosixResult.ENOSYS);
-        }
-
-        if (fileInfo.Context is Stream stream)
-        {
-            var newLength = checked(offset + length);
-
-            if (newLength <= stream.Length)
-            {
-                return Trace(nameof(FAllocate), fileNamePtr, fileInfo, PosixResult.Success);
-            }
-
-            stream.SetLength(newLength);
-
-            return Trace(nameof(FAllocate), fileNamePtr, fileInfo, PosixResult.Success);
-        }
-
-        return Trace(nameof(FAllocate), fileNamePtr, fileInfo, PosixResult.EBADF);
-    }
-
-    public PosixResult FSync(ReadOnlyNativeMemory<byte> fileNamePtr, bool datasync, ref FuseFileInfo fileInfo)
-    {
-        if (fileInfo.Context is Stream stream)
-        {
-            if (!stream.CanWrite)
-            {
-                return Trace(nameof(FSync), fileNamePtr, fileInfo, PosixResult.Success);
-            }
-
-            stream.Flush();
-            return Trace(nameof(FSync), fileNamePtr, fileInfo, PosixResult.Success);
-        }
-
-        return Trace(nameof(FSync), fileNamePtr, fileInfo, PosixResult.EBADF);
-    }
-
-    public PosixResult FSyncDir(ReadOnlyNativeMemory<byte> fileNamePtr, bool datasync, ref FuseFileInfo fileInfo)
-        => Trace(nameof(FSyncDir), fileNamePtr, fileInfo, PosixResult.Success);
-
-    public PosixResult GetAttr(ReadOnlyNativeMemory<byte> fileNamePtr, out FuseFileStat stat, ref FuseFileInfo fileInfo)
-    {
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        return GetAttr(path, out stat);
-    }
-
-    public PosixResult GetAttr(string path, out FuseFileStat stat)
-    {
-        var finfo = FileSystem.GetFileSystemInfo(path);
-
-        if (!finfo.Exists)
-        {
-            stat = default;
-            return Trace(nameof(GetAttr), path, PosixResult.ENOENT);
-        }
-
-        stat = new()
-        {
-            st_size = FileSystem.FileExists(path) ?
-                FileSystem.GetFileLength(path) : 0,
-            st_nlink = 1,
-            st_mode = finfo.Attributes.ToPosixFileMode(),
-            st_birthtim = finfo.CreationTime,
-            st_atim = finfo.LastAccessTime,
-            st_mtim = finfo.LastWriteTime
+            OverflowException => Overflow,
+            NotImplementedException => PosixResult.ENOTSUP,
+            DirectoryNotFoundException => PosixResult.ENOENT,
+            _ => error.ToPosixResult()
         };
+    }
 
-        if (FileSystem is IWindowsFileSystem wfs)
+    private PosixResult Run(Func<PosixResult> operation, [CallerMemberName] string? name = null)
+    {
+        lock (gate)
         {
-            var fileNo = wfs.GetFileId(path);
-            stat.st_ino = fileNo & 0xffffffffffff;  // Skip sequence part of mft number here
-            stat.st_nlink = wfs.GetHardLinkCount(path);
-            stat.st_gen = fileNo >> 48;
-        }
-
-        if (PosixFileSystem && FileSystem is IUnixFileSystem ufs)
-        {
-            var ufi = ufs.GetUnixFileInfo(path);
-            stat.st_ino = ufi.Inode;
-            stat.st_nlink = ufi.LinkCount;
-            stat.st_rdev = ufi.DeviceId;
-            stat.st_gid = (uint)ufi.GroupId;
-            stat.st_uid = (uint)ufi.UserId;
-            stat.st_mode = GetPosixFileMode(ufi.Permissions, ufi.FileType);
-        }
-
-        if (FileSystem is IClusterBasedFileSystem cfs)
-        {
-            stat.st_blksize = 512;
-
-            if (stat.st_size > 0)
+            if (IsDisposed || uncertain)
             {
-                stat.st_blocks = cfs.GetAllocatedClustersCount(path)
-                    * (int)(cfs.ClusterSize / 512);
+                return IsDisposed ? PosixResult.EBADF : PosixResult.EIO;
+            }
+
+            try
+            {
+                var result = operation();
+                try
+                {
+                    if (logger.DebugEnabled)
+                    {
+                        logger.Debug($"{name} -> {(int)result}");
+                    }
+                }
+                catch
+                {
+                    // A completed mutation must never be reported as failed by tracing.
+                }
+
+                return result;
+            }
+            catch (Exception error)
+            {
+                return Failure(error);
+            }
+        }
+    }
+
+    private PosixResult WithHandle(ref FuseFileInfo info, Func<Handle, PosixResult> operation,
+        [CallerMemberName] string? name = null)
+    {
+        lock (gate)
+        {
+            return info.Context is Handle handle && handles.Contains(handle)
+                ? Run(() => operation(handle), name)
+                : PosixResult.EBADF;
+        }
+    }
+
+    // DiscUtils providers differ on whether DirectoryExists accepts "/" for the root.
+    private bool Exists(string path)
+        => path == "/" || FileSystem.Exists(path);
+
+    private bool IsDirectory(string path)
+        => path == "/" || FileSystem.DirectoryExists(path);
+
+    private static string Decode(ReadOnlyNativeMemory<byte> path)
+        => path.Length == 0 ? throw new FileNotFoundException() : FuseHelper.GetString(path);
+
+    /// <summary>Disable writeback because append and access checks run in the adapter.</summary>
+    public void Init(ref FuseConnInfo fuse_conn_info)
+        => fuse_conn_info.want &= ~FuseCapabilities.WritebackCache;
+
+    void IFuseOperations.Init(ref FuseConnInfo fuse_conn_info, ref FuseConfig config)
+    {
+        lock (gate)
+        {
+            Init(ref fuse_conn_info);
+            // Standalone callbacks have no negotiated protocol and need no native layout.
+            directWriteOnly = fuse_conn_info.proto_major != 0 &&
+                RuntimeInformation.IsOSPlatform(OSPlatform.Create("FREEBSD"));
+        }
+    }
+
+    /// <inheritdoc/>
+    public PosixResult Access(ReadOnlyNativeMemory<byte> fileNamePtr, PosixAccessMode mask)
+        => Run(() =>
+        {
+            var path = Decode(fileNamePtr);
+            if (!Exists(path))
+            {
+                return PosixResult.ENOENT;
+            }
+
+            if (BlockExecute && mask.HasFlag(PosixAccessMode.Execute) && !IsDirectory(path))
+            {
+                return PosixResult.EPERM;
+            }
+
+            return mask.HasFlag(PosixAccessMode.Write) && !FileSystem.CanWrite ? PosixResult.EROFS : PosixResult.Success;
+        });
+
+    /// <inheritdoc/>
+    public PosixResult Create(ReadOnlyNativeMemory<byte> fileNamePtr, int mode, ref FuseFileInfo fileInfo)
+        => OpenHandle(fileNamePtr, ref fileInfo, create: true);
+
+    /// <inheritdoc/>
+    public PosixResult Open(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+        => OpenHandle(fileNamePtr, ref fileInfo);
+
+    /// <inheritdoc/>
+    public PosixResult OpenDir(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+        => OpenHandle(fileNamePtr, ref fileInfo, directory: true);
+
+    private PosixResult OpenHandle(ReadOnlyNativeMemory<byte> name, ref FuseFileInfo info, bool create = false, bool directory = false)
+    {
+        lock (gate)
+        {
+            if (info.Context is not null || IsDisposed)
+            {
+                return PosixResult.EBADF;
+            }
+
+            if (uncertain)
+            {
+                return PosixResult.EIO;
+            }
+
+            Handle? handle = null;
+            try
+            {
+                var path = Decode(name);
+                if (directory)
+                {
+                    if (!IsDirectory(path))
+                    {
+                        return FileSystem.FileExists(path) ? PosixResult.ENOTDIR : PosixResult.ENOENT;
+                    }
+
+                    handle = new(handles, path, null, FileAccess.Read, false, FileAccess.Read);
+                }
+                else
+                {
+                    // FreeBSD may omit O_APPEND and read partial blocks on write-only opens.
+                    // Resolve the native layout before OpenData can create or truncate a file.
+                    var prepared = info;
+                    if (directWriteOnly && (info.flags & PosixOpenFlags.AccessModes) == PosixOpenFlags.Write)
+                    {
+                        prepared.options |= FuseFileInfoOptions.direct_io;
+                    }
+
+                    var result = OpenData(path, create ? info.flags | PosixOpenFlags.Create : info.flags, out handle);
+                    if (result != PosixResult.Success || handle is null)
+                    {
+                        return result;
+                    }
+
+                    info = prepared;
+                }
+
+                handles.Add(handle);
+                info.Context = handle;
+                return PosixResult.Success;
+            }
+            catch (Exception error)
+            {
+                if (handle is not null)
+                {
+                    Retire(handle);
+                }
+
+                return Failure(error);
+            }
+        }
+    }
+
+    private PosixResult OpenData(string path, PosixOpenFlags flags, out Handle? handle)
+    {
+        handle = null;
+        var bits = flags & PosixOpenFlags.AccessModes;
+        if (bits != PosixOpenFlags.Read && bits != PosixOpenFlags.Write && bits != PosixOpenFlags.ReadWrite)
+        {
+            return PosixResult.EINVAL;
+        }
+
+        var access = flags.ToFileAccess();
+        var mode = flags.ToFileMode();
+        var truncate = flags.HasFlag(PosixOpenFlags.Truncate);
+        if (!FileSystem.CanWrite && (access != FileAccess.Read || mode != FileMode.Open))
+        {
+            return PosixResult.EROFS;
+        }
+
+        if (truncate && access == FileAccess.Read)
+        {
+            return PosixResult.EINVAL;
+        }
+
+        // O_PATH is outside glibc's O_ACCMODE. FreeBSD-specific flags throw on Linux.
+        var unsupported = PosixOpenFlags.Direct | PosixOpenFlags.SynchronousWrites | PosixOpenFlags.DataSync;
+        unsupported |= IsLinux ? (PosixOpenFlags)0x00200000 :
+            PosixOpenFlags.SharedLock | PosixOpenFlags.ExclusiveLock | PosixOpenFlags.Execute;
+        if ((flags & unsupported) != 0)
+        {
+            return PosixResult.ENOTSUP;
+        }
+
+        if (IsDirectory(path))
+        {
+            return PosixResult.EISDIR;
+        }
+
+        if (flags.HasFlag(PosixOpenFlags.Directory))
+        {
+            return PosixResult.ENOTDIR;
+        }
+
+        var exists = FileSystem.FileExists(path);
+        if (exists && mode == FileMode.CreateNew)
+        {
+            return PosixResult.EEXIST;
+        }
+
+        if (!exists && (!flags.HasFlag(PosixOpenFlags.Create) || !IsDirectory(Parent(path))))
+        {
+            return PosixResult.ENOENT;
+        }
+
+        var previous = FindData(path);
+        Stream stream;
+        if (previous?.Stream is { } shared)
+        {
+            // A provider can return a more permissive stream than the requested access.
+            // Reuse only the rights originally granted, even after the first handle closes.
+            stream = shared;
+            if (!previous.Granted.HasFlag(access))
+            {
+                return PosixResult.EBUSY;
             }
         }
         else
         {
-            stat.st_blksize = 512;
-            stat.st_blocks = (stat.st_size + 511) / 512;
+            if (ConflictsWithAlias(path, exists))
+            {
+                return PosixResult.EBUSY;
+            }
+
+            stream = FileSystem.OpenFile(path, mode, access);
         }
 
-        return Trace(nameof(GetAttr), path, PosixResult.Success);
-    }
-
-    public static PosixFileMode GetPosixFileMode(UnixFilePermissions permissions, UnixFileType fileType)
-        => (PosixFileMode)((int)permissions | ((int)fileType << 0xC));
-
-    public void Init(ref FuseConnInfo fuse_conn_info)
-    {
-    }
-
-    public PosixResult IoCtl(ReadOnlyNativeMemory<byte> readOnlySpan, int cmd, nint arg, ref FuseFileInfo fileInfo, FuseIoctlFlags flags, nint data)
-        => PosixResult.ENOSYS;
-
-    public PosixResult Link(ReadOnlyNativeMemory<byte> from, ReadOnlyNativeMemory<byte> to)
-        => PosixResult.ENOSYS;
-
-    public PosixResult MkDir(ReadOnlyNativeMemory<byte> fileNamePtr, PosixFileMode mode)
-    {
-        if (!FileSystem.CanWrite)
+        handle = new(handles, path, stream, access, flags.HasFlag(PosixOpenFlags.Append), previous?.Granted ?? access);
+        if (!stream.CanSeek || (access.HasFlag(FileAccess.Read) && !stream.CanRead) ||
+            (access.HasFlag(FileAccess.Write) && !stream.CanWrite))
         {
-            return Trace(nameof(MkDir), fileNamePtr, PosixResult.EROFS);
+            Retire(handle);
+            handle = null;
+            return PosixResult.ENOTSUP;
         }
 
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        FileSystem.CreateDirectory(path);
-
-        return Trace(nameof(MkDir), path, PosixResult.Success);
-    }
-
-    public PosixResult Open(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
-    {
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        fileInfo.Context = FileSystem.OpenFile(path, fileInfo.flags.ToFileMode(), fileInfo.flags.ToFileAccess());
-
-        return Trace(nameof(Open), path, PosixResult.Success);
-    }
-
-    public PosixResult OpenDir(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
-    {
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        if (FileSystem.DirectoryExists(path))
+        // A virtual filesystem delegate may ignore the requested truncation mode.
+        if (truncate && (previous is not null || stream.Length != 0))
         {
-            return Trace(nameof(OpenDir), path, PosixResult.Success);
+            stream.SetLength(0);
         }
 
-        return Trace(nameof(OpenDir), path, PosixResult.ENOENT);
+        return PosixResult.Success;
     }
 
+    private Handle? FindData(string path)
+        => handles.FirstOrDefault(handle => handle.Stream is not null && handle.Path == path);
+
+    /// <inheritdoc/>
     public PosixResult Read(ReadOnlyNativeMemory<byte> fileNamePtr, NativeMemory<byte> buffer, long position, out int readLength, ref FuseFileInfo fileInfo)
     {
-        if (fileInfo.Context is Stream stream)
+        var count = 0;
+        var result = WithHandle(ref fileInfo, handle =>
         {
-            if (!stream.CanRead)
+            if (handle.Stream is not { CanRead: true } stream || !handle.Access.HasFlag(FileAccess.Read))
             {
-                readLength = 0;
-                return Trace(nameof(Read), fileNamePtr, fileInfo, PosixResult.EPERM);
+                return PosixResult.EBADF;
+            }
+
+            if (position < 0 || position > long.MaxValue - buffer.Length)
+            {
+                return PosixResult.EINVAL;
             }
 
             stream.Position = position;
-            readLength = stream.Read(buffer.Span);
-
-            return Trace(nameof(Read), fileNamePtr, fileInfo, PosixResult.Success);
-        }
-
-        readLength = 0;
-        return Trace(nameof(Read), fileNamePtr, fileInfo, PosixResult.EBADF);
-    }
-
-    public PosixResult ReadDir(ReadOnlyNativeMemory<byte> fileNamePtr, out IEnumerable<FuseDirEntry> entries, ref FuseFileInfo fileInfo, long offset, FuseReadDirFlags flags)
-    {
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        if (FileSystem is IWindowsFileSystem wfs)
-        {
-            entries = FileSystem.GetFileSystemEntries(path)
-                .Where(wfs.Exists)
-                .Select(wfs.GetFileSystemInfo)
-                .SelectMany(dirEntry =>
-                {
-                    var fullPath = dirEntry.FullName;
-
-                    var rc = GetAttr(fullPath, out var stat);
-
-                    if (rc != PosixResult.Success)
-                    {
-                        Trace(nameof(GetAttr), fullPath, rc);
-                        return [];
-                    }
-
-                    var info = new FuseDirEntry(dirEntry.Name,
-                                                0,
-                                                FuseFillDirFlags.FillDirPlus,
-                                                stat);
-
-                    var streamCount = 0L;
-
-                    return wfs.GetAlternateDataStreams(fullPath).Select(stream =>
-                    {
-                        var fullPath = $"{dirEntry.FullName}:{stream}";
-
-                        var name = $"{dirEntry.Name}:{stream}";
-
-                        var rc = GetAttr(fullPath, out var stat);
-
-                        if (rc != PosixResult.Success)
-                        {
-                            Trace(nameof(GetAttr), fullPath, rc);
-
-                            return new FuseDirEntry(name,
-                                                    0,
-                                                    0,
-                                                    info.Stat);
-                        }
-
-                        stat.st_mode = info.Stat.st_mode;
-                        stat.st_ino = (info.Stat.st_ino << 16) + streamCount;
-
-                        streamCount++;
-
-                        return new FuseDirEntry(name,
-                                                0,
-                                                FuseFillDirFlags.FillDirPlus,
-                                                stat);
-                    }).Prepend(info);
-                });
-        }
-        else
-        {
-            entries = FileSystem.GetFileSystemEntries(path)
-                .Where(dirEntry => Path.GetFileName(dirEntry) is not "." and not "..")
-                .Select(FileSystem.GetFileSystemInfo)
-                .Select(dirEntry =>
-                {
-                    var fullPath = dirEntry.FullName;
-
-                    var rc = GetAttr(fullPath, out var stat);
-
-                    if (rc != PosixResult.Success)
-                    {
-                        Trace(nameof(GetAttr), fullPath, rc);
-                        return new FuseDirEntry(dirEntry.Name,
-                                                0,
-                                                0,
-                                                new() { st_mode = dirEntry.Attributes.ToPosixFileMode() });
-                    }
-
-                    return new FuseDirEntry(dirEntry.Name,
-                                            0,
-                                            FuseFillDirFlags.FillDirPlus,
-                                            stat);
-                });
-        }
-
-        if (GetAttr(Path.GetDirectoryName(path) ?? "/", out var stat) == PosixResult.Success)
-        {
-            entries = entries.Prepend(new()
+            while (count < buffer.Length)
             {
-                Name = "..",
-                Stat = stat
-            });
-        }
+                var read = stream.Read(buffer.Span[count..]);
+                if (read == 0)
+                {
+                    break;
+                }
 
-        if (GetAttr(path, out stat) == PosixResult.Success)
-        {
-            entries = entries.Prepend(new()
-            {
-                Name = ".",
-                Stat = stat
-            });
-        }
+                count += read;
+            }
 
-        return Trace(nameof(ReadDir), path, PosixResult.Success);
+            return PosixResult.Success;
+        });
+        readLength = result == PosixResult.Success ? count : 0;
+        return result;
     }
 
-    public PosixResult ReadLink(ReadOnlyNativeMemory<byte> fileNamePtr, NativeMemory<byte> target)
-        => PosixResult.ENOSYS;
-
-    public PosixResult Release(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+    /// <inheritdoc/>
+    public PosixResult Write(ReadOnlyNativeMemory<byte> fileNamePtr, ReadOnlyNativeMemory<byte> buffer, long position, out int writtenLength, ref FuseFileInfo fileInfo)
     {
-        if (fileInfo.Context is Stream stream)
-        {
-            stream.Close();
-            return Trace(nameof(Release), fileNamePtr, fileInfo, PosixResult.Success);
-        }
-
-        return Trace(nameof(Release), fileNamePtr, fileInfo, PosixResult.EBADF);
-    }
-
-    public PosixResult ReleaseDir(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
-        => PosixResult.Success;
-
-    public PosixResult Rename(ReadOnlyNativeMemory<byte> from, ReadOnlyNativeMemory<byte> to)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(Rename), from, PosixResult.EROFS);
-        }
-
-        var pathFrom = FuseHelper.GetString(from);
-        var pathTo = FuseHelper.GetString(to);
-
-        if (FileSystem.FileExists(pathFrom))
-        {
-            FileSystem.MoveFile(pathFrom, pathTo);
-        }
-        else if (FileSystem.DirectoryExists(pathFrom))
-        {
-            FileSystem.MoveDirectory(pathFrom, pathTo);
-        }
-        else
-        {
-            return Trace(nameof(Rename), pathFrom, PosixResult.ENOENT);
-        }
-
-        return Trace(nameof(Rename), pathFrom, PosixResult.Success);
-    }
-
-    public PosixResult RmDir(ReadOnlyNativeMemory<byte> fileNamePtr)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(RmDir), fileNamePtr, PosixResult.EROFS);
-        }
-
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        FileSystem.DeleteDirectory(path);
-
-        return Trace(nameof(RmDir), path, PosixResult.Success);
-    }
-
-    public PosixResult StatFs(ReadOnlyNativeMemory<byte> fileNamePtr, out FuseVfsStat statvfs)
-    {
-        statvfs = new()
-        {
-            f_namemax = 260
-        };
-
-        if (FileSystem is IClusterBasedFileSystem cfs)
-        {
-            statvfs.f_bsize = (uint)cfs.ClusterSize;
-            statvfs.f_blocks = (ulong)cfs.TotalClusters;
-            statvfs.f_frsize = (uint)cfs.ClusterSize;
-        }
-
-        return Trace(nameof(StatFs), fileNamePtr, PosixResult.Success);
-    }
-
-    public PosixResult SymLink(ReadOnlyNativeMemory<byte> from, ReadOnlyNativeMemory<byte> to)
-        => PosixResult.ENOSYS;
-
-    public PosixResult Truncate(ReadOnlyNativeMemory<byte> fileNamePtr, long size)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(Truncate), fileNamePtr, PosixResult.EROFS);
-        }
-
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        using var stream = FileSystem.OpenFile(path, FileMode.Open, FileAccess.ReadWrite);
-
-        stream.SetLength(size);
-
-        return Trace(nameof(Truncate), path, PosixResult.Success);
-    }
-
-    public PosixResult Unlink(ReadOnlyNativeMemory<byte> fileNamePtr)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            return Trace(nameof(Unlink), fileNamePtr, PosixResult.EROFS);
-        }
-
-        var path = FuseHelper.GetString(fileNamePtr);
-
-        FileSystem.DeleteFile(path);
-
-        return Trace(nameof(Unlink), path, PosixResult.Success);
-    }
-
-    public PosixResult UTime(ReadOnlyNativeMemory<byte> fileNamePtr, TimeSpec atime, TimeSpec mtime, ref FuseFileInfo fileInfo)
-    {
-        string? path = null;
-
-        if (!atime.IsOmit && FileSystem.CanWrite)
-        {
-            path ??= FuseHelper.GetString(fileNamePtr);
-            FileSystem.SetLastAccessTimeUtc(path, atime.ToDateTime().UtcDateTime);
-        }
-
-        if (!mtime.IsOmit)
+        var result = WithHandle(ref fileInfo, handle =>
         {
             if (!FileSystem.CanWrite)
             {
-                return Trace(nameof(UTime), fileNamePtr, PosixResult.EROFS);
+                return PosixResult.EROFS;
             }
 
-            path ??= FuseHelper.GetString(fileNamePtr);
-            FileSystem.SetLastWriteTimeUtc(path, mtime.ToDateTime().UtcDateTime);
-        }
-
-        return Trace(nameof(UTime), fileNamePtr, PosixResult.Success);
-    }
-
-    public PosixResult Write(ReadOnlyNativeMemory<byte> fileNamePtr, ReadOnlyNativeMemory<byte> buffer, long position, out int writtenLength, ref FuseFileInfo fileInfo)
-    {
-        if (!FileSystem.CanWrite)
-        {
-            writtenLength = 0;
-            return Trace(nameof(Write), fileNamePtr, fileInfo, PosixResult.EROFS);
-        }
-
-        if (fileInfo.Context is Stream stream)
-        {
-            if (!stream.CanWrite)
+            if (handle.Stream is not { CanWrite: true } stream || !handle.Access.HasFlag(FileAccess.Write))
             {
-                writtenLength = 0;
-                return Trace(nameof(Write), fileNamePtr, fileInfo, PosixResult.EROFS);
+                return PosixResult.EBADF;
             }
 
-            stream.Position = position;
-            stream.Write(buffer.Span);
-            writtenLength = buffer.Length;
+            var start = handle.Append ? stream.Length : position;
+            if (position < 0 || start > long.MaxValue - buffer.Length)
+            {
+                return PosixResult.EINVAL;
+            }
 
-            return Trace(nameof(Write), fileNamePtr, fileInfo, PosixResult.Success);
-        }
+            if (buffer.Length > 0)
+            {
+                stream.Position = start;
+                stream.Write(buffer.Span);
+            }
 
-        writtenLength = 0;
-        return Trace(nameof(Write), fileNamePtr, fileInfo, PosixResult.EBADF);
+            return PosixResult.Success;
+        });
+        writtenLength = result == PosixResult.Success ? buffer.Length : 0;
+        return result;
     }
 
-    public bool IsDisposed { get; private set; }
+    /// <inheritdoc/>
+    public PosixResult Flush(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+        => WithHandle(ref fileInfo, handle =>
+        {
+            if (handle.Stream is null)
+            {
+                return PosixResult.EBADF;
+            }
 
+            if (!handle.Stream.CanWrite)
+            {
+                // A provider fault can revoke write access. The original grant survives
+                // even when only read-only views of the shared stream remain.
+                return handle.Granted.HasFlag(FileAccess.Write) ? PosixResult.EIO : PosixResult.Success;
+            }
+
+            handle.Stream.Flush();
+
+            return PosixResult.Success;
+        });
+
+    /// <inheritdoc/>
+    public PosixResult FSync(ReadOnlyNativeMemory<byte> fileNamePtr, bool datasync, ref FuseFileInfo fileInfo)
+        => Flush(fileNamePtr, ref fileInfo);
+
+    /// <inheritdoc/>
+    public PosixResult FSyncDir(ReadOnlyNativeMemory<byte> fileNamePtr, bool datasync, ref FuseFileInfo fileInfo)
+        => WithHandle(ref fileInfo, handle => handle.Stream is null ? PosixResult.ENOTSUP : PosixResult.EBADF);
+
+    /// <inheritdoc/>
+    public PosixResult Release(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+        => Close(ref fileInfo, directory: false);
+
+    /// <inheritdoc/>
+    public PosixResult ReleaseDir(ReadOnlyNativeMemory<byte> fileNamePtr, ref FuseFileInfo fileInfo)
+        => Close(ref fileInfo, directory: true);
+
+    private PosixResult Close(ref FuseFileInfo info, bool directory)
+    {
+        lock (gate)
+        {
+            if (info.Context is not Handle handle || (handle.Stream is null) != directory || handle.Owner != handles)
+            {
+                return PosixResult.EBADF;
+            }
+
+            try
+            {
+                return handles.Contains(handle) ? Retire(handle) : PosixResult.EBADF;
+            }
+            finally
+            {
+                info.Context = null;
+            }
+        }
+    }
+
+    private PosixResult Retire(Handle handle)
+    {
+        handles.Remove(handle);
+        try
+        {
+            if (handle.Stream is not null && !handles.Any(other => other.Stream == handle.Stream))
+            {
+                handle.Stream.Dispose();
+            }
+
+            return PosixResult.Success;
+        }
+        catch (Exception error)
+        {
+            return Failure(error);
+        }
+    }
+
+    /// <summary>Retires outstanding streams before disposing the owned filesystem and logger.</summary>
     protected virtual void Dispose(bool disposing)
     {
-        if (!IsDisposed)
+        lock (gate)
         {
-            if (disposing)
+            if (IsDisposed)
             {
-                // TODO: dispose managed state (managed objects)
-                if (!LeaveFSOpen && FileSystem is IDisposable disposableFs)
-                {
-                    disposableFs.Dispose();
-                }
-
-                if (logger is IDisposable disposableLogger)
-                {
-                    disposableLogger.Dispose();
-                }
+                return;
             }
 
-            // TODO: free unmanaged resources (unmanaged objects) and override finalizer
-
-            // TODO: set large fields to null
-
             IsDisposed = true;
+            if (!disposing)
+            {
+                return;
+            }
+
+            foreach (var handle in handles.ToArray())
+            {
+                Retire(handle);
+            }
+
+            try
+            {
+                if (!LeaveFSOpen && FileSystem is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
+            finally
+            {
+                (logger as IDisposable)?.Dispose();
+            }
         }
     }
 
-    // // TODO: override finalizer only if 'Dispose(bool disposing)' has code to free unmanaged resources
+    /// <summary>Retires this adapter without accessing managed resources.</summary>
     ~FuseDiscUtils()
     {
-        // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
         Dispose(disposing: false);
     }
 
+    /// <inheritdoc/>
     public void Dispose()
     {
-        // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
     }
