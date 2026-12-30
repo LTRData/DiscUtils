@@ -116,6 +116,7 @@ internal class DirectoryEntry
         _lastAccessDate = toCopy._lastAccessDate;
         _firstClusterHi = toCopy._firstClusterHi;
         _lastWriteTime = toCopy._lastWriteTime;
+        _lastWriteDate = toCopy._lastWriteDate;
         _firstClusterLo = toCopy._firstClusterLo;
         _fileSize = toCopy._fileSize;
     }
@@ -130,10 +131,10 @@ internal class DirectoryEntry
         set => DateTimeToFileTime(value, out _creationDate, out _creationTime, out _creationTimeTenth);
     }
 
-    public int FileSize
+    public uint FileSize
     {
-        get => (int)_fileSize;
-        set => _fileSize = (uint)value;
+        get => _fileSize;
+        set => _fileSize = value;
     }
 
     public uint FirstCluster

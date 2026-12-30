@@ -33,6 +33,8 @@ Constructing the adapter does not mount a drive. Configure the mount point and m
 
 No adapter format registration is needed. Register storage providers separately only if using DiscUtils automatic detection.
 
+For a complete command-line mount host built against this adapter, see [DiscUtilsFs](../../Utilities/DiscUtilsFs/README.md).
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

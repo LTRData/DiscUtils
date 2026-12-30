@@ -295,18 +295,21 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(count, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactly so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
+                _baseStream.ReadExactly(buffer, offset, baseToRead);
+            }
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
-                {
-                    totalBaseRead += _baseStream.Read(buffer, offset + totalBaseRead, baseToRead - totalBaseRead);
-                }
+            // Explicitly zero only the portion extending beyond the base stream's length.
+            if (baseToRead < toRead)
+            {
+                Array.Clear(buffer, offset + baseToRead, toRead - baseToRead);
             }
 
             // Now overlay any data from the overlay stream (if any)
@@ -357,18 +360,21 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(buffer.Length, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactlyAsync so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
+                await _baseStream.ReadExactlyAsync(buffer.Slice(0, baseToRead), cancellationToken).ConfigureAwait(false);
+            }
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
-                {
-                    totalBaseRead += await _baseStream.ReadAsync(buffer[totalBaseRead..baseToRead], cancellationToken).ConfigureAwait(false);
-                }
+            // Explicitly zero only the portion extending beyond the base stream's length.
+            if (baseToRead < toRead)
+            {
+                buffer.Span.Slice(baseToRead, toRead - baseToRead).Clear();
             }
 
             // Now overlay any data from the overlay stream (if any)
@@ -418,18 +424,21 @@ public sealed class SnapshotStream : SparseStream
 
             var toRead = (int)Math.Min(buffer.Length, _diffStream.Length - _position);
 
-            // If the read is within the base stream's range, then touch it first to get the
-            // (potentially) stale data.
-            if (_position < _baseStream.Length)
+            // Read the portion within the base stream using ReadExactly so premature EOF
+            // within the base stream's declared length propagates instead of silently returning zeroes.
+            var baseToRead = _position < _baseStream.Length
+                ? (int)Math.Min(toRead, _baseStream.Length - _position)
+                : 0;
+            if (baseToRead > 0)
             {
-                var baseToRead = (int)Math.Min(toRead, _baseStream.Length - _position);
                 _baseStream.Position = _position;
+                _baseStream.ReadExactly(buffer.Slice(0, baseToRead));
+            }
 
-                var totalBaseRead = 0;
-                while (totalBaseRead < baseToRead)
-                {
-                    totalBaseRead += _baseStream.Read(buffer[totalBaseRead..baseToRead]);
-                }
+            // Explicitly zero only the portion extending beyond the base stream's length.
+            if (baseToRead < toRead)
+            {
+                buffer.Slice(baseToRead, toRead - baseToRead).Clear();
             }
 
             // Now overlay any data from the overlay stream (if any)

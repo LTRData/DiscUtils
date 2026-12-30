@@ -22,6 +22,9 @@
 
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
+using LTRData.Extensions.Compatibility;
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -45,7 +48,7 @@ internal class ClusterStream : CompatibilityStream
     private uint _length;
     private long _position;
 
-    internal ClusterStream(FatFileSystem fileSystem, FileAccess access, uint firstCluster, uint length)
+    internal ClusterStream(FatFileSystem fileSystem, FileAccess access, uint firstCluster, uint length, bool detectLength = true)
     {
         _access = access;
         _reader = fileSystem.ClusterReader;
@@ -54,7 +57,7 @@ internal class ClusterStream : CompatibilityStream
 
         _knownClusters = [firstCluster != 0 ? firstCluster : FatBuffer.EndOfChain];
 
-        if (_length == uint.MaxValue)
+        if (detectLength && _length == uint.MaxValue)
         {
             _length = DetectLength();
         }
@@ -106,7 +109,7 @@ internal class ClusterStream : CompatibilityStream
         }
     }
 
-    public event FirstClusterChangedDelegate FirstClusterChanged;
+    public event FirstClusterChangedDelegate? FirstClusterChanged;
 
     public override void Flush() { }
 
@@ -247,51 +250,87 @@ internal class ClusterStream : CompatibilityStream
         return newPos;
     }
 
-    public override void SetLength(long value)
+    public override void SetLength(long value) => SetLength(value, null);
+
+    internal void SetLength(long value, Action? publishShrink)
     {
-        var desiredNumClusters = (value + _reader.ClusterSize - 1) / _reader.ClusterSize;
-        var actualNumClusters = (_length + _reader.ClusterSize - 1) / _reader.ClusterSize;
-
-        if (desiredNumClusters < actualNumClusters)
+        if (!CanWrite)
         {
-            if (!TryGetClusterByPosition(value, out var cluster))
-            {
-                throw new IOException("Internal state corrupt - unable to find cluster");
-            }
-
-            var firstToFree = _fat.GetNext(cluster);
-            _fat.SetEndOfChain(cluster);
-            _fat.FreeChain(firstToFree);
-
-            if (_knownClusters.Count > desiredNumClusters)
-            {
-                _knownClusters.RemoveRange((int)desiredNumClusters, (int)(_knownClusters.Count - desiredNumClusters));
-            }
-
-            _knownClusters.Add(FatBuffer.EndOfChain);
-
-            if (desiredNumClusters == 0)
-            {
-                _fat.FreeChain(cluster);
-                FireFirstClusterAllocated(0);
-            }
-        }
-        else if (desiredNumClusters > actualNumClusters)
-        {
-            while (!TryGetClusterByPosition(value, out var cluster))
-            {
-                cluster = ExtendChain();
-                _reader.WipeCluster(cluster);
-            }
+            throw new IOException("Attempting to resize a file not opened for writing");
         }
 
-        if (_length != value)
+        ArgumentOutOfRangeException.ThrowIfNegative(value);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(value, uint.MaxValue);
+
+        if (value > _length)
         {
-            _length = (uint)value;
-            if (_position > _length)
+            var position = _position;
+            WipeGap(value);
+            _position = position;
+            return;
+        }
+
+        if (value == _length)
+        {
+            return;
+        }
+
+        var desiredCount = (int)((value + _reader.ClusterSize - 1) / _reader.ClusterSize);
+        var firstToFree = _knownClusters[0];
+        uint lastToKeep = 0;
+        if (desiredCount != 0)
+        {
+            if (!TryGetClusterByPosition(value - 1, out lastToKeep))
             {
-                _position = _length;
+                throw new IOException("File size exceeds the allocation chain");
             }
+
+            firstToFree = _fat.GetNext(lastToKeep);
+        }
+        else
+        {
+            FireFirstClusterAllocated(0);
+        }
+
+        _length = (uint)value;
+        _position = Math.Min(_position, value);
+        publishShrink?.Invoke();
+
+        if (desiredCount != 0)
+        {
+            _fat.SetEndOfChain(lastToKeep);
+        }
+
+        _fat.FreeChain(firstToFree);
+        if (_knownClusters.Count > desiredCount)
+        {
+            _knownClusters.RemoveRange(desiredCount, _knownClusters.Count - desiredCount);
+        }
+
+        _knownClusters.Add(FatBuffer.EndOfChain);
+        _currentCluster = uint.MaxValue;
+        _atEOF = false;
+        _fat.Flush();
+    }
+
+    private void WipeGap(long end)
+    {
+        var zeros = new byte[_reader.ClusterSize];
+        _position = _length;
+        while (_position < end)
+        {
+            Write(zeros.AsSpan(0, (int)Math.Min(end - _position, zeros.Length)));
+        }
+    }
+
+    private async ValueTask WipeGapAsync(long end, CancellationToken cancellationToken)
+    {
+        var zeros = new byte[_reader.ClusterSize];
+        _position = _length;
+        while (_position < end)
+        {
+            await WriteAsync(zeros.AsMemory(0, (int)Math.Min(end - _position, zeros.Length)), cancellationToken)
+                .ConfigureAwait(false);
         }
     }
 
@@ -305,6 +344,17 @@ internal class ClusterStream : CompatibilityStream
         if (!CanWrite)
         {
             throw new IOException("Attempting to write to file not opened for writing");
+        }
+
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(_position, (long)uint.MaxValue - buffer.Length);
+        if (_position > _length)
+        {
+            WipeGap(_position);
         }
 
         // TODO: Free space check...
@@ -347,6 +397,18 @@ internal class ClusterStream : CompatibilityStream
             throw new IOException("Attempting to write to file not opened for writing");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty)
+        {
+            return;
+        }
+
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(_position, (long)uint.MaxValue - buffer.Length);
+        if (_position > _length)
+        {
+            await WipeGapAsync(_position, cancellationToken).ConfigureAwait(false);
+        }
+
         // TODO: Free space check...
         try
         {
@@ -372,7 +434,7 @@ internal class ClusterStream : CompatibilityStream
         }
         finally
         {
-            await _fat.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await _fat.FlushAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         _atEOF = false;
@@ -635,8 +697,8 @@ internal class ClusterStream : CompatibilityStream
 
             yield return new(firstCluster.Value, lastCluster.Value - firstCluster.Value + 1);
 
-            firstCluster = null;
-            lastCluster = null;
+            firstCluster = cluster;
+            lastCluster = cluster;
         }
 
         if (firstCluster.HasValue && lastCluster.HasValue)

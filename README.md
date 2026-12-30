@@ -131,7 +131,7 @@ Optional mounting adapters live under [Integrations](Integrations). They require
 | Package | Platform | Purpose |
 | --- | --- | --- |
 | [LTRData.DiscUtils.MountDokan](Integrations/DiscUtils.MountDokan/README.md) | Windows with Dokan | Exposes DiscUtils IFileSystem implementations through the Dokan driver |
-| [LTRData.DiscUtils.MountFuse](Integrations/DiscUtils.MountFuse/README.md) | FUSE environments supported by LTRData.FuseDotNet | Exposes DiscUtils IFileSystem implementations through FUSE |
+| [LTRData.DiscUtils.MountFuse](Integrations/DiscUtils.MountFuse/README.md) | FUSE environments supported by LTRData.FuseDotNet | Exposes DiscUtils IFileSystem implementations through FuseDotNet 3.x. Rebuild hosts and plug-ins together. |
 
 The mounted view is constrained by the underlying filesystem, backing-stream access, mount settings and implemented adapter callbacks. An adapter does not make a read-only filesystem writable. See each package README for prerequisites and limitations.
 
@@ -147,6 +147,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 | [VolInfo](Utilities/VolInfo) | Inspect physical and logical volumes, including type and health | Supply all members of a multi-disk volume together |
 | [FileExtract](Utilities/FileExtract) | Extract files from supported disk/filesystem images | Depends on the selected format and transport |
 | [ISOCreate](Utilities/ISOCreate) | Build an ISO or UDF image from source files | ISO 9660 by default; `-udf` selects UDF 2.01 |
+| [DiscUtilsFs](Utilities/DiscUtilsFs/README.md) | Mount virtual disk, filesystem and WIM images; also provides temporary and discard filesystems | Windows with Dokan 2.x; Linux and FreeBSD with FUSE 3. Image mounts default to read-only |
 | [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image or a disk set interactively; shows Storage Spaces pools and their spaces | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
 
 `DiskDump` and `VolInfo` select the disk format from the filename by default. To force a type for all inputs, use a registered identifier such as `-dt RAW` or `-dt Optical`. Run `-help` for the available identifiers. Both tools return a nonzero exit code for an unknown type, a disk that failed to open or a failed logical volume. Missing space information alone does not prevent file listings.

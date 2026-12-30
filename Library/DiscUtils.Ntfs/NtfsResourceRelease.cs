@@ -12,10 +12,17 @@ internal sealed class NtfsResourceRelease(NtfsMountState state)
 
     internal void Close(IDisposable resource)
     {
-        if (resource == null) return;
+        if (resource != null)
+        {
+            Attempt(resource.Dispose);
+        }
+    }
+
+    internal void Attempt(Action release)
+    {
         try
         {
-            resource.Dispose();
+            release();
         }
         catch (IOException error) when (state.IsFaultRejection(error)) { }
         catch (Exception error)

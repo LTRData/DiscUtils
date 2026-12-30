@@ -499,13 +499,29 @@ internal sealed class FaultInjectingStream : Stream
 
     public bool WritePartially { get; init; }
 
-    public bool WriteFailed { get; private set; }
+    public bool WriteFailed => FailedWrites != 0;
+
+    public int FailedWrites { get; private set; }
+
+    public int WriteCount => _writes;
+
+    public int SecondFailingWrite { get; private set; }
 
     public IOException? CleanupFailure { get; init; }
     public bool DisposeAttempted { get; private set; }
 
     /// <summary>Makes the <paramref name="writesFromNow"/>-th write from now fail.</summary>
-    public void FailWriteAfter(int writesFromNow) => FailingWrite = _writes + writesFromNow;
+    public void FailWriteAfter(int writesFromNow, int? secondWriteFromNow = null)
+    {
+        FailingWrite = _writes + writesFromNow;
+        SecondFailingWrite = secondWriteFromNow is { } second ? _writes + second : 0;
+    }
+
+    public void DisableWriteFailures()
+    {
+        FailingWrite = 0;
+        SecondFailingWrite = 0;
+    }
 
     public override bool CanRead => _inner.CanRead;
     public override bool CanSeek => _inner.CanSeek;
@@ -541,9 +557,9 @@ internal sealed class FaultInjectingStream : Stream
     // .NET its base implementation forwards to this overload, so every write still comes through here.
     public override void Write(byte[] buffer, int offset, int count)
     {
-        if (++_writes == FailingWrite)
+        if (++_writes == FailingWrite || _writes == SecondFailingWrite)
         {
-            WriteFailed = true;
+            FailedWrites++;
             if (WritePartially)
             {
                 _inner.Write(buffer, offset, count / 2);

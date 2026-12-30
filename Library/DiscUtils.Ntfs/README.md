@@ -90,3 +90,21 @@ writer.WriteLine("Hello from DiscUtils!");
 ## Documentation
 
 [Repository and capability matrix](https://github.com/LTRData/DiscUtils) · [Wiki](https://github.com/LTRData/DiscUtils/wiki) · [Migration guide](https://github.com/LTRData/DiscUtils/wiki/Migration-from-DiscUtils-to-LTRData.DiscUtils) · [Format registration and Native AOT](https://github.com/LTRData/DiscUtils/blob/HEAD/docs/native-aot-format-registration.md)
+
+## Open files and alternate data streams
+
+Operations on one filesystem instance must be serialized, including operations
+on different streams. An open data stream follows its file across rename and
+removal of a hard link when another link survives. Removing the final link to
+an open file throws an `IOException`. This also applies to an overwrite by copy
+or move and to a recursive delete. Removing an open alternate data stream
+throws while other alternate streams remain independently removable. Close the
+relevant handles before retrying. Logical WOF readers also keep their
+compressed payload open. Writable materialization and payload deletion require
+those readers and any direct payload handles to be closed first.
+
+Flush and close streams before disposing the filesystem. Disposing the filesystem
+retires its outstanding handles and inspection views. A subsequent handle close
+releases its resources without publishing metadata. The filesystem does not
+implement deferred deletion after the last unlink or rollback of a partially
+completed backing write.

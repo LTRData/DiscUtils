@@ -13,15 +13,28 @@ dotnet build DiscUtils.slnx -c Release --no-restore
 pwsh -File tools/Verify-PackageReadmes.ps1
 ```
 
+## DiscUtilsFs mount utility
+
+[DiscUtilsFs](Utilities/DiscUtilsFs/README.md) builds as part of the solution with the in-tree mounting adapters. Its explicit targets are net11.0, net10.0, netstandard2.1 (compile only) and net48. The executable is unsigned and excluded from NuGet packaging. From the repository root:
+
+```sh
+dotnet msbuild Utilities/DiscUtilsFs/DiscUtilsFs.csproj -p:Configuration=Release -getProperty:TargetFrameworks,SignAssembly,GeneratePackageOnBuild,IsPackable
+dotnet publish Utilities/DiscUtilsFs/DiscUtilsFs.csproj -c Release -f net11.0 -o ./publish/DiscUtilsFs
+dotnet test Tests/LibraryTests/LibraryTests.csproj -c Release -f net11.0 --filter FullyQualifiedName~DiscUtilsFsTest
+```
+
+Repeat the managed tests for net10.0 and Windows net48. The Release build also supports the native opt-in tests below. On Linux and FreeBSD, `bash Tests/MountFuseTests/live-discutilsfs.sh net11.0` checks the actual CLI's help/version and failed mount; set `DISCUTILS_LIVE_FUSE=1` for foreground read-only and writable image mounts with disposable backing data. On Windows, use an unused drive letter and disposable images to check Dokan, Ctrl+C, read-only and direct-write behavior, NTFS streams and `-n`.
+
 ## Tests
 
-After the solution build and package check, CI runs each project against its own assembly in `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
+After the solution build and package check, CI runs each project against its own assembly. Most projects share `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
 
 | Project | Windows | Linux and macOS |
 | --- | --- | --- |
 | LibraryTests, RegistrationTests | net46, net48, net10.0, net11.0 | net10.0, net11.0 |
-| CorpusTests (its self-tests) | net10.0, net11.0 | net10.0, net11.0 |
+| CorpusTests and CorpusTests.Ext4 (dataset-independent tests) | net10.0, net11.0 | net10.0, net11.0 |
 | SourceGeneratorTests | net11.0 | net11.0 |
+| MountFuseTests | Build only | net10.0, net11.0 on Linux. Build only on macOS. |
 
 To reproduce a CI framework group after the Release build, use a fresh results directory, for example `pwsh -File tools/Invoke-CiTests.ps1 -Framework net10.0 -ResultsDirectory ./TestResults/local-run`. To verify its summary after running **all** frameworks for the host, pass `-Summary` with the same directory. For portable targeted verification:
 
@@ -71,7 +84,7 @@ Keep reference images read-only; use disposable images for mutation and native c
 
 ### Corpus sets
 
-`Tests/CorpusTests.Btrfs`, `.ExFat`, `.Ext4`, `.Fat`, `.Iso9660`, `.Lvm`, `.Partitions`, `.SquashFs`, `.Udf` and `.Xfs` read a set of small images each, made with Linux, and compare every object with what Linux shows. [Tests/CorpusTests](Tests/CorpusTests) has the shared part and its self-tests. CI has no sets: it runs the self-tests, and the format projects are skipped without a set. They need modern .NET, so they say nothing about net46 and net48.
+`Tests/CorpusTests.Btrfs`, `.ExFat`, `.Ext4`, `.Fat`, `.Iso9660`, `.Lvm`, `.Partitions`, `.SquashFs`, `.Udf` and `.Xfs` read a set of small images each, made with Linux, and compare every object with what Linux shows. [Tests/CorpusTests](Tests/CorpusTests) has the shared part and its self-tests. CI has no sets: it runs the shared self-tests and the dataset-independent Ext4 tests. The corpus cases in the Ext4 project are explicitly skipped without a set. The other format projects are built in CI and run separately during dataset qualification. They need modern .NET, so they say nothing about net46 and net48.
 
 The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-Fixtures): the manifests are in Git, and the listings and images are release files. In a checkout, `python tools/corpus/common/fetch.py squashfs` downloads those of one format beside its manifests. Its `docs/using-the-sets.md` says what a reader has to do with a fixture, and `Guide.cs` follows it.
 
@@ -131,3 +144,13 @@ Follow [.editorconfig](.editorconfig) even for style rules configured as suggest
 Build output paths and package generation are defined in the shared MSBuild props/targets, including `LocalNuGetPath` when configured. Release library builds generate packages with the LTRData.DiscUtils prefix. The [publish workflow](.github/workflows/publish-nuget.yml) is the authoritative automation entry point; building packages does not authorize publishing, signing policy changes or release tags.
 
 Report the SDK, OS, configuration, target framework, exact commands and skipped tests. Compilation alone does not demonstrate format interoperability, crash durability or actual mounted behavior.
+
+### MountFuse verification
+
+Run `dotnet test Tests/MountFuseTests -c Release` on Linux or FreeBSD for callback and disposable image tests. This project uses its own `bin/Release/<framework>` directory. The managed tests require no mount permissions. The CI runner includes these tests on supported hosts.
+
+Run `bash Tests/MountFuseTests/mount-guard-tests.sh` to check cleanup against simulated Linux and FreeBSD mount tables without mounting anything. The live script requires an exact FUSE source name, a unique unchanged record, a running child and matching fixture bytes before unmounting. If the platform omits the source name, cleanup refuses to unmount.
+
+After building, `bash Tests/MountFuseTests/live.sh net10.0` checks native mount failure handling. It requires a loadable libfuse3 and the timeout utility. Set `DISCUTILS_LIVE_FUSE=1` to also run foreground mount cycles with disposable FAT and NTFS volumes and the test-only rename provider. These checks require a C compiler, /dev/fuse, mount permissions and fusermount3 on Linux or umount on FreeBSD. Use a private local TMPDIR permitted by the host mount policy, such as a directory under `$XDG_RUNTIME_DIR` on Linux. Inspect any retained mount point reported by the script before cleanup.
+
+The NTFS tests seed hard links directly in the image because the adapter does not implement `link(2)`. They check stream enumeration, data shared across names, link counts, alternate stream creation and deletion, and rejected mutations while a stream is open. The host reopens the writable image to compare file IDs and contents. A separate read-only mount checks rejected changes and byte-for-byte image preservation. FUSE can deliver release after close returns. The client allows up to 50 retries at 10 ms intervals for a transient `EBUSY` on a subsequent open or unlink. Conflict checks while the descriptor remains open must return `EBUSY` immediately.

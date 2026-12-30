@@ -54,3 +54,21 @@ writer.WriteLine("Hello from DiscUtils!");
 ## Documentation
 
 [Repository and capability matrix](https://github.com/LTRData/DiscUtils) · [Wiki](https://github.com/LTRData/DiscUtils/wiki) · [Migration guide](https://github.com/LTRData/DiscUtils/wiki/Migration-from-DiscUtils-to-LTRData.DiscUtils) · [Format registration and Native AOT](https://github.com/LTRData/DiscUtils/blob/HEAD/docs/native-aot-format-registration.md)
+
+
+## Open files
+
+Serialize operations on a filesystem instance, including asynchronous operations
+and operations on different streams. Each open stream has its own access rights
+and position. Open streams for the same file share its content and length, and
+follow the file when it is renamed.
+
+Deleting an open file or overwriting it as the destination of a copy or move
+throws an `IOException`. Close all streams for the destination before retrying.
+Disposing the filesystem invalidates all its open file streams. Flush forwards
+to the backing stream. Durability depends on that stream and the storage device.
+
+If a backing write fails during a file move or resize, dispose the filesystem
+and inspect the image before resuming writes. The current instance prevents
+further file I/O and metadata publication from open streams. Depending on when
+the write failed, the image may require repair.

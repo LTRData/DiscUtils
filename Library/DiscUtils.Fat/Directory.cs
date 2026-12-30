@@ -30,8 +30,8 @@ namespace DiscUtils.Fat;
 internal class Directory : IDisposable
 {
     private readonly Stream _dirStream;
-    private readonly Directory _parent;
-    private readonly long _parentId;
+    private Directory _parent;
+    private long _parentId;
     private long _endOfEntries;
 
     private readonly Dictionary<long, DirectoryEntry> _entries;
@@ -125,6 +125,9 @@ internal class Directory : IDisposable
             }
         }
     }
+
+    internal bool IsCurrentEntry(long id, DirectoryEntry entry)
+        => _entries.TryGetValue(id, out var current) && ReferenceEquals(current, entry);
 
     public DirectoryEntry GetEntry(long id)
     {
@@ -220,10 +223,12 @@ internal class Directory : IDisposable
         }
 
         var newEntry = new DirectoryEntry(newChild.ParentsChildEntry, fatFileName);
-        AddEntry(newEntry);
+        var newSlot = AddEntry(newEntry);
 
         var newParentEntry = new DirectoryEntry(SelfEntry, FatFileName.ParentEntryName);
         newChild.ParentEntry = newParentEntry;
+        newChild._parent = this;
+        newChild._parentId = newSlot;
     }
 
     internal long FindVolumeId()
@@ -299,23 +304,42 @@ internal class Directory : IDisposable
 
         if ((mode is FileMode.Open or FileMode.OpenOrCreate or FileMode.Create or FileMode.Truncate or FileMode.Append) && exists)
         {
-            var stream = new FatFileStream(FileSystem, this, fileId, fileAccess);
-            if (mode == FileMode.Create || mode == FileMode.Truncate)
+            if (mode is FileMode.Create or FileMode.Truncate &&
+                (!FileSystem.CanWrite || (fileAccess & FileAccess.Write) == 0))
             {
-                stream.SetLength(0);
-            }
-            else if (mode == FileMode.Append)
-            {
-                stream.Seek(0, SeekOrigin.End);
+                throw new IOException("The file cannot be truncated without write access");
             }
 
-            HandleAccessed(forWrite: false);
+            var stream = FileSystem.AcquireOpenFile(this, fileId, fileAccess);
+            try
+            {
+                if (mode == FileMode.Create || mode == FileMode.Truncate)
+                {
+                    stream.SetLength(0);
+                }
+                else if (mode == FileMode.Append)
+                {
+                    stream.Seek(0, SeekOrigin.End);
+                }
 
-            return stream;
+                HandleAccessed(forWrite: false);
+
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
 
         if ((mode is FileMode.OpenOrCreate or FileMode.CreateNew or FileMode.Create) && !exists)
         {
+            if (!FileSystem.CanWrite)
+            {
+                throw new IOException("The file cannot be created on a read-only filesystem");
+            }
+
             FatFileName fatFileName;
             try
             {
@@ -337,7 +361,7 @@ internal class Directory : IDisposable
 
             fileId = AddEntry(newEntry);
 
-            return new FatFileStream(FileSystem, this, fileId, fileAccess);
+            return FileSystem.AcquireOpenFile(this, fileId, fileAccess);
         }
 
         // Should never get here...
@@ -375,10 +399,14 @@ internal class Directory : IDisposable
             throw new IOException("Attempt to delete unknown directory entry");
         }
 
+        var entry = _entries[id];
+        if (releaseContents)
+        {
+            FileSystem.CheckFileNotOpen(entry);
+        }
+
         try
         {
-            var entry = _entries[id];
-
             var entryCount = entry.EntryCount;
 
             _dirStream.Position = id;
