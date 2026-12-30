@@ -210,7 +210,10 @@ public sealed class DiagnosticsTests : IDisposable
     {
         var report = new CorpusDiagnostics(_made.Folder, _made.Set(), false);
         Directory.CreateDirectory(Path.Combine(_made.Folder, CorpusDiagnostics.FileName));
-        Assert.ThrowsAny<IOException>(() => report.Write([], Baseline.Empty, false));
+        // Moving a file onto an existing directory is an I/O failure on Unix,
+        // but Windows can report access denied instead.
+        var error = Record.Exception(() => report.Write([], Baseline.Empty, false));
+        Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
         Assert.Empty(Directory.GetFiles(_made.Folder, "*.tmp"));
     }
 

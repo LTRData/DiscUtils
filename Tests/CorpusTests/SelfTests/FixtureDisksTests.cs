@@ -77,8 +77,10 @@ public sealed class FixtureDisksTests
     public void FailureStopsAcquisitionAndPreservesTheOpeningError(bool failOnRead)
     {
         var error = new IOException("opening the second file");
-        var first = new ImageStream(DynamicImage());
-        using var second = new ImageStream([], error);
+        var bytes = DynamicImage();
+        var first = new ImageStream(bytes);
+        // Pass the VHDX length preflight so the injected read failure is actually reached.
+        using var second = new ImageStream(bytes, error);
         FixtureImage[] images = [new("a", "image"), new("b", "journal"), new("c", "pv")];
         var caught = Assert.Throws<IOException>(() => FixtureDisks.Open(images, file => file switch
         {
@@ -107,7 +109,7 @@ public sealed class FixtureDisksTests
         var prior = new IOException("first close");
         var first = new ImageStream(bytes, closeError: prior);
         var second = new ImageStream(bytes);
-        var last = new ImageStream([], read, multiple ? pending : null);
+        var last = new ImageStream(bytes, read, multiple ? pending : null);
         FixtureImage[] images = [new("a", "image"), new("b", "pv"), new("c", "pv")];
         var error = Assert.Throws<AggregateException>(() => FixtureDisks.Open(images, file => file switch
         {
@@ -151,7 +153,8 @@ public sealed class FixtureDisksTests
         File.WriteAllBytes(path, bad);
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            Assert.Throws<EndOfStreamException>(() => FixtureDisks.Open(fixture));
+            // A truncated header can be rejected before attempting to read it.
+            Assert.ThrowsAny<IOException>(() => FixtureDisks.Open(fixture));
             using var reopened = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
             Assert.Equal(bad.Length, reopened.Length);
         }
