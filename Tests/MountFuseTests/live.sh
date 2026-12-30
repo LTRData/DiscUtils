@@ -33,6 +33,7 @@ for operation in create truncate; do
 done
 timeout -k 3 15 dotnet "$host" failure "$point" "$marker"
 vacant
+bash "$(dirname "$0")/live-discutilsfs.sh" "${1:-net10.0}"
 if [[ ${DISCUTILS_LIVE_FUSE:-0} != 1 || ! -c /dev/fuse ]]; then
     echo "Live mounts skipped. Require DISCUTILS_LIVE_FUSE=1 and /dev/fuse."
     exit 0
