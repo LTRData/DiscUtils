@@ -35,6 +35,9 @@ internal sealed class LogEntry
 {
     public const int LogSectorSize = 4 * Sizes.OneKiB;
 
+    // Largest 4 KiB-aligned entry size representable in a managed byte[] (below Array.MaxLength / Int32.MaxValue).
+    internal const uint MaxSupportedEntryLength = 0x7FFFF000u;
+
     private readonly List<Descriptor> _descriptors = [];
     private readonly LogEntryHeader _header;
 
@@ -46,6 +49,8 @@ internal sealed class LogEntry
     }
 
     public ulong FlushedFileOffset => _header.FlushedFileOffset;
+
+    public uint EntryLength => _header.EntryLength;
 
     public bool IsEmpty => _descriptors.Count == 0;
 
@@ -83,8 +88,9 @@ internal sealed class LogEntry
         }
     }
 
-    public static bool TryRead(Stream logStream, out LogEntry entry)
+    public static bool TryRead(Stream logStream, Guid expectedLogGuid, out LogEntry entry)
     {
+        var logLength = logStream.Length;
         var position = logStream.Position;
 
         var bytesToRead = LogEntryHeader.ByteCount;
@@ -98,8 +104,39 @@ internal sealed class LogEntry
         var header = new LogEntryHeader();
         header.ReadFrom(headerBuffer);
 
-        if (!header.IsValid)
+        if (!header.IsValid
+            || header.SequenceNumber == 0
+            || header.Reserved != 0
+            || header.EntryLength < LogSectorSize
+            || header.EntryLength % LogSectorSize != 0
+            || (ulong)header.EntryLength > (ulong)logLength
+            || header.Tail % LogSectorSize != 0
+            || (ulong)header.Tail >= (ulong)logLength
+            || header.FlushedFileOffset % (ulong)Sizes.OneMiB != 0
+            || header.FlushedFileOffset > (ulong)long.MaxValue
+            || header.LastFileOffset % (ulong)Sizes.OneMiB != 0
+            || header.LastFileOffset > (ulong)long.MaxValue)
         {
+            entry = null;
+            return false;
+        }
+
+        var descriptorEnd = 64UL + (ulong)header.DescriptorCount * 32UL;
+        var dataPosUlong = ((descriptorEnd + (ulong)LogSectorSize - 1UL) / (ulong)LogSectorSize) * (ulong)LogSectorSize;
+        if (dataPosUlong > header.EntryLength)
+        {
+            entry = null;
+            return false;
+        }
+
+        if (header.EntryLength > MaxSupportedEntryLength)
+        {
+            if (expectedLogGuid != Guid.Empty && header.LogGuid == expectedLogGuid)
+            {
+                throw new IOException(
+                    $"Unsupported VHDX log entry length ({header.EntryLength} bytes) exceeds maximum supported in-memory size");
+            }
+
             entry = null;
             return false;
         }
@@ -124,7 +161,7 @@ internal sealed class LogEntry
             return false;
         }
 
-        var dataPos = MathUtilities.RoundUp((int)header.DescriptorCount * 32 + 64, LogSectorSize);
+        var dataPos = checked((int)dataPosUlong);
 
         var descriptors = new List<Descriptor>();
         for (var i = 0; i < header.DescriptorCount; ++i)
@@ -139,6 +176,12 @@ internal sealed class LogEntry
                     descriptor = new ZeroDescriptor();
                     break;
                 case Descriptor.DataDescriptorSignature:
+                    if ((ulong)dataPos + LogSectorSize > (ulong)entryLength)
+                    {
+                        entry = null;
+                        return false;
+                    }
+
                     descriptor = new DataDescriptor(logEntryBuffer, dataPos);
                     dataPos += LogSectorSize;
                     break;
@@ -155,6 +198,12 @@ internal sealed class LogEntry
             }
 
             descriptors.Add(descriptor);
+        }
+
+        if (dataPos != entryLength)
+        {
+            entry = null;
+            return false;
         }
 
         entry = new LogEntry(position, header, descriptors);
@@ -205,7 +254,11 @@ internal sealed class LogEntry
 
         public override bool IsValid(ulong sequenceNumber)
         {
-            return SequenceNumber == sequenceNumber;
+            return SequenceNumber == sequenceNumber
+                   && FileOffset % LogSectorSize == 0
+                   && ZeroLength % LogSectorSize == 0
+                   && FileOffset <= (ulong)long.MaxValue
+                   && ZeroLength <= (ulong)long.MaxValue - FileOffset;
         }
 
         public override void WriteData(Stream target)
@@ -272,6 +325,8 @@ internal sealed class LogEntry
         public override bool IsValid(ulong sequenceNumber)
         {
             return SequenceNumber == sequenceNumber
+                   && FileOffset % LogSectorSize == 0
+                   && FileOffset <= (ulong)long.MaxValue - LogSectorSize
                    && _offset + LogSectorSize <= _data.Length
                    &&
                    EndianUtilities.ToUInt32LittleEndian(_data, _offset + LogSectorSize - 4) ==
