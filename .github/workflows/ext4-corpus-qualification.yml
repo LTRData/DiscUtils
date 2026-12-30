@@ -1,0 +1,47 @@
+name: Ext4 comparative corpus qualification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  qualification-smoke:
+    # Keep this pre-release comparison scoped to the draft qualification PR.
+    if: github.event.pull_request.number == 154
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      OBSERVER_SHA: 0a2e6c0d3f407dcc3fa54116792df6ae458ae22d
+      DATASET_SHA: f93e3389d37c66c5746b9fdc19ed76b48fbf4b5d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LordMike/DiscUtils-Test-Fixtures
+          ref: f93e3389d37c66c5746b9fdc19ed76b48fbf4b5d
+          path: qualification-fixtures
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Compare pinned smoke corpus
+        shell: pwsh
+        run: |
+          ./Tests/CorpusTests/Invoke-Ext4Comparison.ps1 -BaseSha $env:BASE_SHA -ObserverSha $env:OBSERVER_SHA -DatasetRoot "$env:GITHUB_WORKSPACE/qualification-fixtures" -DatasetRevision $env:DATASET_SHA -Fixtures @('ext4-1k-blocks','ext4-1k-bigalloc','ext4-1k-bigalloc-meta-bg') -Reports "$env:RUNNER_TEMP/ext-qualification"
+      - name: Preserve qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext4-comparative-smoke
+          path: ${{ runner.temp }}/ext-qualification
+          if-no-files-found: warn
+          retention-days: 7

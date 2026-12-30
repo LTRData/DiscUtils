@@ -84,7 +84,7 @@ Keep reference images read-only; use disposable images for mutation and native c
 
 ### Corpus sets
 
-`Tests/CorpusTests.Btrfs`, `.ExFat`, `.Ext4`, `.Fat`, `.Iso9660`, `.Lvm`, `.Partitions`, `.SquashFs`, `.Udf` and `.Xfs` read a set of small images each, made with Linux, and compare every object with what Linux shows. [Tests/CorpusTests](Tests/CorpusTests) has the shared part and its self-tests. CI has no sets: it runs the shared self-tests and the dataset-independent Ext4 tests. The corpus cases in the Ext4 project are explicitly skipped without a set. The other format projects are built in CI and run separately during dataset qualification. They need modern .NET, so they say nothing about net46 and net48.
+`Tests/CorpusTests.Btrfs`, `.ExFat`, `.Ext4`, `.Fat`, `.Iso9660`, `.Lvm`, `.Partitions`, `.SquashFs`, `.Udf` and `.Xfs` read a set of small images each, made with Linux, and compare every object with what Linux shows. [Tests/CorpusTests](Tests/CorpusTests) has the shared part and its self-tests. Regular build CI has no sets: it runs the shared self-tests and the dataset-independent Ext4 tests. The corpus cases in the Ext4 project are explicitly skipped without a set. The other format projects are built in CI and run separately during dataset qualification. They need modern .NET, so they say nothing about net46 and net48.
 
 The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-Fixtures): the manifests are in Git, and the listings and images are release files. In a checkout, `python tools/corpus/common/fetch.py squashfs` downloads those of one format beside its manifests. Its `docs/using-the-sets.md` says what a reader has to do with a fixture, and `Guide.cs` follows it.
 
@@ -97,6 +97,8 @@ The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-F
 | `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. Unknown, duplicate or blank selections are errors. |
 | `DISCUTILS_CORPUS_<FORMAT>_ONLY` | Select fixtures for one format, overriding the global selection. A format with this setting must have a dataset. |
 | `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | `1`: fail when this format is absent instead of skipping and disallow writing the known-failure baseline. Use for qualification. |
+| `DISCUTILS_CORPUS_COMPARISON` | `1`: explicit report-only comparison, never writes the project baseline; requires a pinned inventory, isolated worker and a fresh report folder. |
+| `DISCUTILS_CORPUS_<FORMAT>_INVENTORY` / `_INVENTORY_SHA256` | JSONL inventory and its SHA-256 digest. Each row pins the format, fixture name, raw manifest SHA-256 and ordered case IDs. |
 | `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
 | `DISCUTILS_CORPUS_DIAGNOSTICS` | Set to `1` with `DISCUTILS_CORPUS_REPORT` for the optional [diagnostic report](#corpus-diagnostics). |
 | `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
@@ -108,6 +110,18 @@ dotnet test Tests/CorpusTests.SquashFs/CorpusTests.SquashFs.csproj -c Release -f
 ```
 
 A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With a fixture selection only the lines of those fixtures change. For qualification, set the format's required flag (e.g. `DISCUTILS_CORPUS_EXT4_REQUIRED=1`), leave `DISCUTILS_CORPUS_BASELINE` unset, verify the pinned fixture inventory, and give each run a distinct report directory. A missing dataset then fails instead of producing skipped tests.
+
+### Comparative Ext4 qualification
+
+The draft Ext4 qualification PR has a separate, deliberately small three-fixture CI comparison. The script `Tests/CorpusTests/Invoke-Ext4Comparison.ps1` uses temporary Git worktrees and the fixture checkout's existing fetcher, and checks the exact catalog revision and selected manifest blobs before fetching assets. It runs:
+
+* A: base reader with the pinned PR #144 Ext4 adapter and the reconciled shared framework.
+* B: candidate reader with the identical reference adapter and shared framework.
+* C: candidate reader with its native Ext4 adapter and that shared framework.
+
+A/B isolate reader changes, whereas C has different observable capabilities and must be reviewed independently. Each cell requires the exact selected fixture and case roster, both reference-validation facts, successful test execution, matching inventory and asset hashes, and complete matching report identity. `reader-changes.tsv` lists changed A/B verdict/kind/answer rows; per-cell `results.tsv`, complete differences, identity and completion records remain available. No baseline is updated. A green report-only job means evidence collection completed; wrong, untested and incomplete observations still require review. The CI smoke roster is not the full qualification inventory.
+
+For other report-only runs, supply a separately reviewed inventory with uppercase manifest SHA-256 and cases in manifest order, sorted by fixture name ordinally; supply its SHA-256 independently. Set the format required flag, comparison mode, and a fresh report folder. The runner checks stored and decoded asset lengths and hashes, rejects ambiguous asset resolution, and rechecks input identities at completion. Do not equate complete evidence collection with a passing corpus or a release authorization.
 
 ### Corpus diagnostics
 

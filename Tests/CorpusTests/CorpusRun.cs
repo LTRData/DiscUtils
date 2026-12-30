@@ -31,7 +31,7 @@ public sealed class CorpusRun<TFormat> : IDisposable
     /// <summary>Made by xunit for the class of a format's tests.</summary>
     public CorpusRun()
     {
-        if (WritesBaseline && (ComparisonOnly || CorpusSet.IsRequired(Format.Name)))
+        if (WritesBaseline && (ComparisonOnly || Environment.GetEnvironmentVariable(CorpusSet.Variable(Format.Name) + "_REQUIRED") == "1"))
         {
             throw new InvalidOperationException("Required corpus qualification cannot write the known-failure baseline.");
         }
