@@ -161,9 +161,9 @@ public unsafe partial class PhysicalDeviceStream : FileStream
         else
         {
             Console.WriteLine("Warning: Disk size query not supported on this platform. Assuming end seek position as length.");
-            
+
             length = Seek(0, SeekOrigin.End);
-            
+
             Seek(0, SeekOrigin.Begin);
 
             return length;
