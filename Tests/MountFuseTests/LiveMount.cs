@@ -17,6 +17,13 @@ internal static class LiveMount
 {
     public static int Main(string[] args)
     {
+        if (args is ["missing-layout", "create" or "truncate"])
+        {
+            using var callbacks = new CallbackTests();
+            callbacks.CheckMissingNativeLayout(args[1] == "create");
+            return 0;
+        }
+
         if (args is not [var mode, var mount, var marker] || mode is not ("failure" or "rw" or "ro" or "identity" or "ntfs" or "ntfs-ro"))
         {
             return 2;
@@ -73,7 +80,7 @@ internal static class LiveMount
             using var reopened = new FatFileSystem(copy);
             using var file = reopened.OpenFile("FINAL.TXT", FileMode.Open, FileAccess.Read);
             using var reader = new StreamReader(file);
-            return reader.ReadToEnd() == "abcd" ? 0 : 1;
+            return reader.ReadToEnd() == "abcdXY" ? 0 : 1;
         }
 
         return mode == "ro" && bytes.AsSpan().SequenceEqual(image.ToArray()) ? 0 : 1;
@@ -120,7 +127,7 @@ internal static class LiveMount
 
         foreach (var path in new[] { "DATA/BASE.TXT", "DATA/ALIAS.TXT" })
         {
-            if (!reopened.ReadAllBytes(path).AsSpan().SequenceEqual("Base"u8) ||
+            if (!reopened.ReadAllBytes(path).AsSpan().SequenceEqual("BaseXY"u8) ||
                 !reopened.ReadAllBytes($"{path}:extra").AsSpan().SequenceEqual("stX"u8) ||
                 reopened.FileExists($"{path}:temp"))
             {

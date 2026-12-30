@@ -25,6 +25,7 @@ public partial class FuseDiscUtils : IFuseOperations
     private readonly HashSet<Handle> handles = [];
     private readonly ILogger logger;
     private bool uncertain;
+    private bool directWriteOnly;
 
     private sealed class Handle(object owner, string path, Stream? stream, FileAccess access, bool append, FileAccess granted)
     {
@@ -156,7 +157,15 @@ public partial class FuseDiscUtils : IFuseOperations
         => fuse_conn_info.want &= ~FuseCapabilities.WritebackCache;
 
     void IFuseOperations.Init(ref FuseConnInfo fuse_conn_info, ref FuseConfig config)
-        => Init(ref fuse_conn_info);
+    {
+        lock (gate)
+        {
+            Init(ref fuse_conn_info);
+            // Standalone callbacks have no negotiated protocol and need no native layout.
+            directWriteOnly = fuse_conn_info.proto_major != 0 &&
+                RuntimeInformation.IsOSPlatform(OSPlatform.Create("FREEBSD"));
+        }
+    }
 
     /// <inheritdoc/>
     public PosixResult Access(ReadOnlyNativeMemory<byte> fileNamePtr, PosixAccessMode mask)
@@ -217,11 +226,21 @@ public partial class FuseDiscUtils : IFuseOperations
                 }
                 else
                 {
+                    // FreeBSD may omit O_APPEND and read partial blocks on write-only opens.
+                    // Resolve the native layout before OpenData can create or truncate a file.
+                    var prepared = info;
+                    if (directWriteOnly && (info.flags & PosixOpenFlags.AccessModes) == PosixOpenFlags.Write)
+                    {
+                        prepared.options |= FuseFileInfoOptions.direct_io;
+                    }
+
                     var result = OpenData(path, create ? info.flags | PosixOpenFlags.Create : info.flags, out handle);
                     if (result != PosixResult.Success || handle is null)
                     {
                         return result;
                     }
+
+                    info = prepared;
                 }
 
                 handles.Add(handle);

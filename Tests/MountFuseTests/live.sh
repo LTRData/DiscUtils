@@ -28,6 +28,9 @@ cleanup() {
 trap cleanup EXIT
 [[ $system == Linux || $system == FreeBSD ]]
 [[ $point != *[[:space:]]* && $point != *\\* ]] && vacant || exit 1
+for operation in create truncate; do
+    timeout -k 3 30 dotnet "$host" missing-layout "$operation"
+done
 timeout -k 3 15 dotnet "$host" failure "$point" "$marker"
 vacant
 if [[ ${DISCUTILS_LIVE_FUSE:-0} != 1 || ! -c /dev/fuse ]]; then
@@ -69,6 +72,7 @@ for mode in rw ro identity ntfs ntfs-ro; do
             printf d >> DATA.TXT
             mv DATA.TXT FINAL.TXT
             [[ $(cat FINAL.TXT) == abcd ]]
+            "$3" fat
             mkdir SUB
             rmdir SUB
         else

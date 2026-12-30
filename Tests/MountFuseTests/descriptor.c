@@ -95,6 +95,20 @@ static int check_contents(const char *path, const char *expected)
     return 0;
 }
 
+static int check_append(const char *path, const char *expected)
+{
+    int fd = open_after_close(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    char byte;
+    CHECK(read(fd, &byte, 1) == -1 && errno == EBADF);
+    CHECK(write(fd, "X", 1) == 1);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(write(fd, "Y", 1) == 1);
+    CHECK(fsync(fd) == 0);
+    CHECK(close(fd) == 0);
+    return check_contents(path, expected);
+}
+
 static int check_ntfs(int read_only)
 {
     struct stat base, alias, stream;
@@ -146,6 +160,8 @@ static int check_ntfs(int read_only)
     CHECK(stat("DROP.TXT", &alias) == -1 && errno == ENOENT);
     CHECK(stat("BASE.TXT", &base) == 0 && base.st_nlink == 2);
     CHECK(check_contents("BASE.TXT", "Base") == 0);
+    CHECK(check_append("ALIAS.TXT", "BaseXY") == 0);
+    CHECK(check_contents("BASE.TXT", "BaseXY") == 0);
     CHECK(check_contents("ALIAS.TXT:extra", "stX") == 0);
     return 0;
 }
@@ -155,6 +171,11 @@ int main(int argc, char **argv)
     if (argc == 1)
     {
         return check_mock();
+    }
+
+    if (argc == 2 && !strcmp(argv[1], "fat"))
+    {
+        return check_append("FINAL.TXT", "abcdXY");
     }
 
     if (argc == 2 && (!strcmp(argv[1], "ntfs") || !strcmp(argv[1], "ntfs-ro")))

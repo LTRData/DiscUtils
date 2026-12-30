@@ -323,6 +323,96 @@ public sealed class CallbackTests : IDisposable
         Assert.Equal(new byte[] { 1, 2, 4 }, bytes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WriteOnlyCreateAndAppendPreserveAccessAndContents(bool ntfs)
+    {
+        using var image = new MemoryStream();
+        var geometry = Geometry.FromCapacity(16L * 1024 * 1024);
+        using DiscFileSystem fs = ntfs
+            ? NtfsFileSystem.Format(image, "", geometry, 0, geometry.TotalSectorsLong)
+            : FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "FUSETEST   ");
+        using IFuseOperations api = new FuseDiscUtils(fs, FuseDiscUtilsOptions.LeaveFSOpen);
+        var name = Name("/DATA.TXT");
+        var create = Info(PosixOpenFlags.Write);
+        Assert.Equal(PosixResult.Success, api.Create(name, 0, ref create));
+        Assert.Equal(PosixResult.Success, api.Write(default, Buffer([1, 2, 3]), 0, out var written, ref create));
+        Assert.Equal(3, written);
+        Assert.Equal(PosixResult.EBADF, api.Read(default, Buffer([0]), 0, out _, ref create));
+        Assert.Equal(PosixResult.Success, api.Release(default, ref create));
+
+        var append = Info(PosixOpenFlags.Write | PosixOpenFlags.Append);
+        Assert.Equal(PosixResult.Success, api.Open(name, ref append));
+        Assert.Equal(PosixResult.EBADF, api.Read(default, Buffer([0]), 0, out _, ref append));
+        Assert.Equal(PosixResult.Success, api.Write(default, Buffer([4]), 0, out written, ref append));
+        Assert.Equal(1, written);
+        Assert.Equal(PosixResult.Success, api.Release(default, ref append));
+        Assert.Equal([1, 2, 3, 4], fs.ReadAllBytes("DATA.TXT"));
+    }
+
+    // Run each operation in a fresh process. FuseDotNet caches layout initialization failures.
+    internal void CheckMissingNativeLayout(bool create)
+    {
+        var attempted = false;
+        NativeLibrary.SetDllImportResolver(typeof(FuseFileInfo).Assembly, (name, _, _) =>
+        {
+            if (name.Contains("fuse", StringComparison.OrdinalIgnoreCase))
+            {
+                attempted = true;
+                throw new DllNotFoundException(name);
+            }
+
+            return IntPtr.Zero;
+        });
+
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "FUSETEST   ");
+        using IFuseOperations api = new FuseDiscUtils(fs, FuseDiscUtilsOptions.LeaveFSOpen);
+        var path = Name("/DATA.TXT");
+        var flags = create ? PosixOpenFlags.Write : PosixOpenFlags.Write | PosixOpenFlags.Truncate;
+        var connection = new FuseConnInfo();
+        FuseConfig config = default;
+        foreach (var negotiated in new[] { false, true })
+        {
+            if (!create)
+            {
+                fs.WriteAllBytes("DATA.TXT", [1, 2, 3]);
+            }
+
+            if (negotiated)
+            {
+                Unsafe.AsRef(in connection.proto_major) = 7;
+            }
+
+            api.Init(ref connection, ref config);
+            var info = Info(flags);
+            var result = create ? api.Create(path, 0, ref info) : api.Open(path, ref info);
+            if (negotiated && OperatingSystem.IsFreeBSD())
+            {
+                Assert.True(attempted);
+                Assert.Equal(PosixResult.EIO, result);
+                Assert.Null(info.Context);
+                if (create)
+                {
+                    Assert.False(fs.FileExists("DATA.TXT"));
+                }
+                else
+                {
+                    Assert.Equal([1, 2, 3], fs.ReadAllBytes("DATA.TXT"));
+                }
+            }
+            else
+            {
+                Assert.False(attempted);
+                Assert.Equal(PosixResult.Success, result);
+                Assert.Equal(PosixResult.Success, api.Release(path, ref info));
+                Assert.Empty(fs.ReadAllBytes("DATA.TXT"));
+                fs.DeleteFile("DATA.TXT");
+            }
+        }
+    }
+
     private sealed class FaultingImage : MemoryStream
     {
         public bool FailNextWrite { get; set; }
