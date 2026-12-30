@@ -113,13 +113,13 @@ A test is a fixture. It is read in a child process, so a reader that hangs, cras
 
 ### Comparative Ext4 qualification
 
-The draft Ext4 qualification PR has a separate, deliberately small three-fixture CI comparison. The script `Tests/CorpusTests/Invoke-Ext4Comparison.ps1` uses temporary Git worktrees and the fixture checkout's existing fetcher, and checks the exact catalog revision and selected manifest blobs before fetching assets. It runs:
+The draft Ext4 qualification PR has two separate CI comparisons: the deliberately small three-fixture smoke set and an 18-fixture representative set. The script `Tests/CorpusTests/Invoke-Ext4Comparison.ps1` uses temporary Git worktrees and the fixture checkout's existing fetcher, and checks the exact catalog revision and selected manifest blobs before fetching assets. It runs:
 
 * A: base reader with the pinned PR #144 Ext4 adapter and the reconciled shared framework.
 * B: candidate reader with the identical reference adapter and shared framework.
-* C: candidate reader with its native Ext4 adapter and that shared framework.
+* E: candidate reader with its native Ext4 adapter and that shared framework.
 
-A/B isolate reader changes, whereas C has different observable capabilities and must be reviewed independently. Each cell requires the exact selected fixture and case roster, both reference-validation facts, successful test execution, matching inventory and asset hashes, and complete matching report identity. `reader-changes.tsv` lists changed A/B verdict/kind/answer rows; per-cell `results.tsv`, complete differences, identity and completion records remain available. No baseline is updated. A green report-only job means evidence collection completed; wrong, untested and incomplete observations still require review. The CI smoke roster is not the full qualification inventory.
+A/B isolate reader changes, whereas E has different observable capabilities and must be reviewed independently. Each cell requires the exact selected fixture and case roster, both reference-validation facts, successful test execution, matching inventory and asset hashes, and complete matching report identity. `reader-changes.tsv` lists changed A/B verdict/kind/answer rows; `reader-field-changes.tsv` separately lists added and removed exact field-difference rows; per-cell `results.tsv`, complete differences, identity and completion records remain available. No baseline is updated. A green report-only job means evidence collection completed; wrong, untested and incomplete observations still require review. The CI smoke roster is not the full qualification inventory.
 
 For other report-only runs, supply a separately reviewed inventory with uppercase manifest SHA-256 and cases in manifest order, sorted by fixture name ordinally; supply its SHA-256 independently. Set the format required flag, comparison mode, and a fresh report folder. The runner checks stored and decoded asset lengths and hashes, rejects ambiguous asset resolution, and rechecks input identities at completion. Do not equate complete evidence collection with a passing corpus or a release authorization.
 

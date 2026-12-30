@@ -159,20 +159,20 @@ function Invoke-Cell {
     foreach ($line in Get-Content -LiteralPath $results | Select-Object -Skip 1) {
         $fields = $line.Split("`t")
         Assert-Equal $fields.Count 8 "$Name verdict columns"
-        $cases.Add("$($fields[0])/$( $fields[1])", [pscustomobject]@{
+        $cases.Add("$($fields[0])/$($fields[1])", [pscustomobject]@{
             Verdict = $fields[3]; Kinds = $fields[4]; Answer = $fields[5]
         })
     }
     Write-Host "$Name completed: $($complete.VerdictCounts | ConvertTo-Json -Compress); fully observed=$($complete.FullyObserved)"
-    [pscustomobject]@{ Identity = $identity; Completion = $complete; Cases = $cases }
+    [pscustomobject]@{ Identity = $identity; Completion = $complete; Cases = $cases; Folder = $folder }
 }
 
 try {
     $a = Invoke-Cell 'a-base-reference' $BaseSha $true
     $b = Invoke-Cell 'b-candidate-reference' $candidate $true
-    $c = Invoke-Cell 'c-candidate-native' $candidate $false
+    $e = Invoke-Cell 'e-candidate-native' $candidate $false
     Assert-Equal $a.Identity.CorpusHash $b.Identity.CorpusHash 'A/B corpus'
-    Assert-Equal $a.Identity.CorpusHash $c.Identity.CorpusHash 'A/C corpus'
+    Assert-Equal $a.Identity.CorpusHash $e.Identity.CorpusHash 'A/E corpus'
     Assert-Equal $a.Identity.ObserverRevision $b.Identity.ObserverRevision 'A/B observer'
     Assert-Equal $a.Identity.BaselineHash $b.Identity.BaselineHash 'A/B reference baseline'
     $keys = [string[]] @(@($a.Cases.Keys) + @($b.Cases.Keys) | Select-Object -Unique)
@@ -186,7 +186,37 @@ try {
     }
     @("# fixture/case`tbase verdict|kinds|answer`tcandidate verdict|kinds|answer") + @($changes) |
         Set-Content -LiteralPath (Join-Path $Reports 'reader-changes.tsv') -Encoding utf8NoBOM
-    Write-Host "A/B changed case rows: $(@($changes | Where-Object { $_ }).Count). C uses different observation capabilities; review independently."
+    # Retain exact field-level differences, even when the case verdict and kinds did not change.
+    $detail = Join-Path $Reports 'reader-field-changes.tsv'
+    "fixture`tchange`tcase`tpath`tfield`twhat" | Set-Content -LiteralPath $detail -Encoding utf8NoBOM
+    $resolved = 0
+    $added = 0
+    foreach ($name in $names) {
+        $oldPath = Join-Path $a.Folder "differences/$name.tsv"
+        $newPath = Join-Path $b.Folder "differences/$name.tsv"
+        $oldRows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $newRows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        if (Test-Path -LiteralPath $oldPath) {
+            foreach ($line in Get-Content -LiteralPath $oldPath) { [void] $oldRows.Add($line) }
+        }
+        if (Test-Path -LiteralPath $newPath) {
+            foreach ($line in Get-Content -LiteralPath $newPath) { [void] $newRows.Add($line) }
+        }
+        $oldOnly = [string[]] @($oldRows | Where-Object { -not $newRows.Contains($_) })
+        $newOnly = [string[]] @($newRows | Where-Object { -not $oldRows.Contains($_) })
+        [Array]::Sort($oldOnly, [StringComparer]::Ordinal)
+        [Array]::Sort($newOnly, [StringComparer]::Ordinal)
+        $resolved += $oldOnly.Count
+        $added += $newOnly.Count
+        if ($oldOnly.Count -ne 0) {
+            $oldOnly | ForEach-Object { "$name`tremoved`t$_" } | Add-Content -LiteralPath $detail -Encoding utf8NoBOM
+        }
+        if ($newOnly.Count -ne 0) {
+            $newOnly | ForEach-Object { "$name`tadded`t$_" } | Add-Content -LiteralPath $detail -Encoding utf8NoBOM
+        }
+    }
+
+    Write-Host "A/B changed case rows: $(@($changes | Where-Object { $_ }).Count); field differences removed=$resolved, added=$added. E uses different observation capabilities; review independently."
 } finally {
     foreach ($key in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($key, $previous[$key])
