@@ -578,53 +578,9 @@ public sealed class DiskImageFile : VirtualDiskLayer
             theOwnership = Ownership.Dispose;
         }
 
-        var fileStream = _logicalStream as SparseStream ?? SparseStream.FromStream(_logicalStream, Ownership.None);
-        var validator = BuildBatAllocationValidator();
-        var contentStream = new ContentStream(fileStream,
-            _fileStream.CanWrite, _batStream, _freeSpace, _metadata, Capacity, theParent, theOwnership, validator);
+        var contentStream = new ContentStream(SparseStream.FromStream(_logicalStream, Ownership.None),
+            _fileStream.CanWrite, _batStream, _freeSpace, _metadata, Capacity, theParent, theOwnership);
         return new AligningStream(contentStream, Ownership.Dispose, (int)_metadata.LogicalSectorSize);
-    }
-
-    private BatAllocationValidator BuildBatAllocationValidator()
-    {
-        var structuralExtents = new List<StreamExtent>
-        {
-            new(0, Sizes.OneMiB)
-        };
-
-        if (_header.LogLength > 0)
-        {
-            structuralExtents.Add(new StreamExtent((long)_header.LogOffset, _header.LogLength));
-        }
-
-        foreach (var entry in _regionTable.Regions.Values)
-        {
-            if (entry.Length > 0)
-            {
-                structuralExtents.Add(new StreamExtent(entry.FileOffset, entry.Length));
-            }
-        }
-
-        _batStream.Position = 0;
-        var batData = _batStream.ReadExactly((int)_batStream.Length);
-        var blockSize = (long)_metadata.FileParameters.BlockSize;
-        var chunkSize = (1L << 23) * _metadata.LogicalSectorSize;
-        var chunkRatio = (int)(chunkSize / blockSize);
-
-        var batExtents = new Dictionary<long, StreamExtent>();
-        var totalEntries = batData.Length / 8;
-        for (var i = 0; i < totalEntries; i++)
-        {
-            var entry = EndianUtilities.ToUInt64LittleEndian(batData, i * 8);
-            var filePos = (long)((entry >> 20) & 0xFFFFFFFFFFFUL) * Sizes.OneMiB;
-            if (filePos != 0)
-            {
-                var length = i % (chunkRatio + 1) == chunkRatio ? Sizes.OneMiB : blockSize;
-                batExtents[i] = new StreamExtent(filePos, length);
-            }
-        }
-
-        return new BatAllocationValidator(structuralExtents, batExtents);
     }
 
     /// <summary>

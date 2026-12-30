@@ -352,10 +352,6 @@ public sealed class Disk : VirtualDisk
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static Disk InitializeFixed(Stream stream, Ownership ownsStream, long capacity, Geometry? geometry)
     {
-        var initialLength = stream.CanSeek ? stream.Length : 0;
-        var requiresExplicitZero = RequiresExplicitZeroOnFixedInit(stream);
-        var dirtyPreExistingLimit = PrepareFixedStreamPreExistingRange(stream, capacity, initialLength);
-
         var diskImageFile = DiskImageFile.InitializeFixed(stream, ownsStream, capacity, geometry);
 
         var disk = new Disk(diskImageFile, Ownership.Dispose);
@@ -372,9 +368,12 @@ public sealed class Disk : VirtualDisk
 
             var thisChunkSize = Math.Min(chunkSize, capacity - virtualOffset);
 
-            var numBlocks = (int)(thisChunkSize / blockSize);
+            var numBlocks = thisChunkSize / blockSize;
 
-            chunk.AllocateFixedBlocks(numBlocks, dirtyPreExistingLimit, requiresExplicitZero);
+            for (var blockIndex = 0; blockIndex < numBlocks; blockIndex++)
+            {
+                chunk.AllocateSpaceForBlock(blockIndex);
+            }
         }
 
         return disk;
@@ -391,12 +390,6 @@ public sealed class Disk : VirtualDisk
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static async ValueTask<Disk> InitializeFixedAsync(Stream stream, Ownership ownsStream, long capacity, Geometry? geometry, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var initialLength = stream.CanSeek ? stream.Length : 0;
-        var requiresExplicitZero = RequiresExplicitZeroOnFixedInit(stream);
-        var dirtyPreExistingLimit = await PrepareFixedStreamPreExistingRangeAsync(stream, capacity, initialLength, cancellationToken).ConfigureAwait(false);
-
         var diskImageFile = await DiskImageFile.InitializeFixedAsync(stream, ownsStream, capacity, geometry, cancellationToken).ConfigureAwait(false);
 
         var disk = new Disk(diskImageFile, Ownership.Dispose);
@@ -413,73 +406,15 @@ public sealed class Disk : VirtualDisk
 
             var thisChunkSize = Math.Min(chunkSize, capacity - virtualOffset);
 
-            var numBlocks = (int)(thisChunkSize / blockSize);
+            var numBlocks = thisChunkSize / blockSize;
 
-            await chunk.AllocateFixedBlocksAsync(numBlocks, dirtyPreExistingLimit, requiresExplicitZero, cancellationToken).ConfigureAwait(false);
+            for (var blockIndex = 0; blockIndex < numBlocks; blockIndex++)
+            {
+                await chunk.AllocateSpaceForBlockAsync(blockIndex, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         return disk;
-    }
-
-    private static bool RequiresExplicitZeroOnFixedInit(Stream stream)
-    {
-        return stream is not SparseStream and not MemoryStream and not FileStream;
-    }
-
-    private static long PrepareFixedStreamPreExistingRange(Stream stream, long capacity, long initialLength)
-    {
-        if (initialLength <= Sizes.OneMiB)
-        {
-            return 0;
-        }
-
-        if (stream is SparseStream sparse)
-        {
-            var toClear = Math.Min(initialLength, capacity) - Sizes.OneMiB;
-            var pos = Sizes.OneMiB;
-            while (toClear > 0)
-            {
-                var step = (int)Math.Min(toClear, int.MaxValue);
-                sparse.Position = pos;
-                sparse.Clear(step);
-                pos += step;
-                toClear -= step;
-            }
-
-            return 0;
-        }
-
-        return initialLength;
-    }
-
-    private static async ValueTask<long> PrepareFixedStreamPreExistingRangeAsync(
-        Stream stream,
-        long capacity,
-        long initialLength,
-        CancellationToken cancellationToken)
-    {
-        if (initialLength <= Sizes.OneMiB)
-        {
-            return 0;
-        }
-
-        if (stream is SparseStream sparse)
-        {
-            var toClear = Math.Min(initialLength, capacity) - Sizes.OneMiB;
-            var pos = Sizes.OneMiB;
-            while (toClear > 0)
-            {
-                var step = (int)Math.Min(toClear, int.MaxValue);
-                sparse.Position = pos;
-                await sparse.ClearAsync(step, cancellationToken).ConfigureAwait(false);
-                pos += step;
-                toClear -= step;
-            }
-
-            return 0;
-        }
-
-        return initialLength;
     }
 
     /// <summary>
