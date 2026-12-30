@@ -249,6 +249,7 @@ public sealed class DiagnosticsTests : IDisposable
 
         var rows = File.ReadLines(path).Select(line => JsonNode.Parse(line)!.AsObject()).ToList();
         Assert.Equal("run", (string?)rows[0]["Kind"]);
+        Assert.Contains(rows[0]["Problems"]!.AsArray(), problem => ((string?)problem)?.Contains("unknown", StringComparison.Ordinal) == true);
         Assert.Equal(["faulted", "missing", "unmatched", "cancelledBeforeStart"],
             rows.Skip(1).Take(4).Select(row => (string?)row["State"]));
         Assert.Equal("end", (string?)rows[^1]["Kind"]);

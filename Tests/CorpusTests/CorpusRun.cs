@@ -24,19 +24,41 @@ public sealed class CorpusRun<TFormat> : IDisposable
     private readonly string? _baselineFile = CorpusTests.Baseline.FileOf(typeof(TFormat).Assembly);
     private readonly FileStream? _baselineLock;
     private CorpusDiagnostics? _diagnostics;
+    private readonly QualificationIdentity? _identity;
     private Exception? _diagnosticError;
     private Task _reading = Task.CompletedTask;
 
     /// <summary>Made by xunit for the class of a format's tests.</summary>
     public CorpusRun()
     {
-        if (WritesBaseline && Environment.GetEnvironmentVariable(CorpusSet.Variable(Format.Name) + "_REQUIRED") == "1")
+        if (WritesBaseline && (ComparisonOnly || CorpusSet.IsRequired(Format.Name)))
         {
             throw new InvalidOperationException("Required corpus qualification cannot write the known-failure baseline.");
         }
 
         _baselineLock = WritesBaseline ? Baseline.LockForWriting(_baselineFile) : null;
         Baseline = Baseline.Load(_baselineFile);
+        if (ComparisonOnly)
+        {
+            var prefix = CorpusSet.Variable(Format.Name);
+            if (Environment.GetEnvironmentVariable(prefix + "_REQUIRED") != "1" || WritesBaseline ||
+                Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_INPROCESS") == "1" ||
+                ReportFolder is not { } folder || _baselineFile is not { } baseline ||
+                Environment.GetEnvironmentVariable(prefix + "_INVENTORY") is not { Length: > 0 } inventory ||
+                Environment.GetEnvironmentVariable(prefix + "_INVENTORY_SHA256") is not { Length: 64 } hash)
+            {
+                throw new InvalidOperationException("Report-only comparison requires an isolated, required format, a report folder, a baseline and a pinned inventory.");
+            }
+
+            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any())
+            {
+                throw new IOException($"Comparison report folder must be fresh: {folder}");
+            }
+
+            _identity = new QualificationIdentity(Set, inventory, hash, baseline);
+            _identity.Record(folder, Set, typeof(TFormat).Assembly);
+        }
+
         _results = new(Start);
     }
 
@@ -50,6 +72,9 @@ public sealed class CorpusRun<TFormat> : IDisposable
 
     /// <summary>Whether the known failures are written from this run, and not compared with it.</summary>
     internal static bool WritesBaseline => Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_BASELINE") == "write";
+
+    /// <summary>Collects comparison verdicts without accepting them as known failures.</summary>
+    internal static bool ComparisonOnly => Environment.GetEnvironmentVariable("DISCUTILS_CORPUS_COMPARISON") == "1";
 
     /// <summary>Waits for what the reader did with a fixture. The first call starts the reading of all.</summary>
     public Task<FixtureResult> Result(string fixture) => _results.Value[fixture].Task;
@@ -84,6 +109,7 @@ public sealed class CorpusRun<TFormat> : IDisposable
         }
 
         WriteDiagnostics(results, written);
+        _identity?.Complete(ReportFolder!, Set, results);
     }
 
     private void WriteDiagnostics(List<FixtureResult> results, bool written)
@@ -113,7 +139,8 @@ public sealed class CorpusRun<TFormat> : IDisposable
         if (folder is not null)
         {
             // Two frameworks can run at the same time.
-            CorpusReport.Write(folder, Format, results, Baseline, after);
+            CorpusReport.Write(folder, Format, results, Baseline, after,
+                fullDifferences: ComparisonOnly, narrowed: Set.Selection.Count != 0);
         }
 
         if (WritesBaseline)

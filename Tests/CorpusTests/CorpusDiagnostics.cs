@@ -52,7 +52,7 @@ internal sealed class CorpusDiagnostics
     {
         var byName = results.ToDictionary(r => r.Fixture.Name, StringComparer.Ordinal);
         var missing = _set.Missing.ToLookup(item => item.Fixture, item => item.File, StringComparer.Ordinal);
-        var names = _fixtures.Keys.Concat(missing.Select(group => group.Key)).Concat(_set.Selection)
+        var names = _fixtures.Keys.Concat(missing.Select(group => group.Key)).Concat(_set.Scope.Selected)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal);
         var states = new Dictionary<string, int>();
         var attempts = 0;
@@ -63,7 +63,7 @@ internal sealed class CorpusDiagnostics
         writer.WriteLine(HalfPairs.ToJson(new
         {
             Kind = "run", Version = 1, Run = _run, _set.Format, Runtime = Environment.Version.ToString(),
-            InProcess = _here, Narrowed = _set.Selection.Count != 0, Runnable = _fixtures.Count
+            InProcess = _here, Narrowed = _set.Selection.Count != 0, Runnable = _fixtures.Count, _set.Scope.Problems
         }));
 
         foreach (var name in names)
@@ -72,7 +72,7 @@ internal sealed class CorpusDiagnostics
             byName.TryGetValue(name, out var result);
             var state = diagnostic?.State switch
             {
-                null => missing.Contains(name) ? "missing" : "unmatched",
+                null => missing.Contains(name) ? "missing" : _set.Scope.Names.Contains(name) && _set.Scope.Errors.ContainsKey(name) ? "invalidInput" : "unmatched",
                 "queued" => "cancelledBeforeStart",
                 var value => value
             };

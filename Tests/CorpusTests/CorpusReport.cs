@@ -14,7 +14,7 @@ internal static class CorpusReport
 {
     private const int DifferencesPerFixture = 10_000;
 
-    public static void Write(string folder, ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, Baseline after)
+    public static void Write(string folder, ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, Baseline after, bool fullDifferences = false, bool? narrowed = null)
     {
         var differences = Path.Combine(folder, "differences");
         if (Directory.Exists(differences))
@@ -28,14 +28,18 @@ internal static class CorpusReport
             .Prepend("# fixture\tcase\texpected\tverdict\tkinds\tanswer\tproven\tknown"));
         foreach (var result in results.Where(r => r.Cases.Any(c => c.Differences.Count > 0)))
         {
-            File.WriteAllLines(Path.Combine(differences, result.Fixture.Name + ".tsv"), result.Cases
-                .SelectMany(c => c.Differences).Distinct()
-                .Take(DifferencesPerFixture)
+            var rows = result.Cases.SelectMany(c => c.Differences).Distinct();
+            if (!fullDifferences)
+            {
+                rows = rows.Take(DifferencesPerFixture);
+            }
+
+            File.WriteAllLines(Path.Combine(differences, result.Fixture.Name + ".tsv"), rows
                 .Select(d => $"{string.Join(',', d.Cases.DefaultIfEmpty(Judge.NoCase))}\t{Escape(d.Path)}\t{d.Field}\t{Escape(d.What)}"));
         }
 
         after.Write(Path.Combine(folder, Baseline.FileName));
-        File.WriteAllLines(Path.Combine(folder, "summary.md"), Summary(format, results, before));
+        File.WriteAllLines(Path.Combine(folder, "summary.md"), Summary(format, results, before, narrowed ?? CorpusSet.IsNarrowed));
     }
 
     private static string Row(FixtureResult result, CaseVerdict verdict, Baseline before)
@@ -45,7 +49,7 @@ internal static class CorpusReport
             known is null ? "" : known.Proven ? "proven" : "unproven", before.Has(result.Fixture.Name, verdict.Case) ? "known" : "");
     }
 
-    private static IEnumerable<string> Summary(ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before)
+    private static IEnumerable<string> Summary(ICorpusFormat format, IReadOnlyList<FixtureResult> results, Baseline before, bool narrowed)
     {
         var verdicts = results.SelectMany(r => r.Cases).ToList();
         yield return $"# {format.Name}";
@@ -88,7 +92,7 @@ internal static class CorpusReport
             yield return $"- {name} {change.Case}: {change.Before} -> {change.Now}";
         }
 
-        var stale = CorpusSet.IsNarrowed ? [] : before.Fixtures.Except(results.Select(r => r.Fixture.Name)).ToList();
+        var stale = narrowed ? [] : before.Fixtures.Except(results.Select(r => r.Fixture.Name)).ToList();
         foreach (var name in stale)
         {
             yield return $"- {name}: listed, and not in the set";

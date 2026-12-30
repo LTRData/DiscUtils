@@ -40,7 +40,7 @@ public abstract class CorpusTest<TFormat>(CorpusRun<TFormat> run) : IClassFixtur
     protected async Task Judge(string fixture)
     {
         var result = await run.Result(fixture);
-        if (!CorpusRun<TFormat>.WritesBaseline)
+        if (!CorpusRun<TFormat>.WritesBaseline && !CorpusRun<TFormat>.ComparisonOnly)
         {
             result.AssertMatchesBaseline(run.Baseline);
         }
@@ -50,6 +50,7 @@ public abstract class CorpusTest<TFormat>(CorpusRun<TFormat> run) : IClassFixtur
     protected static void CheckSet()
     {
         var set = CorpusRun<TFormat>.Set;
+        Assert.True(set.Scope.Problems.Count == 0, Shown($"{set.Scope.Problems.Count} corpus discovery problems:", set.Scope.Problems));
         Assert.True(set.Missing.Count == 0, Shown($"{set.Missing.Count} files are missing:", [.. set.Missing.Select(m => $"{m.File} of {m.Fixture}")]));
         Assert.NotEmpty(set.Fixtures);
     }

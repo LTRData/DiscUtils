@@ -88,6 +88,7 @@ public sealed class CorpusSetTests : IDisposable
     [InlineData("_REQUIRED", "1")]
     [InlineData("_ONLY", "a")]
     [InlineData("_IMAGES", "missing-images")]
+    [InlineData("_INVENTORY", "inventory.jsonl")]
     public void RequiredFormatWithoutDatasetDoesNotSkip(string suffix, string value)
     {
         const string format = "qualification-unconfigured";
@@ -139,7 +140,12 @@ public sealed class CorpusSetTests : IDisposable
     {
         _made.Add("a", "{'open':'ok','cases':[]}", [TemporarySet.Volume]);
         var set = _made.Set(only: selection.Split(';'));
-        Assert.Throws<InvalidDataException>(() => set.Fixtures);
+        Assert.NotEmpty(set.Scope.Problems);
+        Assert.True(set.Fixtures.Count <= 1);
+        if (selection.Length == 0)
+        {
+            Assert.Empty(set.Fixtures);
+        }
     }
 
     [Fact]
