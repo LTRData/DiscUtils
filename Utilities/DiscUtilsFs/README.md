@@ -13,7 +13,7 @@ Development guidance: [AGENTS.md](../../AGENTS.md), [BUILD.md](../../BUILD.md), 
 | Platform | Mount backend | Native requirements |
 | --- | --- | --- |
 | Windows | [DiscUtils.MountDokan](../../Integrations/DiscUtils.MountDokan) | A compatible Dokan 2.x driver/runtime installed separately. |
-| Linux | [DiscUtils.MountFuse](../../Integrations/DiscUtils.MountFuse) | FUSE 3, kernel FUSE support and mount permissions. |
+| Linux | [DiscUtils.MountFuse](../../Integrations/DiscUtils.MountFuse) | FUSE 3, kernel FUSE support and mount permissions; a loadable `libfuse3.so` (usually provided by the distribution's FUSE development package). |
 | FreeBSD | DiscUtils.MountFuse | FUSE 3 and kernel FUSE support; use a modern .NET build on x64. |
 
 See [FuseDotNet](https://github.com/LTRData/FuseDotNet) for its native platform mappings and library-loading requirements. Access to raw devices also requires the appropriate device permissions.

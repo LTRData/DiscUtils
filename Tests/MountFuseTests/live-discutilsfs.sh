@@ -17,6 +17,12 @@ system=$(uname -s)
 source "$here/mount-guard.sh"
 
 cleanup() {
+    local result=$?
+    if [[ $result != 0 ]]; then
+        for log in "$work/stdout" "$work/stderr"; do
+            if [[ -f $log ]]; then cat "$log" >&2; fi
+        done
+    fi
     if [[ -n $child ]]; then
         unmount_owned || true
         kill "$child" 2>/dev/null || true
@@ -34,9 +40,14 @@ trap cleanup EXIT
 
 # Test the no-source forwarding path without requiring a mount.
 timeout -k 3 15 dotnet "$cli" -h > "$work/stdout" 2> "$work/stderr"
-grep -F 'DiscUtilsFs' "$work/stdout"
+grep -Fi 'usage: DiscUtilsFs' "$work/stdout"
 timeout -k 3 15 dotnet "$cli" -V > "$work/stdout" 2> "$work/stderr"
 grep -F 'DiscUtilsFs version:' "$work/stdout"
+grep -Fi 'FUSE library version' "$work/stdout"
+status=0
+timeout -k 3 15 dotnet "$cli" "$work/nonexistent" > "$work/stdout" 2> "$work/stderr" || status=$?
+[[ $status == 1 ]] # libfuse rejects the nonexistent mountpoint during argument parsing.
+vacant
 
 # Exercise the real failed-mount path. A generic HResult or a false success is incorrect.
 status=0

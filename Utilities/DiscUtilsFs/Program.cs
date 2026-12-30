@@ -313,7 +313,15 @@ mountdir    Directory where to mount the file system.
 
                 logger?.Debug($"Now calling Fuse to mount the file system.");
 
-                return RunFuseMount(() => fuse_discutils.Mount(fuse_args, logger), logger);
+                try
+                {
+                    fuse_discutils.Mount(fuse_args, logger);
+                    return ReportFuseMountResult(null, logger);
+                }
+                catch (FuseMountException ex)
+                {
+                    return ReportFuseMountResult(ex, logger);
+                }
             }
             else
             {
@@ -373,22 +381,19 @@ mountdir    Directory where to mount the file system.
             .Prepend(typeof(Program).Assembly.GetName().Name ?? "DiscUtilsFs");
 
     // Report the libfuse main result verbatim, including unknown future result values.
-    internal static int RunFuseMount(Action mount, ConsoleLogger? logger)
+    internal static int ReportFuseMountResult(FuseMountException? failure, ConsoleLogger? logger)
     {
-        try
+        if (failure is null)
         {
-            mount();
             Console.WriteLine("Dismounted.");
             logger?.Debug("Dismounted.");
             return 0;
         }
-        catch (FuseMountException ex)
-        {
-            Console.ForegroundColor = ConsoleColor.Red;
-            Console.Error.WriteLine($"Error: {ex.Message}");
-            Console.ResetColor();
-            return (int)ex.Result;
-        }
+
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.Error.WriteLine($"Error: {failure.Message}");
+        Console.ResetColor();
+        return (int)failure.Result;
     }
 
     private class MemoryBasedVirtualFileSystem(VirtualFileSystemOptions options) : VirtualFileSystem(options)

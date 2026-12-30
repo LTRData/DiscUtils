@@ -33,13 +33,8 @@ public class DiscUtilsFsTest
         {
             Console.SetOut(output);
             Console.SetError(error);
-            var result = MountProgram.RunFuseMount(() =>
-            {
-                if (status != 0)
-                {
-                    throw new FuseMountException((FuseMainResult)status);
-                }
-            }, null);
+            var failure = status == 0 ? null : new FuseMountException((FuseMainResult)status);
+            var result = MountProgram.ReportFuseMountResult(failure, null);
 
             Assert.Equal(status, result);
             if (status == 0)
