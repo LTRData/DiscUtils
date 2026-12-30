@@ -79,6 +79,66 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # Compare the exact PR base under the same toolchain without promoting its
+  # candidate baseline or weakening the tracked historical comparison above.
+  pr-base-comparison:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [net10.0, net11.0]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Compare exact pull request base and candidate
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          base_source=$(mktemp -d "$RUNNER_TEMP/ilverify-base.XXXXXX")
+          results="$GITHUB_WORKSPACE/TestResults/ILVerifyPair/$FRAMEWORK"
+          baseline="Tests/NativeAotValidation/Baselines/$FRAMEWORK-linux-x64.json"
+          mkdir -p "$results"
+          cp "$baseline" "$results/tracked-baseline.json"
+          cleanup() {
+            cp "$results/tracked-baseline.json" "$baseline"
+            git worktree remove --force "$base_source"
+          }
+          git worktree add --detach "$base_source" "$BASE_SHA"
+          trap cleanup EXIT
+          bash "$base_source/tools/Invoke-IlValidation.sh" "$FRAMEWORK" linux-x64 "$results/base" --ilverify-generate-baseline
+          cp "$results/base/candidate-baseline.json" "$baseline"
+          bash tools/Invoke-IlValidation.sh "$FRAMEWORK" linux-x64 "$results/candidate" --ilverify-baseline
+      - name: Summarize exact-base comparison
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for summary in TestResults/ILVerifyPair/*/*/summary.md; do
+            if [[ -f "$summary" ]]; then
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: ilverify-pr-base-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/ILVerifyPair/
+          if-no-files-found: warn
+          retention-days: 7
+
   historical-comparison:
     if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-24.04

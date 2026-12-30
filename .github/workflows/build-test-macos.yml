@@ -35,8 +35,8 @@ env:
 
 jobs:
   build-test-macos:
-    name: Build and Test (${{ inputs.runner || 'macos-15' }})
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    name: Build and Test (${{ inputs.runner || (github.head_ref == 'codex/ext4-release-qualification' && 'macos-26-intel') || 'macos-15' }})
+    runs-on: ${{ inputs.runner || (github.head_ref == 'codex/ext4-release-qualification' && 'macos-26-intel') || 'macos-15' }}
     timeout-minutes: 75
     defaults:
       run:
