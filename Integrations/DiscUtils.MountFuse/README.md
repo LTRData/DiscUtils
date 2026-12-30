@@ -12,7 +12,7 @@ dotnet add package LTRData.DiscUtils.MountFuse
 
 ## Requirements and behavior
 
-- A FUSE environment supported by [LTRData.FuseDotNet](https://www.nuget.org/packages/LTRData.FuseDotNet), including its native FUSE dependency and mount permissions.
+- A FUSE environment supported by [LTRData.FuseDotNet](https://www.nuget.org/packages/LTRData.FuseDotNet), including its native FUSE dependency and mount permissions. The adapter references FuseDotNet 3.x.
 - An opened DiscUtils `IFileSystem` and its format package. Framework compatibility alone does not establish native FUSE support on a particular operating system.
 - File writes require a writable filesystem and backing stream, supported adapter operations and suitable mount permissions.
 
@@ -30,6 +30,8 @@ using var operations = new FuseDiscUtils(fileSystem, FuseDiscUtilsOptions.None);
 Constructing the adapter does not mount a filesystem. Configure the mount point and lifetime through FuseDotNet and keep the underlying filesystem/streams alive until unmounted. `AccessCheck` currently throws `NotImplementedException`; several callbacks, including link creation, are not implemented. Filesystem capabilities are an upper bound on what the mounted view can expose.
 
 No adapter format registration is needed. Register storage providers separately only if using DiscUtils automatic detection. This package omits the net46 target used by many other DiscUtils projects.
+
+For a complete command-line mount host built against this adapter, see [DiscUtilsFs](../../Utilities/DiscUtilsFs/README.md).
 
 ## Related packages
 

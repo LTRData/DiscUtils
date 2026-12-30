@@ -4,14 +4,16 @@ Mount a file system from a disk image as a virtual file system. DiscUtils reads 
 
 This is a file-system mount tool. It also provides temporary in-memory and discard file systems.
 
-Development guidance: [AGENTS.md](AGENTS.md), [BUILD.md](BUILD.md), [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md).
+Originally developed in [LTRData/DiscUtilsFs](https://github.com/LTRData/DiscUtilsFs) and imported from [commit b9014830](https://github.com/LTRData/DiscUtilsFs/commit/b90148300e70cb63f0bc51943a3c7c117fcd147a), including the contributions in [PR #1](https://github.com/LTRData/DiscUtilsFs/pull/1). The old repository retains the original history.
+
+Development guidance: [AGENTS.md](../../AGENTS.md), [BUILD.md](../../BUILD.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [ARCHITECTURE.md](../../ARCHITECTURE.md).
 
 ## Requirements and build
 
 | Platform | Mount backend | Native requirements |
 | --- | --- | --- |
-| Windows | [DiscUtils.MountDokan](https://github.com/LTRData/DiscUtils/tree/LTRData.DiscUtils-initial/Integrations/DiscUtils.MountDokan) | A compatible Dokan 2.x driver/runtime installed separately. |
-| Linux | [DiscUtils.MountFuse](https://github.com/LTRData/DiscUtils/tree/LTRData.DiscUtils-initial/Integrations/DiscUtils.MountFuse) | FUSE 3, kernel FUSE support and mount permissions. |
+| Windows | [DiscUtils.MountDokan](../../Integrations/DiscUtils.MountDokan) | A compatible Dokan 2.x driver/runtime installed separately. |
+| Linux | [DiscUtils.MountFuse](../../Integrations/DiscUtils.MountFuse) | FUSE 3, kernel FUSE support and mount permissions. |
 | FreeBSD | DiscUtils.MountFuse | FUSE 3 and kernel FUSE support; use a modern .NET build on x64. |
 
 See [FuseDotNet](https://github.com/LTRData/FuseDotNet) for its native platform mappings and library-loading requirements. Access to raw devices also requires the appropriate device permissions.
@@ -19,12 +21,18 @@ See [FuseDotNet](https://github.com/LTRData/FuseDotNet) for its native platform 
 Use a .NET SDK that supports `net11.0` for the current source tree:
 
 ```sh
-dotnet build DiscUtilsFs/DiscUtilsFs.csproj -c Release -f net10.0
+dotnet build Utilities/DiscUtilsFs/DiscUtilsFs.csproj -c Release -f net10.0
 ```
 
 The project targets `net11.0`, `net10.0`, `netstandard2.1` and `net48`. Select a runnable framework and install a compatible runtime on the target machine; .NET Standard is a compatibility target, not a standalone runtime. FreeBSD handling is compiled into the modern .NET targets.
 
-Build outputs are placed under `Release/<framework>/`. The project directly references `LTRData.DiscUtils`, `LTRData.DiscUtils.MountDokan`, `LTRData.DiscUtils.MountFuse`, `LTRData.FuseDotNet` and `DokanNet` from NuGet.
+Build outputs are placed under `Utilities/Release/<framework>/`. The executable references the in-tree DiscUtils, MountDokan and MountFuse projects. Its external dependencies are FuseDotNet 3.x and DokanNet 2.3.0.3, aligned with the respective adapters. The executable uses the shared DiscUtils file version and remains unsigned and excluded from NuGet packaging. Publish to a dedicated directory for deployment:
+
+```sh
+dotnet publish Utilities/DiscUtilsFs/DiscUtilsFs.csproj -c Release -f net11.0 -o ./publish/DiscUtilsFs
+```
+
+On Linux/FreeBSD, failed FUSE mounts return the libfuse main result (see [FuseDotNet migration guidance](https://github.com/LTRData/FuseDotNet/blob/master/docs/migrating-to-3.0.md)). The result is independent of POSIX errno.
 
 ## Mount modes
 
@@ -40,28 +48,28 @@ Choose one source mode and put the mount point last. Option names are case-sensi
 
 `--part` is required with `--vhd`. Positive values select the **one-based logical-volume order returned by DiscUtils**, which need not equal an OS partition number. Use `--part=0` to detect a file system across the entire disk content.
 
-Supported image/file-system formats and write capabilities come from the restored DiscUtils packages. See the [DiscUtils capability matrix](https://github.com/LTRData/DiscUtils). The mount adapters can expose fewer operations than the underlying file system supports.
+Supported image/file-system formats and write capabilities come from the DiscUtils source revision. See the [DiscUtils capability matrix](../../README.md). The mount adapters can expose fewer operations than the underlying file system supports.
 
 ## Examples
 
 From the repository root, mount the first logical volume of a disk image on Windows at an unused drive letter:
 
 ```powershell
-dotnet .\Release\net10.0\DiscUtilsFs.dll --vhd=C:\Images\disk.vhdx --part=1 R:\
+dotnet .\Utilities\Release\net10.0\DiscUtilsFs.dll --vhd=C:\Images\disk.vhdx --part=1 R:\
 ```
 
 On Linux or FreeBSD, use an existing empty mount directory and foreground operation:
 
 ```sh
-dotnet Release/net10.0/DiscUtilsFs.dll --vhd=disk.vhdx --part=1 -f /path/to/mountpoint
+dotnet Utilities/Release/net10.0/DiscUtilsFs.dll --vhd=disk.vhdx --part=1 -f /path/to/mountpoint
 ```
 
 Other source modes:
 
 ```sh
-dotnet Release/net10.0/DiscUtilsFs.dll --fs=disc.iso -f /path/to/mountpoint
-dotnet Release/net10.0/DiscUtilsFs.dll --wim=install.wim --index=1 -f /path/to/mountpoint
-dotnet Release/net10.0/DiscUtilsFs.dll --tmp -f /path/to/mountpoint
+dotnet Utilities/Release/net10.0/DiscUtilsFs.dll --fs=disc.iso -f /path/to/mountpoint
+dotnet Utilities/Release/net10.0/DiscUtilsFs.dll --wim=install.wim --index=1 -f /path/to/mountpoint
+dotnet Utilities/Release/net10.0/DiscUtilsFs.dll --tmp -f /path/to/mountpoint
 ```
 
 Quote an entire argument when its path contains spaces, for example `"--vhd=C:\Disk Images\disk.vhdx"`.

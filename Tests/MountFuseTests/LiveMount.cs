@@ -17,6 +17,21 @@ internal static class LiveMount
 {
     public static int Main(string[] args)
     {
+        if (args is ["cli-seed", var imagePath, var imageMarker])
+        {
+            using var image = File.Create(imagePath);
+            using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, null);
+            fs.WriteAllBytes("MARK.TXT", Encoding.ASCII.GetBytes(imageMarker));
+            return 0;
+        }
+
+        if (args is ["cli-verify", var resultPath])
+        {
+            using var image = File.OpenRead(resultPath);
+            using var fs = new FatFileSystem(image);
+            return fs.ReadAllBytes("DATA.TXT").AsSpan().SequenceEqual("abcd"u8) ? 0 : 1;
+        }
+
         if (args is ["missing-layout", "create" or "truncate"])
         {
             using var callbacks = new CallbackTests();

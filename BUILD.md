@@ -13,6 +13,18 @@ dotnet build DiscUtils.slnx -c Release --no-restore
 pwsh -File tools/Verify-PackageReadmes.ps1
 ```
 
+## DiscUtilsFs mount utility
+
+[DiscUtilsFs](Utilities/DiscUtilsFs/README.md) builds as part of the solution with the in-tree mounting adapters. Its explicit targets are net11.0, net10.0, netstandard2.1 (compile only) and net48. The executable is unsigned and excluded from NuGet packaging. From the repository root:
+
+```sh
+dotnet msbuild Utilities/DiscUtilsFs/DiscUtilsFs.csproj -p:Configuration=Release -getProperty:TargetFrameworks,SignAssembly,GeneratePackageOnBuild,IsPackable
+dotnet publish Utilities/DiscUtilsFs/DiscUtilsFs.csproj -c Release -f net11.0 -o ./publish/DiscUtilsFs
+dotnet test Tests/LibraryTests/LibraryTests.csproj -c Release -f net11.0 --filter FullyQualifiedName~DiscUtilsFsTest
+```
+
+Repeat the managed tests for net10.0 and Windows net48. The Release build also supports the native opt-in tests below. On Linux and FreeBSD, `bash Tests/MountFuseTests/live-discutilsfs.sh net11.0` checks the actual CLI's help/version and failed mount; set `DISCUTILS_LIVE_FUSE=1` for foreground read-only and writable image mounts with disposable backing data. On Windows, use an unused drive letter and disposable images to check Dokan, Ctrl+C, read-only and direct-write behavior, NTFS streams and `-n`.
+
 ## Tests
 
 After the solution build and package check, CI runs each project against its own assembly. Most projects share `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
