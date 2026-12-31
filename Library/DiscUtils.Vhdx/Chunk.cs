@@ -153,22 +153,39 @@ public sealed class Chunk
     internal PayloadBlockStatus AllocateSpaceForBlock(int block)
     {
         var dataModified = false;
+        var sectorBitmapModified = false;
+        long previousSectorBitmapPos = 0;
 
         var blockEntry = new BatEntry(_batData, block * 8);
+        var previousBlockEntry = blockEntry;
+        var previousStatus = blockEntry.PayloadBlockStatus;
+        var isLocallyZeroed = IsLocallyZeroedState(previousStatus);
+
         if (blockEntry.FileOffsetMB == 0)
         {
-            blockEntry.FileOffsetMB = AllocateSpace((int)_fileParameters.BlockSize, false) / Sizes.OneMiB;
+            blockEntry.FileOffsetMB = AllocateSpace((int)_fileParameters.BlockSize, zero: isLocallyZeroed) / Sizes.OneMiB;
             dataModified = true;
         }
+        else if (isLocallyZeroed)
+        {
+            ClearRange(blockEntry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize);
+        }
 
-        if (blockEntry.PayloadBlockStatus is not PayloadBlockStatus.FullyPresent
+        if (previousStatus is not PayloadBlockStatus.FullyPresent
             and not PayloadBlockStatus.PartiallyPresent)
         {
-            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0)
+            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0
+                && previousStatus == PayloadBlockStatus.NotPresent)
             {
                 if (!HasSectorBitmap)
                 {
-                    SectorBitmapPos = AllocateSpace((int)Sizes.OneMiB, true);
+                    previousSectorBitmapPos = SectorBitmapPos;
+                    SectorBitmapPos = AllocateSpace((int)Sizes.OneMiB, zero: true);
+                    sectorBitmapModified = true;
+                }
+                else
+                {
+                    ClearBlockBitmap(block);
                 }
 
                 blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
@@ -185,8 +202,21 @@ public sealed class Chunk
         {
             blockEntry.WriteTo(_batData, block * 8);
 
-            _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
-            _bat.Write(_batData, 0, _batData.Length);
+            try
+            {
+                _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
+                _bat.Write(_batData, 0, _batData.Length);
+            }
+            catch
+            {
+                previousBlockEntry.WriteTo(_batData, block * 8);
+                if (sectorBitmapModified)
+                {
+                    SectorBitmapPos = previousSectorBitmapPos;
+                }
+
+                throw;
+            }
         }
 
         return blockEntry.PayloadBlockStatus;
@@ -195,22 +225,39 @@ public sealed class Chunk
     internal async ValueTask<PayloadBlockStatus> AllocateSpaceForBlockAsync(int block, CancellationToken cancellationToken)
     {
         var dataModified = false;
+        var sectorBitmapModified = false;
+        long previousSectorBitmapPos = 0;
 
         var blockEntry = new BatEntry(_batData, block * 8);
+        var previousBlockEntry = blockEntry;
+        var previousStatus = blockEntry.PayloadBlockStatus;
+        var isLocallyZeroed = IsLocallyZeroedState(previousStatus);
+
         if (blockEntry.FileOffsetMB == 0)
         {
-            blockEntry.FileOffsetMB = await AllocateSpaceAsync((int)_fileParameters.BlockSize, zero: false, cancellationToken).ConfigureAwait(false) / Sizes.OneMiB;
+            blockEntry.FileOffsetMB = await AllocateSpaceAsync((int)_fileParameters.BlockSize, zero: isLocallyZeroed, cancellationToken).ConfigureAwait(false) / Sizes.OneMiB;
             dataModified = true;
         }
+        else if (isLocallyZeroed)
+        {
+            await ClearRangeAsync(blockEntry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize, cancellationToken).ConfigureAwait(false);
+        }
 
-        if (blockEntry.PayloadBlockStatus is not PayloadBlockStatus.FullyPresent
+        if (previousStatus is not PayloadBlockStatus.FullyPresent
             and not PayloadBlockStatus.PartiallyPresent)
         {
-            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0)
+            if ((_fileParameters.Flags & FileParametersFlags.HasParent) != 0
+                && previousStatus == PayloadBlockStatus.NotPresent)
             {
                 if (!HasSectorBitmap)
                 {
-                    SectorBitmapPos = await AllocateSpaceAsync((int)Sizes.OneMiB, zero: true, cancellationToken).ConfigureAwait(true);
+                    previousSectorBitmapPos = SectorBitmapPos;
+                    SectorBitmapPos = await AllocateSpaceAsync((int)Sizes.OneMiB, zero: true, cancellationToken).ConfigureAwait(false);
+                    sectorBitmapModified = true;
+                }
+                else
+                {
+                    await ClearBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
                 }
 
                 blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
@@ -227,11 +274,95 @@ public sealed class Chunk
         {
             blockEntry.WriteTo(_batData, block * 8);
 
-            _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
-            await _bat.WriteAsync(_batData, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _bat.Position = _chunk * (BlocksPerChunk + 1) * 8;
+                await _bat.WriteAsync(_batData, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                previousBlockEntry.WriteTo(_batData, block * 8);
+                if (sectorBitmapModified)
+                {
+                    SectorBitmapPos = previousSectorBitmapPos;
+                }
+
+                throw;
+            }
         }
 
         return blockEntry.PayloadBlockStatus;
+    }
+
+    private static bool IsLocallyZeroedState(PayloadBlockStatus status)
+        => status is PayloadBlockStatus.Undefined
+            or PayloadBlockStatus.Zero
+            or PayloadBlockStatus.Unmapped;
+
+    private void ClearBlockBitmap(int block)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var bitmap = LoadSectorBitmap();
+        Array.Clear(bitmap, offset, bytesPerBlock);
+        WriteBlockBitmap(block);
+    }
+
+    private async ValueTask ClearBlockBitmapAsync(int block, CancellationToken cancellationToken)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var bitmap = await LoadSectorBitmapAsync(cancellationToken).ConfigureAwait(false);
+        Array.Clear(bitmap, offset, bytesPerBlock);
+        await WriteBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ClearRange(long offset, int sizeBytes)
+    {
+        const int maxChunkBytes = 64 * Sizes.OneKiB;
+        var chunkSize = Math.Min(sizeBytes, maxChunkBytes);
+        var zeroBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+        try
+        {
+            Array.Clear(zeroBuffer, 0, chunkSize);
+            _file.Position = offset;
+
+            var remaining = sizeBytes;
+            while (remaining > 0)
+            {
+                var toWrite = Math.Min(remaining, chunkSize);
+                _file.Write(zeroBuffer, 0, toWrite);
+                remaining -= toWrite;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(zeroBuffer);
+        }
+    }
+
+    private async ValueTask ClearRangeAsync(long offset, int sizeBytes, CancellationToken cancellationToken)
+    {
+        const int maxChunkBytes = 64 * Sizes.OneKiB;
+        var chunkSize = Math.Min(sizeBytes, maxChunkBytes);
+        var zeroBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+        try
+        {
+            Array.Clear(zeroBuffer, 0, chunkSize);
+            _file.Position = offset;
+
+            var remaining = sizeBytes;
+            while (remaining > 0)
+            {
+                var toWrite = Math.Min(remaining, chunkSize);
+                await _file.WriteAsync(zeroBuffer.AsMemory(0, toWrite), cancellationToken).ConfigureAwait(false);
+                remaining -= toWrite;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(zeroBuffer);
+        }
     }
 
     internal byte[] LoadSectorBitmap()
@@ -274,10 +405,10 @@ public sealed class Chunk
             _file.SetLength(pos + sizeBytes);
             _freeSpace.ExtendTo(pos + sizeBytes, false);
         }
-        else if (zero)
+
+        if (zero)
         {
-            _file.Position = pos;
-            _file.Clear(sizeBytes);
+            ClearRange(pos, sizeBytes);
         }
 
         return pos;
@@ -291,10 +422,10 @@ public sealed class Chunk
             _file.SetLength(pos + sizeBytes);
             _freeSpace.ExtendTo(pos + sizeBytes, false);
         }
-        else if (zero)
+
+        if (zero)
         {
-            _file.Position = pos;
-            await _file.ClearAsync(sizeBytes, cancellationToken).ConfigureAwait(false);
+            await ClearRangeAsync(pos, sizeBytes, cancellationToken).ConfigureAwait(false);
         }
 
         return pos;
