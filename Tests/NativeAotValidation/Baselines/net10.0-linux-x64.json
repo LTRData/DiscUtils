@@ -4,7 +4,7 @@
   "runtimeIdentifier": "linux-x64",
   "verifierVersion": "10.0.15",
   "sdkVersion": "11.0.101",
-  "sourceRevision": "0bc671673b7deda24fbc72c87c9029762447cca0",
+  "sourceRevision": "77188d73f99eb1b3485586d86391e2566b0c9a35",
   "assemblies": [
     "DiscUtils",
     "DiscUtils.BootConfig",
@@ -998,7 +998,7 @@
       "method": "DiscUtils.Ext.VfsExtFileSystem::GetInode(uint32, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+InodeRole, bool, [DiscUtils.Ext]DiscUtils.Ext.InodeAttributes&, uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000057"
+        "0x00000065"
       ]
     },
     {
@@ -1016,7 +1016,7 @@
       "method": "DiscUtils.Ext.VfsExtFileSystem::ReadInodeType(uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000039"
+        "0x00000047"
       ]
     },
     {
@@ -1025,7 +1025,7 @@
       "method": "DiscUtils.Fat.Directory::AttachChildDirectory(string, [DiscUtils.Fat]DiscUtils.Fat.Directory)",
       "detail": "Cannot change initonly field outside its .ctor.",
       "offsets": [
-        "0x00000065"
+        "0x00000067"
       ]
     },
     {
@@ -1034,8 +1034,8 @@
       "method": "DiscUtils.Fat.Directory::PopulateNewChildDirectory([DiscUtils.Fat]DiscUtils.Fat.DirectoryEntry)",
       "detail": "Cannot change initonly field outside its .ctor.",
       "offsets": [
-        "0x00000059",
-        "0x0000007F"
+        "0x0000005A",
+        "0x00000080"
       ]
     },
     {
@@ -3266,10 +3266,10 @@
     {
       "assembly": "DiscUtils.Vhdx",
       "code": "Unverifiable",
-      "method": "DiscUtils.Vhdx.LogEntry::TryRead([S.P.CoreLib]System.IO.Stream, [DiscUtils.Vhdx]DiscUtils.Vhdx.LogEntry&)",
+      "method": "DiscUtils.Vhdx.LogEntry::TryRead([S.P.CoreLib]System.IO.Stream, [S.P.CoreLib]System.Guid, [DiscUtils.Vhdx]DiscUtils.Vhdx.LogEntry&)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000010"
+        "0x00000017"
       ]
     },
     {

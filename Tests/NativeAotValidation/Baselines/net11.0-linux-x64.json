@@ -1,10 +1,13 @@
+Warning: truncated output (original token count: 32649)
+Total output lines: 3827
+
 {
   "schemaVersion": 1,
   "targetFramework": "net11.0",
   "runtimeIdentifier": "linux-x64",
   "verifierVersion": "11.0.0",
   "sdkVersion": "11.0.101",
-  "sourceRevision": "0bc671673b7deda24fbc72c87c9029762447cca0",
+  "sourceRevision": "77188d73f99eb1b3485586d86391e2566b0c9a35",
   "assemblies": [
     "DiscUtils",
     "DiscUtils.BootConfig",
@@ -1133,7 +1136,7 @@
       "method": "DiscUtils.Ext.VfsExtFileSystem::GetInode(uint32, [DiscUtils.Ext]DiscUtils.Ext.VfsExtFileSystem+InodeRole, bool, [DiscUtils.Ext]DiscUtils.Ext.InodeAttributes&, uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000057"
+        "0x00000065"
       ]
     },
     {
@@ -1151,13 +1154,13 @@
       "method": "DiscUtils.Ext.VfsExtFileSystem::ReadInodeType(uint32)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000039"
+        "0x00000047"
       ]
     },
     {
       "assembly": "DiscUtils.Fat",
       "code": "BadTypeSpec",
-      "method": "DiscUtils.Fat.ClusterStream::.ctor([DiscUtils.Fat]DiscUtils.Fat.FatFileSystem, [S.P.CoreLib]System.IO.FileAccess, uint32, uint32)",
+      "method": "DiscUtils.Fat.ClusterStream::.ctor([DiscUtils.Fat]DiscUtils.Fat.FatFileSystem, [S.P.CoreLib]System.IO.FileAccess, uint32, uint32, bool)",
       "detail": "The TypeSpec signature encoding is invalid. ([DiscUtils.Streams]<token>)",
       "offsets": [
         "0x00000000"
@@ -1169,7 +1172,7 @@
       "method": "DiscUtils.Fat.Directory::AttachChildDirectory(string, [DiscUtils.Fat]DiscUtils.Fat.Directory)",
       "detail": "Cannot change initonly field outside its .ctor.",
       "offsets": [
-        "0x00000065"
+        "0x00000067"
       ]
     },
     {
@@ -1178,8 +1181,8 @@
       "method": "DiscUtils.Fat.Directory::PopulateNewChildDirectory([DiscUtils.Fat]DiscUtils.Fat.DirectoryEntry)",
       "detail": "Cannot change initonly field outside its .ctor.",
       "offsets": [
-        "0x00000059",
-        "0x0000007F"
+        "0x0000005A",
+        "0x00000080"
       ]
     },
     {
@@ -1763,329 +1766,7 @@
     },
     {
       "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsFileSystem::Detect([S.P.CoreLib]System.IO.Stream)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x0000001E"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsFileSystem::UpdateBiosGeometry([DiscUtils.Core]DiscUtils.Geometry)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000058"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsFileSystemChecker::BuildClusterMap()",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x0000003A"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsFileSystemChecker::DoCheck()",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000018"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsStream::GetContent()",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000034"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.NtfsStream::SetContent(!!0)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000036"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.SecurityDescriptor::CalcHash()",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000009"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.SecurityDescriptors::AddDescriptor([DiscUtils.Core]DiscUtils.Core.WindowsSecurity.AccessControl.RawSecurityDescriptor)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000028",
-        "0x0000016C"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.SecurityDescriptors::Dump([S.P.CoreLib]System.IO.TextWriter, string)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000044"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.SecurityDescriptors::SecurityDescriptorsEqual([DiscUtils.Ntfs]DiscUtils.Ntfs.SecurityDescriptor, [S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x00000018"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.SecurityDescriptors::WriteZeros([DiscUtils.Streams]DiscUtils.Streams.SparseStream, int64, int64)",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x0000000C"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.Ntfs",
-      "code": "Unverifiable",
-      "method": "DiscUtils.Ntfs.StructuredNtfsAttribute`1::Save()",
-      "detail": "Instruction cannot be verified.",
-      "offsets": [
-        "0x0000002C"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.OpticalDisk",
-      "code": "BadTypeSpec",
-      "method": "DiscUtils.OpticalDisk.Mode2Buffer::.ctor([DiscUtils.Streams]DiscUtils.Streams.IBuffer)",
-      "detail": "The TypeSpec signature encoding is invalid. ([DiscUtils.Streams]<token>)",
-      "offsets": [
-        "0x00000000"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "InitOnly",
-      "method": "DiscUtils.ReFs.Mount.BootSector::.ctor([S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
-      "detail": "Cannot change initonly field outside its .ctor.",
-      "offsets": [
-        "0x0000001F"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "InitOnly",
-      "method": "DiscUtils.ReFs.ReFsBootSector::get_Signature()",
-      "detail": "Cannot change initonly field outside its .ctor.",
-      "offsets": [
-        "0x00000000"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.EntryView::get_Key()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.EntryView::get_Value()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.MetadataPage::GetNode()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000019"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.NodeView::get_Item(int32)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000093"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.TreeReader::Rows([DiscUtils.ReFs]DiscUtils.ReFs.Mount.PageRef)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x0000000D"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.TreeReader::Rows([DiscUtils.ReFs]DiscUtils.ReFs.Mount.PageRef, [S.P.CoreLib]System.Threading.CancellationToken, bool)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000036"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.TreeReader::Rows([S.P.CoreLib]System.ReadOnlySpan`1<uint8>, int32)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000017"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.TreeRows::GetEnumerator()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.BTree.TreeRows::get_Current()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.EmbeddedTable::get_Node()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000011"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.EmbeddedTable::get_Payload()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.EmbeddedTable::get_Value()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.EntryLocation::StoredRow([DiscUtils.ReFs]DiscUtils.ReFs.BTree.PageReader)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x0000003A"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::AttributeValue([DiscUtils.ReFs]DiscUtils.ReFs.BTree.EntryView, [DiscUtils.ReFs]DiscUtils.ReFs.Entries.Enums.FileRowKind)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000025",
-        "0x00000039"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::CheckedRunTable([S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x0000001D"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::FindRunTable([DiscUtils.ReFs]DiscUtils.ReFs.Entries.Enums.FileRowKind, uint64)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x0000006C"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::ResidentData([S.P.CoreLib]System.ReadOnlySpan`1<uint8>)",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x0000002A"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::UnnamedStream()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000160",
-        "0x000001C8",
-        "0x00000212",
-        "0x00000268"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecord::get_Rows()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000021"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecordStream::get_ResidentData()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
-      "offsets": [
-        "0x00000006"
-      ]
-    },
-    {
-      "assembly": "DiscUtils.ReFs",
-      "code": "ReturnPtrToStack",
-      "method": "DiscUtils.ReFs.Entries.Files.FileRecordStream::get_RunTable()",
-      "detail": "Return type is ByRef, TypedReference, ArgHandle, or ArgIterator.",
+      "code": "Unverifiab…2649 tokens truncated…edReference, ArgHandle, or ArgIterator.",
       "offsets": [
         "0x00000006"
       ]
@@ -3607,10 +3288,10 @@
     {
       "assembly": "DiscUtils.Vhdx",
       "code": "Unverifiable",
-      "method": "DiscUtils.Vhdx.LogEntry::TryRead([S.P.CoreLib]System.IO.Stream, [DiscUtils.Vhdx]DiscUtils.Vhdx.LogEntry&)",
+      "method": "DiscUtils.Vhdx.LogEntry::TryRead([S.P.CoreLib]System.IO.Stream, [S.P.CoreLib]System.Guid, [DiscUtils.Vhdx]DiscUtils.Vhdx.LogEntry&)",
       "detail": "Instruction cannot be verified.",
       "offsets": [
-        "0x00000010"
+        "0x00000017"
       ]
     },
     {

@@ -19,6 +19,7 @@ on:
       - 'tools/Invoke-IlValidation.sh'
       - 'tools/Compare-IlVerifyDiagnostics/**'
       - 'tools/Test-IlVerify*.sh'
+      - 'tools/Confirm-IlVerifyReviewedDelta.sh'
 
 permissions:
   contents: read
@@ -57,7 +58,9 @@ jobs:
         run: bash tools/Invoke-IlValidation.sh net11.0 linux-x64 TestResults/ILVerify/net11.0 --ilverify-baseline
       - name: Test comparator
         if: ${{ !cancelled() && (steps.net10.outcome == 'success' || steps.net10.outcome == 'failure') }}
-        run: bash tools/Test-IlVerifyComparator.sh
+        run: |
+          bash tools/Test-IlVerifyComparator.sh
+          bash tools/Test-IlVerifyReviewedDelta.sh
       - name: Summarize validation
         if: ${{ !cancelled() }}
         run: |
@@ -80,7 +83,8 @@ jobs:
           retention-days: 7
 
   # Compare the exact PR base under the same toolchain without promoting its
-  # candidate baseline or weakening the tracked historical comparison above.
+  # candidate baseline. An explicitly reviewed PR-specific delta must match
+  # the complete observed changes and the checked-in inventory exactly.
   pr-base-comparison:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
@@ -104,10 +108,12 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           FRAMEWORK: ${{ matrix.framework }}
         run: |
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
           base_source=$(mktemp -d "$RUNNER_TEMP/ilverify-base.XXXXXX")
           results="$GITHUB_WORKSPACE/TestResults/ILVerifyPair/$FRAMEWORK"
           baseline="Tests/NativeAotValidation/Baselines/$FRAMEWORK-linux-x64.json"
@@ -121,7 +127,16 @@ jobs:
           trap cleanup EXIT
           bash "$base_source/tools/Invoke-IlValidation.sh" "$FRAMEWORK" linux-x64 "$results/base" --ilverify-generate-baseline
           cp "$results/base/candidate-baseline.json" "$baseline"
-          bash tools/Invoke-IlValidation.sh "$FRAMEWORK" linux-x64 "$results/candidate" --ilverify-baseline
+          status=0
+          bash tools/Invoke-IlValidation.sh "$FRAMEWORK" linux-x64 "$results/candidate" --ilverify-baseline || status=$?
+          if [[ $status != 0 ]]; then
+            review="Tests/NativeAotValidation/ReviewedDeltas/$PR_NUMBER.json"
+            if [[ $status != 1 || ! -f "$review" ]]; then
+              exit "$status"
+            fi
+            bash tools/Confirm-IlVerifyReviewedDelta.sh "$review" "$results" "$PR_NUMBER" "$BASE_SHA" "$(git rev-parse HEAD)" "$FRAMEWORK"
+            echo "Exact-base delta explicitly reviewed for PR #$PR_NUMBER ($FRAMEWORK)." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Summarize exact-base comparison
         if: ${{ !cancelled() }}
         shell: bash
