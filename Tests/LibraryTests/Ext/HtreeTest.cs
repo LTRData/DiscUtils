@@ -314,6 +314,107 @@ public partial class HtreeTest
         Reject(image);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StaleIndexFlagOnLegacyLinearDirectory(bool listFirst)
+    {
+        var image = LinearRootWithIndexFlag();
+        var original = (byte[])image.Clone();
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        if (listFirst)
+        {
+            Assert.Equal(new[] { "a", "b", "c" }, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        }
+
+        Assert.True(fs.FileExists("a"));
+        Assert.True(fs.FileExists("c"));
+        Assert.False(fs.Exists("missing"));
+        Assert.Equal(11, fs.GetRawFileInfo(["a"u8.ToArray()]).UnixInfo.Inode);
+        Assert.Equal(new[] { "a", "b", "c" }, fs.GetFileSystemEntries("").Select(Path.GetFileName));
+        Assert.Equal(new[] { "a", "b", "c" },
+            fs.GetRawDirectoryEntries([]).Select(entry => Encoding.UTF8.GetString(entry.GetNameBytes())));
+        Assert.Equal(original, image);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StaleIndexFlagDoesNotSkipDamagedLaterRecords(bool rawLookup)
+    {
+        var image = LinearRootWithIndexFlag();
+        var leaf = Data(image, 2);
+        var length = BinaryPrimitives.ReadUInt16LittleEndian(leaf[4..]);
+        Put16(leaf, 4, 0);
+        using var raw = new MemoryStream(image, writable: false);
+        using var fs = new ExtFileSystem(raw);
+        Assert.Throws<IOException>(() => fs.GetFileSystemEntries("").ToArray());
+        if (rawLookup)
+        {
+            Assert.Throws<IOException>(() => fs.GetRawFileInfo(["a"u8.ToArray()]));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => fs.FileExists("a"));
+        }
+
+        Put16(leaf, 4, length);
+        Assert.True(fs.FileExists("a"));
+        Assert.Equal(3, fs.GetFileSystemEntries("").Count());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void MalformedLinearRootDoesNotAuthorizeFallback(int fault)
+    {
+        var image = LinearRootWithIndexFlag();
+        var root = Data(image, 0);
+        switch (fault)
+        {
+            case 0:
+                Put32(root, 24, 0);
+                break;
+            case 1:
+                Put16(root, 28, 0);
+                break;
+            case 2:
+                root[32] = 0;
+                break;
+        }
+
+        Reject(image);
+    }
+
+    [Fact]
+    public void StaleIndexFlagDoesNotAuthorizeChecksummedLinearRoot()
+    {
+        var image = LinearRootWithIndexFlag(checksum: true);
+        Reject(image);
+    }
+
+    /// <summary>Replace the root's dx information with an ordinary live directory entry.</summary>
+    private static byte[] LinearRootWithIndexFlag(bool checksum = false)
+    {
+        var image = Image(checksum: checksum);
+        var root = Data(image, 0);
+        Put16(root, 16, 12);
+        root[24..].Clear();
+        Put32(root, 24, 11);
+        Put16(root, 28, Block - 24 - (checksum ? 12 : 0));
+        root[30] = 1;
+        root[31] = 1;
+        root[32] = (byte)'a';
+        if (checksum)
+        {
+            DirectoryChecksumTest.Protect(root, Seed, 2, 17);
+        }
+
+        return image;
+    }
+
     [Fact]
     public void FullUnusedLeafDoesNotExposeDescendants()
     {

@@ -329,8 +329,28 @@ internal sealed class Htree(SuperBlock superBlock, uint inodeNumber, long blockC
             if (EndianUtilities.ToUInt32LittleEndian(data) != inodeNumber
                 || DirectoryRecord.RecordLength(data) != 12 || data[6] != 1 || data[8] != '.'
                 || parent == 0 || parent > superBlock.InodesCount
-                || data[18] != 2 || data[20] != '.' || data[21] != '.'
-                || (shortened && (checksum || length != data.Length - 16 || EndianUtilities.ToUInt32LittleEndian(data[^4..]) != 0)))
+                || data[18] != 2 || data[20] != '.' || data[21] != '.')
+            {
+                throw Invalid(block, "dot records");
+            }
+
+            // A stale INDEX flag can describe an ordinary linear directory. A
+            // minimal dotdot record followed by a live, structurally valid record
+            // distinguishes this from the usual root with a malformed dx header.
+            // On checksum-free volumes only, let the existing complete linear
+            // scan validate every record and mapping before returning anything.
+            if (!checksum && length == 12)
+            {
+                var record = new DirectoryRecord();
+                if (record.Parse(data[24..], false, true) == null
+                    && record.Inode != 0 && record.Inode <= superBlock.InodesCount
+                    && record.Name is not "." and not "..")
+                {
+                    return Restart(block, "linear directory with index flag");
+                }
+            }
+
+            if (shortened && (checksum || length != data.Length - 16 || EndianUtilities.ToUInt32LittleEndian(data[^4..]) != 0))
             {
                 throw Invalid(block, "dot records");
             }
