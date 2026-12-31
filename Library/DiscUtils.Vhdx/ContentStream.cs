@@ -140,10 +140,15 @@ public sealed class ContentStream : MappedStream
     {
         CheckDisposed();
 
-        return
-            StreamExtent.Intersect(
-                StreamExtent.Union(GetExtentsRaw(start, count), _parentStream.GetExtentsInRange(start, count)),
-                new StreamExtent(start, count));
+        if (start >= _length || count <= 0)
+        {
+            return [];
+        }
+
+        count = Math.Min(count, _length - start);
+        return StreamExtent.Intersect(
+            StreamExtent.Union(GetExtentsRaw(start, count), _parentStream.GetExtentsInRange(start, count)),
+            new StreamExtent(start, count));
     }
 
     public override int Read(byte[] buffer, int offset, int count)

@@ -728,7 +728,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
                 return [.. sparse.GetExtentsInRange(0, end)];
             }
 
-            return [new StreamExtent(0, stream.GetType() == typeof(MemoryStream) ? Math.Min(originalLength, end) : end)];
+            return [new StreamExtent(0, FreeSpaceTable.ExtendsWithZeros(stream) ? Math.Min(originalLength, end) : end)];
         }
 
         // Reuse a single batch. Each consumer finishes its write before advancing.
@@ -890,7 +890,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
         {
             var fileWriteGuidUpdated = ReplayLog();
 
-            _freeSpace = new FreeSpaceTable(_logicalStream.Length);
+            _freeSpace = new FreeSpaceTable(_logicalStream);
             _freeSpace.Reserve(0, Sizes.OneMiB);
             _freeSpace.Reserve((long)_header.LogOffset, _header.LogLength);
 

@@ -386,6 +386,7 @@ public class DifferencingWriteTest
         patch.AsSpan().Fill(0x42);
         using (var disk = new Disk(stream, Ownership.None))
         {
+            var before = stream.BytesWritten;
             disk.Content.Position = DefaultBlockSize + DefaultSectorSize;
             if (path == 0)
             {
@@ -399,6 +400,9 @@ public class DifferencingWriteTest
             {
                 await disk.Content.WriteAsync(patch.AsMemory(), CancellationToken.None);
             }
+
+            // One bounded payload initialization, one BAT entry, one sector.
+            Assert.Equal(DefaultBlockSize + 8 + DefaultSectorSize, stream.BytesWritten - before);
         }
 
         Assert.Equal(expectedLength, stream.Length);
@@ -493,7 +497,7 @@ public class DifferencingWriteTest
         using var reopened = new Disk(stream, Ownership.None);
         reopened.Content.Position = capacity - 1;
         Assert.Equal(0x73, reopened.Content.ReadByte());
-        Assert.Single(reopened.Content.GetExtentsInRange(capacity - 1, 1));
+        Assert.Equal(1, Assert.Single(reopened.Content.GetExtentsInRange(capacity - 1, 512)).Length);
     }
 
     [Theory]
@@ -748,6 +752,43 @@ public class DifferencingWriteTest
         Assert.Equal(0x33, reopened.Content.ReadByte());
     }
 
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(513L)]
+    [InlineData((64L << 40) + 512)]
+    public async Task InvalidCapacityRejectedBeforeWriting(long capacity)
+    {
+        using var stream = new MemoryStream();
+        stream.WriteByte(0x71);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Disk.InitializeFixed(stream, Ownership.None, capacity));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await Disk.InitializeDynamicAsync(stream, Ownership.None, capacity, null, null, default));
+        Assert.Equal(new byte[] { 0x71 }, stream.ToArray());
+    }
+
+    [Fact]
+    public void FailedFirstPayloadPublicationLeavesValidChildBitmap()
+    {
+        using var parent = CreateParentDiskWithPattern(0xAA);
+        using var initial = CreateDifferencingDisk(parent);
+        using var stream = new NonZeroExtendingStream(initial.ToArray(), 0xDE);
+        var bat = GetBatOffset(stream);
+        using (var disk = OpenDifferencingDisk(parent, stream))
+        {
+            stream.FailAt = bat;
+            Assert.Throws<IOException>(() => disk.Content.WriteByte(0x33));
+        }
+
+        Assert.Equal(0UL, ReadRawBatEntry(stream, bat, 0));
+        Assert.Equal(PayloadBlockStatus.FullyPresent, ReadBatStatus(stream, bat, 2048));
+        var length = stream.Length;
+        using var reopened = OpenDifferencingDisk(parent, stream);
+        Assert.Equal(0xAA, reopened.Content.ReadByte());
+        reopened.Content.Position = 0;
+        reopened.Content.WriteByte(0x22);
+        Assert.Equal(length, stream.Length);
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
@@ -911,6 +952,7 @@ public class DifferencingWriteTest
             }
         }
 
+        public long BytesWritten { get; private set; }
         public long FailAt { get; set; } = -1;
         public int PersistBytes { get; set; }
         public CancellationTokenSource? Cancel { get; set; }
@@ -928,6 +970,7 @@ public class DifferencingWriteTest
             }
 
             _inner.Write(buffer, offset, count);
+            BytesWritten += count;
         }
 
         protected override void Dispose(bool disposing)

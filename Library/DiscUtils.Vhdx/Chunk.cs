@@ -174,15 +174,16 @@ public sealed class Chunk
 
     private long BatPosition(int index) => (((long)_chunk * (BlocksPerChunk + 1)) + index) * 8;
 
-    private BatEntry ReservePayload(int block, out long reservation)
+    private BatEntry ReservePayload(int block, out long reservation, out bool initialized)
     {
         var entry = new BatEntry(_batData, block * 8);
         var inherit = entry.PayloadBlockStatus == PayloadBlockStatus.NotPresent
             && (_fileParameters.Flags & FileParametersFlags.HasParent) != 0;
         reservation = 0;
+        initialized = false;
         if (entry.FileOffsetMB == 0)
         {
-            reservation = AllocateSpace((int)_fileParameters.BlockSize);
+            reservation = AllocateSpace((int)_fileParameters.BlockSize, out initialized);
             entry.FileOffsetMB = reservation / Sizes.OneMiB;
         }
 
@@ -205,13 +206,16 @@ public sealed class Chunk
 
     internal PayloadBlockStatus AllocateSpaceForBlock(int block)
     {
-        var entry = ReservePayload(block, out var payload);
+        var entry = ReservePayload(block, out var payload, out var initialized);
         var bitmap = 0L;
         try
         {
             if (entry.PayloadBlockStatus == PayloadBlockStatus.FullyPresent)
             {
-                ClearRange(entry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize);
+                if (!initialized)
+                {
+                    ClearRange(entry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize);
+                }
             }
             else if (HasSectorBitmap)
             {
@@ -220,8 +224,12 @@ public sealed class Chunk
             else
             {
                 // Publish the initialized bitmap before the first dependent entry.
-                bitmap = AllocateSpace((int)Sizes.OneMiB);
-                ClearRange(bitmap, (int)Sizes.OneMiB);
+                bitmap = AllocateSpace((int)Sizes.OneMiB, out initialized);
+                if (!initialized)
+                {
+                    ClearRange(bitmap, (int)Sizes.OneMiB);
+                }
+
                 SectorBitmapPos = bitmap;
                 bitmap = 0;
                 Persist(_bat, BatPosition(BlocksPerChunk), _batData, BlocksPerChunk * 8, 8);
@@ -241,13 +249,16 @@ public sealed class Chunk
     internal async ValueTask<PayloadBlockStatus> AllocateSpaceForBlockAsync(int block, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var entry = ReservePayload(block, out var payload);
+        var entry = ReservePayload(block, out var payload, out var initialized);
         var bitmap = 0L;
         try
         {
             if (entry.PayloadBlockStatus == PayloadBlockStatus.FullyPresent)
             {
-                await ClearRangeAsync(entry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize, cancellationToken).ConfigureAwait(false);
+                if (!initialized)
+                {
+                    await ClearRangeAsync(entry.FileOffsetMB * Sizes.OneMiB, (int)_fileParameters.BlockSize, cancellationToken).ConfigureAwait(false);
+                }
             }
             else if (HasSectorBitmap)
             {
@@ -255,8 +266,12 @@ public sealed class Chunk
             }
             else
             {
-                bitmap = AllocateSpace((int)Sizes.OneMiB);
-                await ClearRangeAsync(bitmap, (int)Sizes.OneMiB, cancellationToken).ConfigureAwait(false);
+                bitmap = AllocateSpace((int)Sizes.OneMiB, out initialized);
+                if (!initialized)
+                {
+                    await ClearRangeAsync(bitmap, (int)Sizes.OneMiB, cancellationToken).ConfigureAwait(false);
+                }
+
                 cancellationToken.ThrowIfCancellationRequested();
                 SectorBitmapPos = bitmap;
                 bitmap = 0;
@@ -353,8 +368,9 @@ public sealed class Chunk
         return _sectorBitmap;
     }
 
-    private long AllocateSpace(int sizeBytes)
+    private long AllocateSpace(int sizeBytes, out bool initialized)
     {
+        initialized = false;
         if (!_freeSpace.TryAllocate(sizeBytes, out var pos))
         {
             if (_file.Length > long.MaxValue - Sizes.OneMiB - sizeBytes)
@@ -365,6 +381,7 @@ public sealed class Chunk
             pos = MathUtilities.RoundUp(_file.Length, Sizes.OneMiB);
             _file.SetLength(pos + sizeBytes);
             _freeSpace.ExtendTo(pos + sizeBytes, false);
+            initialized = _freeSpace.ZeroOnExtension;
         }
 
         return pos;

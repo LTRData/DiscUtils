@@ -47,8 +47,25 @@ internal sealed class FreeSpaceTable
     private long _fileSize;
     private List<StreamExtent> _freeExtents;
 
-    public FreeSpaceTable(long fileSize)
+    public bool ZeroOnExtension { get; }
+
+    // Only exact implementations with documented zero-extension semantics.
+    // In particular, FileStream.SetLength on Windows leaves contents undefined.
+    public static bool ExtendsWithZeros(Stream stream)
     {
+#if NET5_0_OR_GREATER
+        if (OperatingSystem.IsLinux() && stream.GetType() == typeof(FileStream))
+        {
+            return true;
+        }
+#endif
+        return stream.GetType() == typeof(MemoryStream);
+    }
+
+    public FreeSpaceTable(Stream stream)
+    {
+        ZeroOnExtension = ExtendsWithZeros(stream);
+        var fileSize = stream.Length;
         // There used to be a check here that the file size is a multiple of 1 MB.
         // However, the
         // VHDX Format Specification 1.00 25-August-2012 only states this:
