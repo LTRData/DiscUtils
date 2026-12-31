@@ -72,9 +72,7 @@ internal struct Inode : IByteArraySerializable
     public ushort Mode { get; private set; }
 
     /// <summary>
-    /// Specifies the inode version which currently can only be 1 or 2. The inode version specifies the
-    /// usage of the di_onlink, di_nlink and di_projid values in the inode core.Initially, inodes
-    /// are created as v1 but can be converted on the fly to v2 when required.
+    /// Specifies the inode version. Version 3 adds the extended core containing di_flags2.
     /// </summary>
     public byte Version { get; private set; }
 
@@ -170,12 +168,12 @@ internal struct Inode : IByteArraySerializable
     /// <summary>
     /// Specifies the number of data extents associated with this inode.
     /// </summary>
-    public uint Extents { get; private set; }
+    public ulong Extents { get; private set; }
 
     /// <summary>
     /// Specifies the number of extended attribute extents associated with this inode.
     /// </summary>
-    public ushort AttributeExtents { get; private set; }
+    public uint AttributeExtents { get; private set; }
 
     /// <summary>
     /// Specifies the offset into the inode's literal area where the extended attribute fork starts. This is
@@ -239,8 +237,19 @@ internal struct Inode : IByteArraySerializable
         Length = EndianUtilities.ToUInt64BigEndian(buffer[0x38..]);
         BlockCount = EndianUtilities.ToUInt64BigEndian(buffer[0x40..]);
         ExtentSize = EndianUtilities.ToUInt32BigEndian(buffer[0x48..]);
-        Extents = EndianUtilities.ToUInt32BigEndian(buffer[0x4C..]);
-        AttributeExtents = EndianUtilities.ToUInt16BigEndian(buffer[0x50..]);
+        // NREXT64 moves the data count and reuses its old slot for the attribute count.
+        const ulong largeExtentCounts = 1UL << 4;
+        if (Version >= 3 && (EndianUtilities.ToUInt64BigEndian(buffer[0x78..]) & largeExtentCounts) != 0)
+        {
+            Extents = EndianUtilities.ToUInt64BigEndian(buffer[0x18..]);
+            AttributeExtents = EndianUtilities.ToUInt32BigEndian(buffer[0x4C..]);
+        }
+        else
+        {
+            Extents = EndianUtilities.ToUInt32BigEndian(buffer[0x4C..]);
+            AttributeExtents = EndianUtilities.ToUInt16BigEndian(buffer[0x50..]);
+        }
+
         Forkoff = buffer[0x52];
         AttributeFormat = (sbyte)buffer[0x53];
         DmApiEventMask = EndianUtilities.ToUInt32BigEndian(buffer[0x54..]);
@@ -276,14 +285,14 @@ internal struct Inode : IByteArraySerializable
 
     public Extent[] GetExtents()
     {
-        if (Extents > DataFork.Length / 16)
+        if (Extents > (ulong)(DataFork.Length / 16))
         {
             throw new IOException("Too many XFS extents for inode fork");
         }
 
-        var result = new Extent[Extents];
+        var result = new Extent[(int)Extents];
         var offset = 0;
-        for (var i = 0; i < Extents; i++)
+        for (var i = 0; i < result.Length; i++)
         {
             var extent = new Extent();
             offset += extent.ReadFrom(DataFork.AsSpan(offset));

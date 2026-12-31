@@ -50,6 +50,8 @@ foreach (var file in fs.Root.GetFiles())
 
 File reads return zeroes for holes and unwritten allocations. `PathToExtents` includes unwritten allocations at their absolute physical byte offsets and omits holes. Raw bytes at those offsets can differ from file contents. Both inode and B-tree records follow Linux v6.12 `xfs_bmbt_disk_get_all` (one state bit and a 54-bit file offset).
 
+Version 3 inodes with NREXT64 use the large data and attribute extent counts defined by Linux v6.12 `xfs_dinode`. Inline data extent records must fit within the data fork.
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

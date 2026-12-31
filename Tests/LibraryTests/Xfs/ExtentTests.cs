@@ -11,6 +11,68 @@ namespace LibraryTests.Xfs;
 public class ExtentTests
 {
     [Theory]
+    [InlineData(0, 4)]
+    [InlineData(1, 2)]
+    [InlineData(1, 0)]
+    public void LargeExtentCountsSeparateDataAndAttributes(byte dataCount, byte attributeCount)
+    {
+        var bytes = new byte[512];
+        bytes[4] = 3;
+        bytes[5] = (byte)InodeFormat.Extents;
+        bytes[0x1F] = dataCount;
+        bytes[0x4F] = attributeCount;
+        bytes[0x52] = 2;
+        bytes[0x7F] = 0x18; // NREXT64 and BIGTIME
+        if (dataCount != 0)
+        {
+            WriteRecord(bytes.AsSpan(0xB0), 0, 31, 1);
+        }
+
+        var inode = new Inode();
+        inode.ReadFrom(bytes);
+        Assert.Equal((ulong)dataCount, inode.Extents);
+        Assert.Equal((uint)attributeCount, inode.AttributeExtents);
+        var extents = inode.GetExtents();
+        Assert.Equal((int)dataCount, extents.Length);
+        if (dataCount != 0)
+        {
+            Assert.Equal(31UL, Assert.Single(extents).StartBlock);
+        }
+    }
+
+    [Fact]
+    public void LargeExtentCountsAreCheckedBeforeNarrowing()
+    {
+        var bytes = new byte[512];
+        bytes[4] = 3;
+        bytes[5] = (byte)InodeFormat.Extents;
+        bytes[0x7F] = 0x10;
+        BinaryPrimitives.WriteUInt64BigEndian(bytes.AsSpan(0x18), 0x100000001UL);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0x4C), 0x10002U);
+        var inode = new Inode();
+        inode.ReadFrom(bytes);
+        Assert.Equal(0x100000001UL, inode.Extents);
+        Assert.Equal(0x10002U, inode.AttributeExtents);
+        Assert.Throws<IOException>(() => inode.GetExtents());
+    }
+
+    [Theory]
+    [InlineData(2, 0x10)]
+    [InlineData(3, 0x08)]
+    public void LegacyCountsRequireNoLargeExtentFlag(byte version, byte flags)
+    {
+        var bytes = new byte[512];
+        bytes[4] = version;
+        bytes[0x4F] = 1;
+        bytes[0x51] = 2;
+        bytes[0x7F] = flags;
+        var inode = new Inode();
+        inode.ReadFrom(bytes);
+        Assert.Equal(1UL, inode.Extents);
+        Assert.Equal(2U, inode.AttributeExtents);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(64)]
     [InlineData(128)]
