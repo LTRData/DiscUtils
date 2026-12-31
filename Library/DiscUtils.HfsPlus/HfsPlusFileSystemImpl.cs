@@ -116,12 +116,7 @@ internal sealed class HfsPlusFileSystemImpl : VfsFileSystem<DirEntry, File, Dire
         var file = GetFile(path)
             ?? throw new FileNotFoundException("No such file or directory", path);
 
-        if (file.FileContent is not FileBuffer fileBuffer)
-        {
-            return [];
-        }
-
-        return fileBuffer.EnumerateAllocationExtents();
+        return file.EnumerateAllocationExtents();
     }
 
     /// <summary>
