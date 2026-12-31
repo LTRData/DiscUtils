@@ -305,8 +305,14 @@ internal struct Inode : IByteArraySerializable
         return result;
     }
 
-    internal void ValidateExtentCounts(SuperBlock superBlock)
+    internal void ValidateDataFork(SuperBlock superBlock)
     {
+        // Realtime block numbers cannot be resolved against the main data device.
+        if ((Flags & InodeFlags.Realtime) != 0)
+        {
+            throw new NotSupportedException("XFS realtime file data requires a separate device");
+        }
+
         if (HasLargeExtentCounts && (superBlock.IncompatibleFeatures & IncompatibleFeatures.LargeExtentCounts) == 0)
         {
             throw new IOException("XFS inode uses large extent counts without the filesystem feature");
@@ -315,7 +321,7 @@ internal struct Inode : IByteArraySerializable
 
     public IBuffer GetContentBuffer(Context context)
     {
-        ValidateExtentCounts(context.SuperBlock);
+        ValidateDataFork(context.SuperBlock);
         if (Format == InodeFormat.Local)
         {
             return new StreamBuffer(new MemoryStream(DataFork), Ownership.Dispose);
@@ -339,7 +345,7 @@ internal struct Inode : IByteArraySerializable
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents(Context context)
     {
-        ValidateExtentCounts(context.SuperBlock);
+        ValidateDataFork(context.SuperBlock);
         var extents = Enumerable.Empty<Extent>();
 
         if (Format == InodeFormat.Extents)

@@ -11,6 +11,53 @@ namespace LibraryTests.Xfs;
 public class ExtentTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RealtimeDataAndMappingsRequireAnotherDevice(bool tree)
+    {
+        var header = new byte[512];
+        BinaryPrimitives.WriteUInt32BigEndian(header, SuperBlock.XfsMagic);
+        header[6] = 2;
+        header[15] = 8;
+        header[23] = 8; // This volume has both data and realtime blocks.
+        header[87] = 8;
+        header[91] = 1;
+        header[120] = 9;
+        header[124] = 3;
+        var super = new SuperBlock();
+        super.ReadFrom(header);
+        using var raw = new MemoryStream(Enumerable.Repeat((byte)0xcc, 4096).ToArray(), writable: false);
+        var context = new Context { RawStream = raw, SuperBlock = super };
+        var bytes = new byte[256];
+        bytes[2] = 0x80;
+        bytes[4] = 2;
+        bytes[5] = (byte)(tree ? InodeFormat.Btree : InodeFormat.Extents);
+        bytes[0x3E] = 2;
+        bytes[0x4F] = 1;
+        bytes[0x5B] = 1;
+        WriteRecord(bytes.AsSpan(100), 0, 3, 1);
+        var inode = new Inode();
+        inode.ReadFrom(bytes);
+        var realtime = new DiscUtils.Xfs.File(context, inode);
+        Assert.Equal(512L, realtime.FileLength);
+        Assert.Throws<NotSupportedException>(() => realtime.FileContent);
+        Assert.Throws<NotSupportedException>(() => realtime.EnumerateAllocationExtents().ToArray());
+        Assert.Equal(0L, raw.Position);
+
+        bytes[5] = (byte)InodeFormat.Extents;
+        bytes[0x5B] = 0;
+        inode.ReadFrom(bytes);
+        var ordinary = new DiscUtils.Xfs.File(context, inode);
+        var allocation = Assert.Single(ordinary.EnumerateAllocationExtents());
+        Assert.Equal(1536L, allocation.Start);
+        Assert.Equal(512L, allocation.Length);
+        using var stream = new BufferStream(ordinary.FileContent, FileAccess.Read);
+        Assert.Equal(0xcc, stream.ReadByte());
+        Assert.Throws<NotSupportedException>(() => realtime.FileContent);
+        Assert.Equal(0xcc, stream.ReadByte());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void LargeExtentOffsetsStayInBlocksUntilInsideEof(bool featureEnabled)
