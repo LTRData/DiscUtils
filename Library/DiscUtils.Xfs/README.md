@@ -46,6 +46,10 @@ foreach (var file in fs.Root.GetFiles())
     Console.WriteLine(file.FullName);
 ```
 
+## File extents
+
+File reads return zeroes for holes and unwritten allocations. `PathToExtents` includes unwritten allocations at their absolute physical byte offsets and omits holes. Raw bytes at those offsets can differ from file contents. Both inode and B-tree records follow Linux v6.12 `xfs_bmbt_disk_get_all` (one state bit and a 54-bit file offset).
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

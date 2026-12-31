@@ -276,6 +276,11 @@ internal struct Inode : IByteArraySerializable
 
     public Extent[] GetExtents()
     {
+        if (Extents > DataFork.Length / 16)
+        {
+            throw new IOException("Too many XFS extents for inode fork");
+        }
+
         var result = new Extent[Extents];
         var offset = 0;
         for (var i = 0; i < Extents; i++)
@@ -327,25 +332,41 @@ internal struct Inode : IByteArraySerializable
             extents = tree.GetExtents();
         }
 
-        return extents.Select(extent =>
+        return MapExtents(context, extents).Select(static mapping => mapping.Allocation);
+    }
+
+    private static IEnumerable<(long Offset, StreamExtent Allocation, ExtentFlag State)> MapExtents(
+        Context context, IEnumerable<Extent> extents)
+    {
+        var blockSize = context.SuperBlock.Blocksize;
+        var end = 0UL;
+        foreach (var extent in extents)
         {
-            var blockOffset = extent.GetOffset(context);
-            var length = (long)extent.BlockCount * context.SuperBlock.Blocksize;
-            var start = (long)extent.StartOffset * context.SuperBlock.Blocksize + blockOffset;
-            return new StreamExtent(start, length);
-        });
+            var physical = extent.GetOffset(context);
+            if (extent.StartOffset < end || extent.StartOffset + extent.BlockCount > (ulong)long.MaxValue / blockSize)
+            {
+                throw new IOException("Invalid XFS logical extent range");
+            }
+
+            end = extent.StartOffset + extent.BlockCount;
+            var allocation = new StreamExtent(physical, (long)extent.BlockCount * blockSize);
+            yield return ((long)extent.StartOffset * blockSize, allocation, extent.Flag);
+        }
     }
 
     public IBuffer BufferFromExtentList(Context context, IEnumerable<Extent> extents)
     {
         var builderExtents = new List<BuilderExtent>(extents is ICollection list ? list.Count : 1);
-        foreach (var extent in extents)
+        foreach (var (offset, allocation, state) in MapExtents(context, extents))
         {
-            var blockOffset = extent.GetOffset(context);
-            var substream = new SubStream(context.RawStream, blockOffset, (long)extent.BlockCount * context.SuperBlock.Blocksize);
-            builderExtents.Add(new BuilderSparseStreamExtent((long)extent.StartOffset * context.SuperBlock.Blocksize, substream));
+            // BuiltStream supplies zeroes for gaps, including allocated but unwritten blocks.
+            if (state == ExtentFlag.Normal)
+            {
+                var substream = new SubStream(context.RawStream, allocation.Start, allocation.Length);
+                builderExtents.Add(new BuilderSparseStreamExtent(offset, substream));
+            }
         }
 
-        return new StreamBuffer(new ExtentStream((long)Length, builderExtents), Ownership.Dispose);
+        return new StreamBuffer(new ExtentStream(checked((long)Length), builderExtents), Ownership.Dispose);
     }
 }
