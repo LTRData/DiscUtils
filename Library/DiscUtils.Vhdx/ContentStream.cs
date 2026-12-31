@@ -604,7 +604,7 @@ public sealed class ContentStream : MappedStream
 
             var thisChunkSize = Math.Min(chunkSize, start + count - pos);
 
-            var chunkRatio = (int)(thisChunkSize / _metadata.FileParameters.BlockSize);
+            var chunkRatio = (int)MathUtilities.Ceil(thisChunkSize, _metadata.FileParameters.BlockSize);
 
             for (var i = 0; i < chunkRatio; ++i)
             {
@@ -617,7 +617,7 @@ public sealed class ContentStream : MappedStream
                         break;
                     default:
                         yield return
-                            new StreamExtent(pos + i * _metadata.FileParameters.BlockSize,
+                            new StreamExtent(pos + ((long)i * _metadata.FileParameters.BlockSize),
                                 _metadata.FileParameters.BlockSize);
                         break;
                 }

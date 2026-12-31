@@ -28,6 +28,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
+using DiscUtils.Streams.Compatibility;
 
 namespace DiscUtils.Vhdx;
 
@@ -297,7 +298,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static DiskImageFile InitializeFixed(Stream stream, Ownership ownsStream, long capacity)
     {
@@ -309,7 +310,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <param name="geometry">The desired geometry of the new disk, or <c>null</c> for default.</param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static DiskImageFile InitializeFixed(Stream stream, Ownership ownsStream, long capacity,
@@ -324,7 +325,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <param name="geometry">The desired geometry of the new disk, or <c>null</c> for default.</param>
     /// <param name="cancellationToken"></param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
@@ -340,7 +341,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static DiskImageFile InitializeDynamic(Stream stream, Ownership ownsStream, long capacity)
     {
@@ -353,7 +354,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <param name="geometry"></param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
     public static DiskImageFile InitializeDynamic(Stream stream, Ownership ownsStream, long capacity, Geometry? geometry)
@@ -367,7 +368,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <param name="geometry"></param>
     /// <param name="blockSize">The size of each block (unit of allocation).</param>
     /// <returns>An object that accesses the stream as a VHDX file.</returns>
@@ -383,7 +384,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// </summary>
     /// <param name="stream">The stream to initialize.</param>
     /// <param name="ownsStream">Indicates if the new instance controls the lifetime of the stream.</param>
-    /// <param name="capacity">The desired capacity of the new disk.</param>
+    /// <param name="capacity">The positive, sector-aligned capacity of the new disk (at most 64 TiB).</param>
     /// <param name="geometry"></param>
     /// <param name="blockSize">The size of each block (unit of allocation).</param>
     /// <param name="cancellationToken"></param>
@@ -628,617 +629,240 @@ public sealed class DiskImageFile : VirtualDiskLayer
         _fileStream?.Flush();
     }
 
+    // MS-VHDX 2.5. Only children need the bitmap slot of the last chunk.
+    private static long BatEntryCount(long blocks, long ratio, bool hasParent)
+        => hasParent ? MathUtilities.Ceil(blocks, ratio) * (ratio + 1) : blocks + ((blocks - 1) / ratio);
+
+    private const long MaximumCapacity = 64L << 40;
+
+    private sealed class ImageLayout
+    {
+        private readonly FileParameters _parameters;
+        private readonly ParentLocator _parent;
+        private readonly uint _logical;
+        private readonly uint _physical;
+        private readonly long _capacity;
+        private readonly long _ratio;
+        private readonly long _fixedBlocks;
+        private readonly RegionEntry _bat;
+        private readonly RegionEntry _metadataRegion;
+        private readonly VhdxHeader _first;
+        private readonly VhdxHeader _second;
+        private readonly RegionTable _regions = new();
+
+        public ImageLayout(long capacity, uint logical, uint physical, long blockSize, FileParametersFlags flags,
+                           ParentLocator parent = null)
+        {
+            if (blockSize is < Sizes.OneMiB or > (256 * Sizes.OneMiB) || !MathUtilities.IsPowerOfTwo(blockSize))
+            {
+                throw new ArgumentOutOfRangeException(nameof(blockSize));
+            }
+            if (logical is not (512 or 4096))
+            {
+                throw new ArgumentOutOfRangeException(nameof(logical));
+            }
+            if (capacity is <= 0 or > MaximumCapacity || capacity % logical != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(capacity), "Expected a positive whole number of sectors up to 64 TiB.");
+            }
+
+            _capacity = capacity;
+            _logical = logical;
+            _physical = physical;
+            _parameters = new FileParameters { BlockSize = (uint)blockSize, Flags = flags };
+            _parent = parent;
+            _ratio = (1L << 23) * logical / blockSize;
+            var blocks = MathUtilities.Ceil(capacity, blockSize);
+            _fixedBlocks = flags == FileParametersFlags.LeaveBlocksAllocated ? blocks : 0;
+            var entries = BatEntryCount(blocks, _ratio, parent is not null);
+
+            _first = new VhdxHeader
+            {
+                FileWriteGuid = Guid.NewGuid(),
+                DataWriteGuid = Guid.NewGuid(),
+                Version = 1,
+                LogLength = (uint)Sizes.OneMiB,
+                LogOffset = (ulong)Sizes.OneMiB
+            };
+            _first.CalcChecksum();
+            _second = new VhdxHeader(_first) { SequenceNumber = 1 };
+            _second.CalcChecksum();
+
+            _bat = new RegionEntry
+            {
+                Guid = RegionEntry.BatGuid,
+                FileOffset = 2 * Sizes.OneMiB,
+                Length = (uint)MathUtilities.RoundUp(entries * 8, Sizes.OneMiB),
+                Flags = RegionFlags.Required
+            };
+            _metadataRegion = new RegionEntry
+            {
+                Guid = RegionEntry.MetadataRegionGuid,
+                FileOffset = _bat.FileOffset + _bat.Length,
+                Length = (uint)Sizes.OneMiB,
+                Flags = RegionFlags.Required
+            };
+            _regions.Regions.Add(_bat.Guid, _bat);
+            _regions.Regions.Add(_metadataRegion.Guid, _metadataRegion);
+        }
+
+        private long PayloadStart => _metadataRegion.FileOffset + _metadataRegion.Length;
+
+        private IEnumerable<StreamExtent> Prepare(Stream stream)
+        {
+            var end = PayloadStart + (_fixedBlocks * _parameters.BlockSize);
+            var originalLength = stream.Length;
+            if (originalLength < end)
+            {
+                stream.SetLength(end);
+            }
+
+            // Query *after* extension. Even a sparse stream can expose old data
+            // on regrowth. Snapshot the extent map before clearing changes it.
+            if (stream is SparseStream sparse)
+            {
+                return [.. sparse.GetExtentsInRange(0, end)];
+            }
+
+            return [new StreamExtent(0, stream.GetType() == typeof(MemoryStream) ? Math.Min(originalLength, end) : end)];
+        }
+
+        // Reuse a single batch. Each consumer finishes its write before advancing.
+        private IEnumerable<ArraySegment<byte>> FixedBat()
+        {
+            if (_fixedBlocks == 0)
+            {
+                yield break;
+            }
+
+            var buffer = new byte[64 * Sizes.OneKiB];
+            var entries = BatEntryCount(_fixedBlocks, _ratio, false);
+            var block = 0L;
+            for (var index = 0L; index < entries;)
+            {
+                var count = (int)Math.Min(entries - index, buffer.Length / 8);
+                for (var i = 0; i < count; ++i, ++index)
+                {
+                    if (index % (_ratio + 1) == _ratio)
+                    {
+                        Array.Clear(buffer, i * 8, 8);
+                        continue;
+                    }
+
+                    var entry = new BatEntry
+                    {
+                        FileOffsetMB = (PayloadStart + (block * _parameters.BlockSize)) / Sizes.OneMiB,
+                        PayloadBlockStatus = PayloadBlockStatus.FullyPresent
+                    };
+                    entry.WriteTo(buffer.AsSpan(i * 8));
+                    ++block;
+                }
+
+                yield return new ArraySegment<byte>(buffer, 0, count * 8);
+            }
+        }
+
+        private IByteArraySerializable[] Headers => [new FileHeader { Creator = ".NET DiscUtils" }, _first, _second, _regions, _regions];
+
+        public void Write(Stream stream)
+        {
+            var target = stream as SparseStream ?? SparseStream.FromStream(stream, Ownership.None);
+            foreach (var extent in Prepare(stream))
+            {
+                target.Position = extent.Start;
+                for (var left = extent.Length; left > 0; left -= 64 * Sizes.OneKiB)
+                {
+                    target.Clear((int)Math.Min(left, 64 * Sizes.OneKiB));
+                }
+            }
+
+            stream.Position = _bat.FileOffset;
+            foreach (var batch in FixedBat())
+            {
+                stream.Write(batch.Array, 0, batch.Count);
+            }
+
+            var metadata = new SubStream(stream, _metadataRegion.FileOffset, _metadataRegion.Length);
+            Metadata.Initialize(metadata, _parameters, (ulong)_capacity, _logical, _physical, _parent);
+            var offset = 0;
+            foreach (var header in Headers)
+            {
+                stream.Position = offset;
+                stream.WriteStruct(header);
+                offset += 64 * Sizes.OneKiB;
+            }
+        }
+
+        public async ValueTask WriteAsync(Stream stream, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var target = stream as SparseStream ?? SparseStream.FromStream(stream, Ownership.None);
+            foreach (var extent in Prepare(stream))
+            {
+                target.Position = extent.Start;
+                for (var left = extent.Length; left > 0; left -= 64 * Sizes.OneKiB)
+                {
+                    await target.ClearAsync((int)Math.Min(left, 64 * Sizes.OneKiB), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            stream.Position = _bat.FileOffset;
+            foreach (var batch in FixedBat())
+            {
+                await stream.WriteAsync(batch.Array.AsMemory(0, batch.Count), cancellationToken).ConfigureAwait(false);
+            }
+
+            var metadata = new SubStream(stream, _metadataRegion.FileOffset, _metadataRegion.Length);
+            await Metadata.InitializeAsync(metadata, _parameters, (ulong)_capacity, _logical, _physical, _parent, cancellationToken).ConfigureAwait(false);
+            var offset = 0;
+            foreach (var header in Headers)
+            {
+                stream.Position = offset;
+                await stream.WriteStructAsync(header, cancellationToken).ConfigureAwait(false);
+                offset += 64 * Sizes.OneKiB;
+            }
+        }
+    }
+
+    private static ImageLayout ChildLayout(DiskImageFile parent, string absolutePath, string relativePath)
+    {
+        var blockSize = parent.Capacity % FileParameters.DefaultDifferencingBlockSize == 0
+            ? FileParameters.DefaultDifferencingBlockSize
+            : parent._metadata.FileParameters.BlockSize;
+        var locator = new ParentLocator(parent._header.DataWriteGuid.ToString("b"), relativePath, absolutePath);
+        return new ImageLayout(parent.Capacity, parent._metadata.LogicalSectorSize, parent._metadata.PhysicalSectorSize,
+            blockSize, FileParametersFlags.HasParent, locator);
+    }
+
     private static void InitializeFixedInternal(Stream stream, long capacity, Geometry? geometry)
-    {
-        geometry ??= Geometry.FromCapacity(capacity);
+        => new ImageLayout(capacity, (uint)(geometry?.BytesPerSector ?? 512), 4096, FileParameters.DefaultFixedBlockSize, FileParametersFlags.LeaveBlocksAllocated)
+            .Write(stream);
 
-        var logicalSectorSize = geometry.Value.BytesPerSector;
-        var physicalSectorSize = 4096;
-        const uint blockSize = FileParameters.DefaultFixedBlockSize;
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize;
-        var dataBlocksCount = MathUtilities.Ceil(capacity, blockSize);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesFixed = dataBlocksCount + sectorBitmapBlocksCount;
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        long fileEnd = capacity;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesFixed * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        stream.Position = 0;
-        stream.WriteStruct(fileHeader);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        stream.WriteStruct(header1);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        stream.WriteStruct(header2);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = FileParameters.DefaultFixedBlockSize,
-            Flags = FileParametersFlags.LeaveBlocksAllocated,
-        };
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-
-        _ = Metadata.Initialize(metadataStream, fileParams, (ulong)capacity,
-            (uint)logicalSectorSize, (uint)physicalSectorSize, null);
-    }
-
-    private static async ValueTask InitializeFixedInternalAsync(Stream stream, long capacity, Geometry? geometry, CancellationToken cancellationToken)
-    {
-        geometry ??= Geometry.FromCapacity(capacity);
-
-        var logicalSectorSize = geometry.Value.BytesPerSector;
-        var physicalSectorSize = 4096;
-        const uint blockSize = FileParameters.DefaultFixedBlockSize;
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize;
-        var dataBlocksCount = MathUtilities.Ceil(capacity, blockSize);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesFixed = dataBlocksCount + sectorBitmapBlocksCount;
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        long fileEnd = capacity;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesFixed * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        stream.Position = 0;
-        await stream.WriteStructAsync(fileHeader, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header1, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header2, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = FileParameters.DefaultFixedBlockSize,
-            Flags = FileParametersFlags.LeaveBlocksAllocated,
-        };
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-
-        _ = await Metadata.InitializeAsync(metadataStream, fileParams, (ulong)capacity,
-            (uint)logicalSectorSize, (uint)physicalSectorSize, parentLocator: null, cancellationToken).ConfigureAwait(false);
-    }
+    private static ValueTask InitializeFixedInternalAsync(Stream stream, long capacity, Geometry? geometry, CancellationToken cancellationToken)
+        => new ImageLayout(capacity, (uint)(geometry?.BytesPerSector ?? 512), 4096, FileParameters.DefaultFixedBlockSize, FileParametersFlags.LeaveBlocksAllocated)
+            .WriteAsync(stream, cancellationToken);
 
     private static void InitializeDynamicInternal(Stream stream, long capacity, Geometry? geometry, long blockSize)
-    {
-        if (blockSize < Sizes.OneMiB || blockSize > Sizes.OneMiB * 256 || !MathUtilities.IsPowerOfTwo(blockSize))
-        {
-            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize,
-                "BlockSize must be a power of 2 between 1MB and 256MB");
-        }
+        => new ImageLayout(capacity, (uint)(geometry?.BytesPerSector ?? 512), 4096, blockSize, FileParametersFlags.None)
+            .Write(stream);
 
-        geometry ??= Geometry.FromCapacity(capacity);
-
-        var logicalSectorSize = geometry.Value.BytesPerSector;
-        var physicalSectorSize = 4096;
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize;
-        var dataBlocksCount = MathUtilities.Ceil(capacity, blockSize);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesDynamic = dataBlocksCount + (dataBlocksCount - 1) / chunkRatio;
-
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        var fileEnd = Sizes.OneMiB;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesDynamic * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        stream.Position = 0;
-        stream.WriteStruct(fileHeader);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        stream.WriteStruct(header1);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        stream.WriteStruct(header2);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = (uint)blockSize,
-            Flags = FileParametersFlags.None,
-        };
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-        _ = Metadata.Initialize(metadataStream, fileParams, (ulong)capacity,
-            (uint)logicalSectorSize, (uint)physicalSectorSize, null);
-    }
-
-    private static async ValueTask InitializeDynamicInternalAsync(Stream stream, long capacity, Geometry? geometry, long? blockSize, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (!blockSize.HasValue)
-        {
-            blockSize = FileParameters.DefaultDynamicBlockSize;
-        }
-        else if (blockSize.Value < Sizes.OneMiB || blockSize.Value > Sizes.OneMiB * 256 || !MathUtilities.IsPowerOfTwo(blockSize.Value))
-        {
-            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize.Value,
-                "BlockSize must be a power of 2 between 1MB and 256MB");
-        }
-
-        geometry ??= Geometry.FromCapacity(capacity);
-
-        var logicalSectorSize = geometry.Value.BytesPerSector;
-        var physicalSectorSize = 4096;
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize.Value;
-        var dataBlocksCount = MathUtilities.Ceil(capacity, blockSize.Value);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesDynamic = dataBlocksCount + (dataBlocksCount - 1) / chunkRatio;
-
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        var fileEnd = Sizes.OneMiB;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesDynamic * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        stream.Position = 0;
-        await stream.WriteStructAsync(fileHeader, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header1, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header2, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = (uint)blockSize,
-            Flags = FileParametersFlags.None,
-        };
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-
-        _ = await Metadata.InitializeAsync(metadataStream, fileParams, (ulong)capacity,
-            (uint)logicalSectorSize, (uint)physicalSectorSize, parentLocator: null, cancellationToken).ConfigureAwait(false);
-    }
+    private static ValueTask InitializeDynamicInternalAsync(Stream stream, long capacity, Geometry? geometry, long? blockSize, CancellationToken cancellationToken)
+        => new ImageLayout(capacity, (uint)(geometry?.BytesPerSector ?? 512), 4096, blockSize ?? FileParameters.DefaultDynamicBlockSize, FileParametersFlags.None)
+            .WriteAsync(stream, cancellationToken);
 
     private static void InitializeDifferencingInternal(Stream stream, DiskImageFile parent,
                                                        string parentAbsolutePath, string parentRelativePath, DateTime parentModificationTimeUtc)
-    {
-        var logicalSectorSize = parent._metadata.LogicalSectorSize;
-        var physicalSectorSize = parent._metadata.PhysicalSectorSize;
+        => ChildLayout(parent, parentAbsolutePath, parentRelativePath)
+            .Write(stream);
 
-        var capacity = parent._metadata.DiskSize;
-
-        uint blockSize = FileParameters.DefaultDifferencingBlockSize;
-
-        if ((capacity & (blockSize - 1)) != 0)
-        {
-            blockSize = parent._metadata.FileParameters.BlockSize;
-        }
-
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize;
-        var dataBlocksCount = MathUtilities.Ceil((long)capacity, blockSize);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesDynamic = dataBlocksCount + (dataBlocksCount - 1) / chunkRatio;
-
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        var fileEnd = Sizes.OneMiB;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesDynamic * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        stream.Position = 0;
-        stream.WriteStruct(fileHeader);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        stream.WriteStruct(header1);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        stream.WriteStruct(header2);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        stream.WriteStruct(regionTable);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = blockSize,
-            Flags = FileParametersFlags.HasParent,
-        };
-        var parentLocator = new ParentLocator(parent._header.DataWriteGuid.ToString("b"), parentRelativePath, parentAbsolutePath);
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-        _ = Metadata.Initialize(metadataStream, fileParams, capacity,
-            logicalSectorSize, physicalSectorSize, parentLocator);
-    }
-
-    private static async ValueTask InitializeDifferencingInternalAsync(Stream stream,
+    private static ValueTask InitializeDifferencingInternalAsync(Stream stream,
                                                                        DiskImageFile parent,
                                                                        string parentAbsolutePath,
                                                                        string parentRelativePath,
                                                                        DateTime parentModificationTimeUtc,
                                                                        CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var logicalSectorSize = parent._metadata.LogicalSectorSize;
-        var physicalSectorSize = parent._metadata.PhysicalSectorSize;
-
-        var capacity = parent._metadata.DiskSize;
-
-        uint blockSize = FileParameters.DefaultDifferencingBlockSize;
-
-        if ((capacity & (blockSize - 1)) != 0)
-        {
-            blockSize = parent._metadata.FileParameters.BlockSize;
-        }
-
-        var chunkRatio = 0x800000L * logicalSectorSize / blockSize;
-        var dataBlocksCount = MathUtilities.Ceil((long)capacity, blockSize);
-        var sectorBitmapBlocksCount = MathUtilities.Ceil(dataBlocksCount, chunkRatio);
-        var totalBatEntriesDynamic = dataBlocksCount + (dataBlocksCount - 1) / chunkRatio;
-
-        var fileHeader = new FileHeader { Creator = ".NET DiscUtils" };
-
-        var fileEnd = Sizes.OneMiB;
-
-        var header1 = new VhdxHeader
-        {
-            SequenceNumber = 0,
-            FileWriteGuid = Guid.NewGuid(),
-            DataWriteGuid = Guid.NewGuid(),
-            LogGuid = Guid.Empty,
-            LogVersion = 0,
-            Version = 1,
-            LogLength = (uint)Sizes.OneMiB,
-            LogOffset = (ulong)fileEnd
-        };
-        header1.CalcChecksum();
-
-        fileEnd += header1.LogLength;
-
-        var header2 = new VhdxHeader(header1)
-        {
-            SequenceNumber = 1
-        };
-        header2.CalcChecksum();
-
-        var regionTable = new RegionTable();
-
-        var batRegion = new RegionEntry
-        {
-            Guid = RegionEntry.BatGuid,
-            FileOffset = fileEnd,
-            Length = (uint)MathUtilities.RoundUp(totalBatEntriesDynamic * 8, Sizes.OneMiB),
-            Flags = RegionFlags.Required
-        };
-
-        regionTable.Regions.Add(batRegion.Guid, batRegion);
-
-        fileEnd += batRegion.Length;
-
-        var metadataRegion = new RegionEntry
-        {
-            Guid = RegionEntry.MetadataRegionGuid,
-            FileOffset = fileEnd,
-            Length = (uint)Sizes.OneMiB,
-            Flags = RegionFlags.Required
-        };
-
-        regionTable.Regions.Add(metadataRegion.Guid, metadataRegion);
-
-        fileEnd += metadataRegion.Length;
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        stream.Position = 0;
-        await stream.WriteStructAsync(fileHeader, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 64 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header1, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 128 * Sizes.OneKiB;
-        await stream.WriteStructAsync(header2, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 192 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        stream.Position = 256 * Sizes.OneKiB;
-        await stream.WriteStructAsync(regionTable, cancellationToken).ConfigureAwait(false);
-
-        // Set stream to min size
-        if (stream.Length < fileEnd)
-        {
-            stream.SetLength(fileEnd);
-        }
-
-        // Metadata
-        var fileParams = new FileParameters
-        {
-            BlockSize = blockSize,
-            Flags = FileParametersFlags.HasParent,
-        };
-        var parentLocator = new ParentLocator(parent._header.DataWriteGuid.ToString("b"), parentRelativePath, parentAbsolutePath);
-
-        var metadataStream = new SubStream(stream, metadataRegion.FileOffset, metadataRegion.Length);
-
-        await Metadata.InitializeAsync(metadataStream, fileParams, capacity,
-            logicalSectorSize, physicalSectorSize, parentLocator, cancellationToken).ConfigureAwait(false);
-    }
+        => ChildLayout(parent, parentAbsolutePath, parentRelativePath)
+            .WriteAsync(stream, cancellationToken);
 
     private void Initialize()
     {

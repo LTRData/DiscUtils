@@ -22,6 +22,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
@@ -408,6 +409,91 @@ public class DifferencingWriteTest
         AssertAllBytesEqual(block.AsSpan(0, DefaultSectorSize), 0);
         AssertAllBytesEqual(block.AsSpan(DefaultSectorSize, DefaultSectorSize), 0x42);
         AssertAllBytesEqual(block.AsSpan(2 * DefaultSectorSize), 0);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FixedCreationInitializesEveryPayload(bool asyncIo, bool layer)
+    {
+        const long capacity = (3 * Sizes.OneMiB) + DefaultSectorSize;
+        using var stream = new NonZeroExtendingStream([], 0xDE);
+        stream.SetLength(5 * Sizes.OneMiB);
+        if (layer)
+        {
+            using var image = asyncIo
+                ? await DiskImageFile.InitializeFixedAsync(stream, Ownership.None, capacity, null, default)
+                : DiskImageFile.InitializeFixed(stream, Ownership.None, capacity);
+        }
+        else
+        {
+            using var disk = asyncIo
+                ? await Disk.InitializeFixedAsync(stream, Ownership.None, capacity, null, default)
+                : Disk.InitializeFixed(stream, Ownership.None, capacity);
+        }
+
+        var bat = GetBatOffset(stream);
+        for (var i = 0; i < 4; ++i)
+        {
+            Assert.Equal(PayloadBlockStatus.FullyPresent, ReadBatStatus(stream, bat, i));
+        }
+
+        using var reopened = new Disk(stream, Ownership.None);
+        Assert.Equal(capacity, reopened.Capacity);
+        AssertAllBytesEqual(reopened.Content.ReadExactly((int)capacity), 0);
+        var length = stream.Length;
+        reopened.Content.Position = capacity - 1;
+        reopened.Content.WriteByte(0x75);
+        Assert.Equal(length, stream.Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewImagesDiscardDirtyBat(bool asyncIo)
+    {
+        using var parent = new NonZeroExtendingStream([], 0xDE);
+        parent.SetLength(6 * Sizes.OneMiB);
+        using var image = asyncIo
+            ? await DiskImageFile.InitializeDynamicAsync(parent, Ownership.None, DiskCapacity, null, null, default)
+            : DiskImageFile.InitializeDynamic(parent, Ownership.None, DiskCapacity);
+        Assert.Equal(PayloadBlockStatus.NotPresent, ReadBatStatus(parent, GetBatOffset(parent), 0));
+
+        using var child = new NonZeroExtendingStream([], 0xDE);
+        using var diff = asyncIo
+            ? await DiskImageFile.InitializeDifferencingAsync(child, Ownership.None, image, @"C:\p.vhdx", "p.vhdx", DateTime.UtcNow, default)
+            : DiskImageFile.InitializeDifferencing(child, Ownership.None, image, @"C:\p.vhdx", "p.vhdx", DateTime.UtcNow);
+        child.Position = GetBatOffset(child);
+        AssertAllBytesEqual(child.ReadExactly((int)Sizes.OneMiB), 0);
+    }
+
+    [Fact]
+    public void FixedSparseImageSpansBatBatchesWithoutMaterializingPayload()
+    {
+        const long capacity = (9 * Sizes.OneGiB) + DefaultSectorSize;
+        using var stream = new SparseMemoryStream();
+        stream.Position = 8 * Sizes.OneGiB;
+        stream.WriteByte(0x55);
+        stream.SetLength(0);
+        using (var disk = Disk.InitializeFixed(stream, Ownership.None, capacity))
+        {
+            Assert.Equal(0, disk.Content.ReadByte());
+            disk.Content.Position = (8 * Sizes.OneGiB) - (4 * Sizes.OneMiB);
+            Assert.Equal(0, disk.Content.ReadByte());
+            disk.Content.Position = capacity - 1;
+            disk.Content.WriteByte(0x73);
+        }
+
+        Assert.True(stream.Extents.Sum(e => e.Length) < Sizes.OneMiB);
+        var bat = GetBatOffset(stream);
+        Assert.Equal(PayloadBlockStatus.NotPresent, ReadBatStatus(stream, bat, 4096));
+        Assert.Equal(PayloadBlockStatus.FullyPresent, ReadBatStatus(stream, bat, 9218));
+        using var reopened = new Disk(stream, Ownership.None);
+        reopened.Content.Position = capacity - 1;
+        Assert.Equal(0x73, reopened.Content.ReadByte());
+        Assert.Single(reopened.Content.GetExtentsInRange(capacity - 1, 1));
     }
 
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
