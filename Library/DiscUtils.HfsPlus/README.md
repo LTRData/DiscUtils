@@ -46,6 +46,12 @@ foreach (var file in fs.Root.GetFiles())
     Console.WriteLine(file.FullName);
 ```
 
+## Fork allocation
+
+`PathToExtents` returns the physical ranges of the data fork in logical order through its logical EOF. For supported resource-fork compression the ranges describe stored resource bytes through the resource fork's EOF. Inline compression has no separate allocation to report. Missing coverage or an invalid descriptor raises an I/O error.
+
+Traversal follows the fork data, extent descriptors and extents overflow keys in [Apple TN1150](https://developer.apple.com/library/archive/technotes/tn/tn1150.html).
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

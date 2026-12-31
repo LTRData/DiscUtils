@@ -37,177 +37,122 @@ internal sealed class FileBuffer : Buffer
     private readonly ForkData _baseData;
     private readonly CatalogNodeId _cnid;
     private readonly Context _context;
+    private readonly bool _resourceFork;
 
-    public FileBuffer(Context context, ForkData baseData, CatalogNodeId catalogNodeId)
+    public FileBuffer(Context context, ForkData baseData, CatalogNodeId catalogNodeId, bool resourceFork = false)
     {
         _context = context;
         _baseData = baseData;
         _cnid = catalogNodeId;
+        _resourceFork = resourceFork;
     }
 
     public override bool CanRead => true;
 
     public override bool CanWrite => false;
 
-    public override long Capacity => (long)_baseData.LogicalSize;
+    public override long Capacity => _baseData.LogicalSize <= long.MaxValue
+        ? (long)_baseData.LogicalSize
+        : throw new IOException("HFS+ fork exceeds the supported size");
 
-    public IEnumerable<StreamExtent> EnumerateAllocationExtents()
+    public IEnumerable<StreamExtent> EnumerateAllocationExtents() => GetRanges(0, Capacity);
+
+    private IEnumerable<StreamExtent> GetRanges(long position, long count)
     {
-        var pos = 0;
-
-        var totalRead = 0;
-
-        var limitedCount = Capacity;
-
-        while (totalRead < limitedCount)
+        var blockSize = _context.VolumeHeader.BlockSize;
+        if (blockSize < 512 || (blockSize & (blockSize - 1)) != 0 ||
+            _baseData.LogicalSize > (ulong)_baseData.TotalBlocks * blockSize)
         {
-            var extent = FindExtent(pos, out var extentLogicalStart);
-            var extentStreamStart = extent.StartBlock * (long)_context.VolumeHeader.BlockSize;
-            var extentSize = extent.BlockCount * (long)_context.VolumeHeader.BlockSize;
+            throw new IOException("Invalid HFS+ fork geometry");
+        }
 
-            var extentOffset = pos + totalRead - extentLogicalStart;
-            var toRead = (int)Math.Min(limitedCount - totalRead, extentSize - extentOffset);
+        if (position < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(position));
+        }
 
-            // Remaining in extent can create a situation where amount to read is zero, and that appears
-            // to be OK, just need to exit thie while loop to avoid infinite loop.
-            if (toRead == 0)
+        var remaining = Math.Min(count, Capacity - position);
+        var blocksSeen = 0U;
+        var descriptors = _baseData.Extents;
+        while (remaining > 0)
+        {
+            foreach (var descriptor in descriptors)
             {
-                break;
+                var blocks = descriptor.BlockCount;
+                if (blocks == 0 || blocks > _baseData.TotalBlocks - blocksSeen ||
+                    (ulong)descriptor.StartBlock + blocks > _context.VolumeHeader.TotalBlocks)
+                {
+                    throw new IOException("Invalid HFS+ extent descriptor");
+                }
+
+                var physical = (ulong)descriptor.StartBlock * blockSize;
+                var size = (ulong)blocks * blockSize;
+                if (physical + size > (ulong)_context.RawStream.Length)
+                {
+                    throw new IOException("HFS+ extent exceeds the backing stream");
+                }
+
+                var offset = position - ((long)blocksSeen * blockSize);
+                blocksSeen += blocks;
+                if (offset >= (long)size)
+                {
+                    continue;
+                }
+
+                var length = Math.Min(remaining, (long)size - offset);
+                yield return new StreamExtent((long)physical + offset, length);
+                remaining -= length;
+                position += length;
+                if (remaining == 0)
+                {
+                    yield break;
+                }
             }
 
-            yield return new(extentStreamStart + extentOffset, toRead);
+            // Overflow keys count allocation blocks in this fork, including all previous records.
+            var key = new ExtentKey(_cnid, blocksSeen, _resourceFork);
+            if (_cnid == CatalogNodeId.ExtentsFileId || _context.ExtentsOverflow?.Find(key) is not { Length: 64 } record)
+            {
+                throw new IOException($"Missing or invalid HFS+ extent record: {key}");
+            }
 
-            totalRead += toRead;
+            descriptors = new ExtentDescriptor[8];
+            for (var i = 0; i < descriptors.Length; i++)
+            {
+                descriptors[i] = EndianUtilities.ToStruct<ExtentDescriptor>(record, i * 8);
+            }
         }
     }
 
     public override int Read(long pos, byte[] buffer, int offset, int count)
+        => Read(pos, buffer.AsSpan(offset, count));
+
+    public override int Read(long pos, Span<byte> buffer)
     {
-        var totalRead = 0;
-
-        var limitedCount = (int)Math.Min(count, Math.Max(0, Capacity - pos));
-
-        while (totalRead < limitedCount)
+        var total = 0;
+        var stream = _context.RawStream;
+        foreach (var range in GetRanges(pos, buffer.Length))
         {
-            var extent = FindExtent(pos, out var extentLogicalStart);
-            var extentStreamStart = extent.StartBlock * (long)_context.VolumeHeader.BlockSize;
-            var extentSize = extent.BlockCount * (long)_context.VolumeHeader.BlockSize;
-
-            var extentOffset = pos + totalRead - extentLogicalStart;
-            var toRead = (int)Math.Min(limitedCount - totalRead, extentSize - extentOffset);
-
-            // Remaining in extent can create a situation where amount to read is zero, and that appears
-            // to be OK, just need to exit thie while loop to avoid infinite loop.
-            if (toRead == 0)
-            {
-                break;
-            }
-
-            var volStream = _context.RawStream;
-            volStream.Position = extentStreamStart + extentOffset;
-
-            if (volStream.Position + toRead > volStream.Length)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            var numRead = volStream.Read(buffer, offset + totalRead, toRead);
-
-            if (numRead < toRead)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            totalRead += numRead;
+            stream.Position = range.Start;
+            stream.ReadExactly(buffer.Slice(total, (int)range.Length));
+            total += (int)range.Length;
         }
 
-        return totalRead;
+        return total;
     }
 
     public override async ValueTask<int> ReadAsync(long pos, Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        var totalRead = 0;
-
-        var limitedCount = (int)Math.Min(buffer.Length, Math.Max(0, Capacity - pos));
-
-        while (totalRead < limitedCount)
+        var total = 0;
+        var stream = _context.RawStream;
+        foreach (var range in GetRanges(pos, buffer.Length))
         {
-            var extent = FindExtent(pos, out var extentLogicalStart);
-            var extentStreamStart = extent.StartBlock * (long)_context.VolumeHeader.BlockSize;
-            var extentSize = extent.BlockCount * (long)_context.VolumeHeader.BlockSize;
-
-            var extentOffset = pos + totalRead - extentLogicalStart;
-            var toRead = (int)Math.Min(limitedCount - totalRead, extentSize - extentOffset);
-
-            // Remaining in extent can create a situation where amount to read is zero, and that appears
-            // to be OK, just need to exit thie while loop to avoid infinite loop.
-            if (toRead == 0)
-            {
-                break;
-            }
-
-            var volStream = _context.RawStream;
-            volStream.Position = extentStreamStart + extentOffset;
-
-            if (volStream.Position + toRead > volStream.Length)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            var numRead = await volStream.ReadAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
-
-            if (numRead < toRead)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            totalRead += numRead;
+            stream.Position = range.Start;
+            await stream.ReadExactlyAsync(buffer.Slice(total, (int)range.Length), cancellationToken).ConfigureAwait(false);
+            total += (int)range.Length;
         }
 
-        return totalRead;
-    }
-
-    public override int Read(long pos, Span<byte> buffer)
-    {
-        var totalRead = 0;
-
-        var limitedCount = (int)Math.Min(buffer.Length, Math.Max(0, Capacity - pos));
-
-        while (totalRead < limitedCount)
-        {
-            var extent = FindExtent(pos, out var extentLogicalStart);
-            var extentStreamStart = extent.StartBlock * (long)_context.VolumeHeader.BlockSize;
-            var extentSize = extent.BlockCount * (long)_context.VolumeHeader.BlockSize;
-
-            var extentOffset = pos + totalRead - extentLogicalStart;
-            var toRead = (int)Math.Min(limitedCount - totalRead, extentSize - extentOffset);
-
-            // Remaining in extent can create a situation where amount to read is zero, and that appears
-            // to be OK, just need to exit thie while loop to avoid infinite loop.
-            if (toRead == 0)
-            {
-                break;
-            }
-
-            var volStream = _context.RawStream;
-            volStream.Position = extentStreamStart + extentOffset;
-
-            if (volStream.Position + toRead > volStream.Length)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            var numRead = volStream.Read(buffer.Slice(totalRead, toRead));
-
-            if (numRead < toRead)
-            {
-                throw new NotSupportedException("Unsupported HFS+ file system: Cannot find allocation for file");
-            }
-
-            totalRead += numRead;
-        }
-
-        return totalRead;
+        return total;
     }
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
@@ -225,49 +170,4 @@ internal sealed class FileBuffer : Buffer
 
     public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
         => SingleValueEnumerable.Get(new StreamExtent(start, Math.Min(start + count, Capacity) - start));
-
-    private ExtentDescriptor FindExtent(long pos, out long extentLogicalStart)
-    {
-        uint blocksSeen = 0;
-        var block = (uint)(pos / _context.VolumeHeader.BlockSize);
-        for (var i = 0; i < _baseData.Extents.Length; ++i)
-        {
-            if (blocksSeen + _baseData.Extents[i].BlockCount > block)
-            {
-                extentLogicalStart = blocksSeen * (long)_context.VolumeHeader.BlockSize;
-                return _baseData.Extents[i];
-            }
-
-            blocksSeen += _baseData.Extents[i].BlockCount;
-        }
-
-        while (blocksSeen < _baseData.TotalBlocks)
-        {
-            var extentData = _context.ExtentsOverflow.Find(new ExtentKey(_cnid, blocksSeen, false));
-
-            if (extentData != null)
-            {
-                var extentDescriptorCount = extentData.Length / 8;
-                for (var a = 0; a < extentDescriptorCount; a++)
-                {
-                    var extentDescriptor = new ExtentDescriptor();
-                    var bytesRead = extentDescriptor.ReadFrom(extentData, a * 8);
-
-                    if (blocksSeen + extentDescriptor.BlockCount > block)
-                    {
-                        extentLogicalStart = blocksSeen * (long)_context.VolumeHeader.BlockSize;
-                        return extentDescriptor;
-                    }
-
-                    blocksSeen += extentDescriptor.BlockCount;
-                }
-            }
-            else
-            {
-                throw new IOException($"Missing extent from extent overflow file: cnid={_cnid}, blocksSeen={blocksSeen}");
-            }
-        }
-
-        throw new InvalidOperationException("Requested file fragment beyond EOF");
-    }
 }

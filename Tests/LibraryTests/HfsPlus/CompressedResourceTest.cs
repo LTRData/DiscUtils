@@ -15,7 +15,7 @@ public class CompressedResourceTest
     public void ReadThreeMembersThroughFileSystem()
     {
         SetupHelper.RegisterAssembly(typeof(HfsPlusFileSystem).Assembly);
-        using var image = File.OpenRead(AppleDeveloperDiskImageFactAttribute.DeveloperImage!);
+        using var image = System.IO.File.OpenRead(AppleDeveloperDiskImageFactAttribute.DeveloperImage!);
         using var disk = new Disk(image, Ownership.None);
         var volume = Assert.Single(VolumeManager.GetPhysicalVolumes(disk));
         var format = Assert.Single(FileSystemManager.DetectFileSystems(volume));
@@ -45,7 +45,7 @@ public class CompressedResourceTest
                     return base.Skip;
                 }
 
-                using var image = File.OpenRead(path);
+                using var image = System.IO.File.OpenRead(path);
                 using var sha = SHA256.Create();
                 return Hex(sha.ComputeHash(image)) == "C74E90CE0F425AC5079D6E367F6E796E1C5718F48F34B100E9C47339BAE3711A"
                     ? null

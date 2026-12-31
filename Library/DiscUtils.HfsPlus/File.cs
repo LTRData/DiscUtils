@@ -142,7 +142,7 @@ internal class File : IVfsFileWithStreams
 
                     case FileCompressionType.ZlibResource:
                         // The data is stored in the resource fork.
-                        var buffer = new FileBuffer(Context, fileInfo.ResourceFork, fileInfo.FileId);
+                        var buffer = new FileBuffer(Context, fileInfo.ResourceFork, fileInfo.FileId, resourceFork: true);
                         var compressionFork = new CompressionResourceHeader();
                         Span<byte> compressionForkData = stackalloc byte[CompressionResourceHeader.Size];
                         buffer.Read(0, compressionForkData);
@@ -237,7 +237,7 @@ internal class File : IVfsFileWithStreams
 
                 case FileCompressionType.ZlibResource:
                     // The data is stored in the resource fork.
-                    return new FileBuffer(Context, fileInfo.ResourceFork, fileInfo.FileId).EnumerateAllocationExtents();
+                    return new FileBuffer(Context, fileInfo.ResourceFork, fileInfo.FileId, resourceFork: true).EnumerateAllocationExtents();
 
                 default:
                     throw new NotSupportedException($"The HfsPlus compression type {compressionAttribute.CompressionType} is not supported by DiscUtils.HfsPlus");

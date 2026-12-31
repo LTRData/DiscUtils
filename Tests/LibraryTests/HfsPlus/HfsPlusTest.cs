@@ -47,7 +47,7 @@ public class HfsPlusTest
     {
         var path = AppleDeveloperDiskImageFactAttribute.DeveloperImage!;
 
-        using Stream developerDiskImageStream = File.OpenRead(path);
+        using Stream developerDiskImageStream = System.IO.File.OpenRead(path);
         using var disk = new Disk(developerDiskImageStream, Ownership.None);
         // Find the first (and supposedly, only, HFS partition)
         var volumes = VolumeManager.GetPhysicalVolumes(disk);
