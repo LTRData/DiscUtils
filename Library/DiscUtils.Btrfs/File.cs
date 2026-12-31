@@ -55,19 +55,26 @@ internal class File : IVfsFile
         set => throw new NotImplementedException();
     }
 
-    public IBuffer FileContent
-    {
-        get
-        {
-            var extents = Context.FindKey<ExtentData>(DirEntry.TreeId, new Key(DirEntry.ObjectId, ItemType.ExtentData));
-            return BufferFromExtentList(extents);
-        }
-    }
+    public IBuffer FileContent => BufferFromExtentList(GetFileExtents());
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
+        => GetFileExtents().Select(extent => extent.GetExtent(Context)).Where(static range => range.Length != 0);
+
+    private IEnumerable<ExtentData> GetFileExtents()
     {
         var extents = Context.FindKey<ExtentData>(DirEntry.TreeId, new Key(DirEntry.ObjectId, ItemType.ExtentData));
-        return extents.Select(extent => extent.GetExtent(Context));
+        var end = 0UL;
+        foreach (var extent in extents)
+        {
+            var size = extent.Type == ExtentDataType.Inline ? extent.DecodedSize : extent.LogicalSize;
+            if (extent.Key.Offset < end || size > long.MaxValue || extent.Key.Offset > (ulong)long.MaxValue - size)
+            {
+                throw new IOException("Invalid or overlapping Btrfs file range");
+            }
+
+            end = extent.Key.Offset + size;
+            yield return extent;
+        }
     }
 
     private StreamBuffer BufferFromExtentList(IEnumerable<ExtentData> extents)
@@ -82,10 +89,10 @@ internal class File : IVfsFile
             builderExtents.Add(builderExtent);
         }
 
-        return new StreamBuffer(new BuiltStream((long)DirEntry.FileSize, builderExtents), Ownership.Dispose);
+        return new StreamBuffer(new BuiltStream(FileLength, builderExtents), Ownership.Dispose);
     }
 
-    public long FileLength => (long)DirEntry.FileSize;
+    public long FileLength => checked((long)DirEntry.FileSize);
 
     public DateTime LastAccessTimeUtc
     {

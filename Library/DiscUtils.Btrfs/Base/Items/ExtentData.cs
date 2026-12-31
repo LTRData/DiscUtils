@@ -46,7 +46,7 @@ internal class ExtentData : BaseItem
     public ulong Generation { get; private set; }
 
     /// <summary>
-    ///  (n) size of decoded extent 
+    /// Upper bound on the decoded extent size (ram_bytes).
     /// </summary>
     public ulong DecodedSize { get; private set; }
 
@@ -90,6 +90,8 @@ internal class ExtentData : BaseItem
     /// </summary>
     public ulong LogicalSize { get; private set; }
 
+    private ushort OtherEncoding { get; set; }
+
     public override int Size => Type == ExtentDataType.Inline ? InlineData.Length + 0x15 : 0x35;
 
     public override int ReadFrom(ReadOnlySpan<byte> buffer)
@@ -98,7 +100,7 @@ internal class ExtentData : BaseItem
         DecodedSize = EndianUtilities.ToUInt64LittleEndian(buffer[0x8..]);
         Compression = (ExtentDataCompression)buffer[0x10];
         Encryption = buffer[0x11] != 0;
-        //12 	2 	UINT 	other encoding (0=none)
+        OtherEncoding = EndianUtilities.ToUInt16LittleEndian(buffer[0x12..]);
         Type = (ExtentDataType)buffer[0x14];
 
         if (Type == ExtentDataType.Inline)
@@ -118,37 +120,19 @@ internal class ExtentData : BaseItem
 
     public Stream GetStream(Context context)
     {
-        if (Encryption)
+        var allocation = GetExtent(context);
+        if (Type == ExtentDataType.PreAlloc || (Type == ExtentDataType.Regular && ExtentAddress == 0))
         {
-            throw new IOException("Extent encryption is not supported");
+            return new ZeroStream((long)LogicalSize);
         }
 
-        Stream stream;
-        switch (Type)
-        {
-            case ExtentDataType.Inline:
-                var data = InlineData;
-                stream = new MemoryStream(data);
-                break;
-            case ExtentDataType.Regular:
-                var address = ExtentAddress;
-                if (address == 0)
-                {
-                    stream = new ZeroStream((long)LogicalSize);
-                }
-                else
-                {
-                    var physicalAddress = context.MapToPhysical(address);
-                    stream = new SubStream(context.RawStream, Ownership.None, (long)(physicalAddress + ExtentOffset), (long)ExtentSize);
-                }
-
-                break;
-            case ExtentDataType.PreAlloc:
-                throw new NotImplementedException();
-            default:
-                throw new IOException("invalid extent type");
-        }
-
+        Stream stream = Type == ExtentDataType.Inline
+            ? new MemoryStream(InlineData, writable: false)
+            : new SubStream(context.RawStream, Ownership.None, allocation.Start, allocation.Length);
+        // ram_bytes can overestimate the decoded size after splitting. Only
+        // decode through the end of the requested slice.
+        var decodedLength = Type == ExtentDataType.Inline ? (long)DecodedSize : (long)(ExtentOffset + LogicalSize);
+        var sliced = Type == ExtentDataType.Regular && (ExtentOffset != 0 || LogicalSize != DecodedSize);
         switch (Compression)
         {
             case ExtentDataCompression.None:
@@ -156,9 +140,23 @@ internal class ExtentData : BaseItem
 
             case ExtentDataCompression.Zlib:
                 {
+                    if (sliced)
+                    {
+                        // A forward-only decoder cannot rewind after a seek. Buffer one
+                        // decoded extent, bounded by BTRFS_MAX_UNCOMPRESSED (128 KiB).
+                        using var input = stream;
+#if NET6_0_OR_GREATER
+                        using var decoder = new ZLibStream(input, CompressionMode.Decompress);
+#else
+                        using var decoder = new ZlibStream(new PaddedInput(input), CompressionMode.Decompress, leaveOpen: false);
+#endif
+                        var decoded = decoder.ReadExactly((int)decodedLength);
+                        return new MemoryStream(decoded, (int)ExtentOffset, (int)LogicalSize, writable: false);
+                    }
+
                     var zlib = new ZlibStream(stream, CompressionMode.Decompress, leaveOpen: false);
                     var sparse = SparseStream.FromStream(zlib, Ownership.Dispose);
-                    var length = new LengthWrappingStream(sparse, (long)LogicalSize, Ownership.Dispose);
+                    var length = new LengthWrappingStream(sparse, decodedLength, Ownership.Dispose);
                     stream = new PositionWrappingStream(length, currentPosition: 0, Ownership.Dispose);
                     break;
                 }
@@ -168,15 +166,25 @@ internal class ExtentData : BaseItem
                     Span<byte> buffer = stackalloc byte[sizeof(uint)];
                     stream.ReadExactly(buffer);
                     var totalLength = EndianUtilities.ToUInt32LittleEndian(buffer);
+                    if (totalLength < sizeof(uint) || totalLength > stream.Length)
+                    {
+                        throw new IOException("Invalid Btrfs LZO extent length");
+                    }
+
                     long processed = sizeof(uint);
                     var parts = new List<SparseStream>();
-                    var remaining = (long)LogicalSize;
+                    var remaining = (long)Math.Min(DecodedSize, 128UL * Sizes.OneKiB);
                     while (processed < totalLength)
                     {
                         stream.Position = processed;
                         stream.ReadExactly(buffer);
                         var partLength = EndianUtilities.ToUInt32LittleEndian(buffer);
                         processed += sizeof(uint);
+                        if (partLength == 0 || partLength > totalLength - processed || remaining <= 0)
+                        {
+                            throw new IOException("Invalid Btrfs LZO segment");
+                        }
+
                         var part = new SubStream(stream, Ownership.Dispose, processed, partLength);
                         var uncompressed = new SeekableLzoStream(part, CompressionMode.Decompress, leaveOpen: false);
                         uncompressed.SetLength(Math.Min(Sizes.OneKiB * 4, remaining));
@@ -192,10 +200,8 @@ internal class ExtentData : BaseItem
 #if NET462_OR_GREATER || NETSTANDARD || NETCOREAPP
             case ExtentDataCompression.Zstd:
                 {
-                    var buffer = new MemoryStream();
-                    using var zlib = new DecompressionStream(stream, leaveOpen: false);
-                    zlib.CopyTo(buffer);
-                    stream = buffer;
+                    using var decoder = new DecompressionStream(stream, leaveOpen: false);
+                    stream = new MemoryStream(decoder.ReadExactly(checked((int)decodedLength)), writable: false);
                     break;
                 }
 #endif
@@ -204,11 +210,27 @@ internal class ExtentData : BaseItem
                 throw new IOException($"Unsupported extent compression ({Compression})");
         }
 
-        return stream;
+        return Type == ExtentDataType.Regular && Compression != ExtentDataCompression.None
+            ? new SubStream(stream, Ownership.Dispose, (long)ExtentOffset, (long)LogicalSize)
+            : stream;
     }
+
+#if !NET6_0_OR_GREATER
+    // Sector padding means the final four allocation bytes are not the zlib footer.
+    // Use the shared decoder's sequential input mode for these allocations.
+    private sealed class PaddedInput(Stream input) : SubStream(input, 0, input.Length)
+    {
+        public override bool CanSeek => false;
+    }
+#endif
 
     public StreamExtent GetExtent(Context context)
     {
+        if (OtherEncoding != 0)
+        {
+            throw new IOException("Unsupported Btrfs extent encoding");
+        }
+
         if (Encryption)
         {
             throw new IOException("Extent encryption is not supported");
@@ -217,6 +239,10 @@ internal class ExtentData : BaseItem
         switch (Type)
         {
             case ExtentDataType.Inline:
+                if (DecodedSize > 128 * Sizes.OneKiB)
+                {
+                    throw new IOException("Invalid Btrfs inline size");
+                }
 
                 if (PhysicalPostiiton > 0)
                 {
@@ -226,19 +252,43 @@ internal class ExtentData : BaseItem
                 break;
 
             case ExtentDataType.Regular:
-                var address = ExtentAddress;
-                if (address == 0)
+            case ExtentDataType.PreAlloc:
+                if (LogicalSize == 0 || LogicalSize > long.MaxValue || Key.Offset > (ulong)long.MaxValue - LogicalSize)
                 {
-                }
-                else
-                {
-                    var physicalAddress = context.MapToPhysical(address);
-                    return new((long)(physicalAddress + ExtentOffset), (long)ExtentSize);
+                    throw new IOException("Invalid Btrfs logical file range");
                 }
 
-                break;
-            case ExtentDataType.PreAlloc:
-                throw new NotImplementedException();
+                if (ExtentAddress == 0)
+                {
+                    if (Type != ExtentDataType.Regular || Compression != ExtentDataCompression.None)
+                    {
+                        throw new IOException("Invalid Btrfs hole");
+                    }
+
+                    return StreamExtent.Empty;
+                }
+
+                var compressed = Compression != ExtentDataCompression.None;
+                var available = compressed ? Math.Min(DecodedSize, 128UL * Sizes.OneKiB) : ExtentSize;
+                if (ExtentSize == 0 || ExtentSize > ulong.MaxValue - ExtentAddress ||
+                    ExtentOffset > available || LogicalSize > available - ExtentOffset ||
+                    (compressed && (Type == ExtentDataType.PreAlloc || Compression > ExtentDataCompression.Zstd ||
+                        ExtentSize > 128 * Sizes.OneKiB)))
+                {
+                    throw new IOException("Invalid Btrfs file extent");
+                }
+
+                var physical = context.MapToPhysical(ExtentAddress, ExtentSize);
+                var length = (ulong)context.RawStream.Length;
+                if (physical > length || ExtentSize > length - physical)
+                {
+                    throw new IOException("Btrfs extent exceeds the backing stream");
+                }
+
+                // A compressed slice depends on the entire encoded allocation.
+                return compressed
+                    ? new StreamExtent((long)physical, (long)ExtentSize)
+                    : new StreamExtent((long)(physical + ExtentOffset), (long)LogicalSize);
 
             default:
                 throw new IOException("invalid extent type");
