@@ -105,19 +105,49 @@ public sealed class ContentStream : MappedStream
         }
     }
 
-    public override void Flush()
+    public override void Flush() => FlushCore(null);
+
+    public override void Flush(bool flushToDisk) => FlushCore(flushToDisk);
+
+    private void FlushCore(bool? flushToDisk)
     {
-        CheckDisposed();
-
-        if (!CanWrite)
+        CheckFlushAllowed();
+        try
         {
-            throw new InvalidOperationException("Attempt to flush to read-only VHDX");
+            if (flushToDisk.HasValue)
+            {
+                _fileStream.Flush(flushToDisk.Value);
+            }
+            else
+            {
+                _fileStream.Flush();
+            }
         }
-
-        _fileStream.Flush();
+        catch
+        {
+            // Buffered BAT or bitmap writes may only report failure here.
+            _freeSpaceTable.MarkFaulted();
+            throw;
+        }
     }
 
-    public override void Flush(bool flushToDisk)
+    /// <inheritdoc/>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CheckFlushAllowed();
+        try
+        {
+            await _fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _freeSpaceTable.MarkFaulted();
+            throw;
+        }
+    }
+
+    private void CheckFlushAllowed()
     {
         CheckDisposed();
 
@@ -126,7 +156,7 @@ public sealed class ContentStream : MappedStream
             throw new InvalidOperationException("Attempt to flush to read-only VHDX");
         }
 
-        _fileStream.Flush(flushToDisk);
+        _freeSpaceTable.CheckHealthy();
     }
 
     public override IEnumerable<StreamExtent> MapContent(long start, long length)
@@ -182,49 +212,42 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toRead = Math.Min(blockBytesRemaining, totalToRead - totalRead);
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus == PayloadBlockStatus.FullyPresent)
             {
                 _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                var read = _fileStream.ReadMaximum(buffer, offset + totalRead,
-                    Math.Min(blockBytesRemaining, totalToRead - totalRead));
-
-                totalRead += read;
+                _fileStream.ReadExactly(buffer, offset + totalRead, toRead);
             }
             else if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
                 var bitmap = chunk.GetBlockBitmap(blockIndex);
 
                 var numSectors = bitmap.ContiguousBits(sectorIndex, out var present);
-                var toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, totalToRead - totalRead);
-                int read;
+                toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, toRead);
 
                 if (present)
                 {
                     _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                    read = _fileStream.ReadMaximum(buffer, offset + totalRead, toRead);
+                    _fileStream.ReadExactly(buffer, offset + totalRead, toRead);
                 }
                 else
                 {
                     _parentStream.Position = _position + totalRead;
-                    read = _parentStream.ReadMaximum(buffer, offset + totalRead, toRead);
+                    _parentStream.ReadExactly(buffer, offset + totalRead, toRead);
                 }
-
-                totalRead += read;
             }
             else if (blockStatus == PayloadBlockStatus.NotPresent)
             {
                 _parentStream.Position = _position + totalRead;
-                var read = _parentStream.ReadMaximum(buffer, offset + totalRead, Math.Min(blockBytesRemaining, totalToRead - totalRead));
-
-                totalRead += read;
+                _parentStream.ReadExactly(buffer, offset + totalRead, toRead);
             }
             else
             {
-                var zeroed = Math.Min(blockBytesRemaining, totalToRead - totalRead);
-                Array.Clear(buffer, offset + totalRead, zeroed);
-                totalRead += zeroed;
+                Array.Clear(buffer, offset + totalRead, toRead);
             }
+
+            totalRead += toRead;
         }
 
         _position += totalRead;
@@ -262,48 +285,42 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toRead = Math.Min(blockBytesRemaining, totalToRead - totalRead);
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus == PayloadBlockStatus.FullyPresent)
             {
                 _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                var read = await _fileStream.ReadMaximumAsync(buffer.Slice(totalRead, Math.Min(blockBytesRemaining, totalToRead - totalRead)), cancellationToken).ConfigureAwait(false);
-
-                totalRead += read;
+                await _fileStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
             }
             else if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
                 var bitmap = await chunk.GetBlockBitmapAsync(blockIndex, cancellationToken).ConfigureAwait(false);
 
                 var numSectors = bitmap.ContiguousBits(sectorIndex, out var present);
-                var toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, totalToRead - totalRead);
-                int read;
+                toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, toRead);
 
                 if (present)
                 {
                     _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                    read = await _fileStream.ReadMaximumAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                    await _fileStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
                     _parentStream.Position = _position + totalRead;
-                    read = await _parentStream.ReadMaximumAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
+                    await _parentStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
                 }
-
-                totalRead += read;
             }
             else if (blockStatus == PayloadBlockStatus.NotPresent)
             {
                 _parentStream.Position = _position + totalRead;
-                var read = await _parentStream.ReadMaximumAsync(buffer.Slice(totalRead, Math.Min(blockBytesRemaining, totalToRead - totalRead)), cancellationToken).ConfigureAwait(false);
-
-                totalRead += read;
+                await _parentStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                var zeroed = Math.Min(blockBytesRemaining, totalToRead - totalRead);
-                buffer.Span.Slice(totalRead, zeroed).Clear();
-                totalRead += zeroed;
+                buffer.Span.Slice(totalRead, toRead).Clear();
             }
+
+            totalRead += toRead;
         }
 
         _position += totalRead;
@@ -341,48 +358,42 @@ public sealed class ContentStream : MappedStream
             var blockOffset = (int)(sectorIndex * _metadata.LogicalSectorSize);
             var blockBytesRemaining = (int)(_fileParameters.BlockSize - blockOffset);
 
+            var toRead = Math.Min(blockBytesRemaining, totalToRead - totalRead);
             var blockStatus = chunk.GetBlockStatus(blockIndex);
             if (blockStatus == PayloadBlockStatus.FullyPresent)
             {
                 _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                var read = _fileStream.ReadMaximum(buffer.Slice(totalRead, Math.Min(blockBytesRemaining, totalToRead - totalRead)));
-
-                totalRead += read;
+                _fileStream.ReadExactly(buffer.Slice(totalRead, toRead));
             }
             else if (blockStatus == PayloadBlockStatus.PartiallyPresent)
             {
                 var bitmap = chunk.GetBlockBitmap(blockIndex);
 
                 var numSectors = bitmap.ContiguousBits(sectorIndex, out var present);
-                var toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, totalToRead - totalRead);
-                int read;
+                toRead = (int)Math.Min(numSectors * _metadata.LogicalSectorSize, toRead);
 
                 if (present)
                 {
                     _fileStream.Position = chunk.GetBlockPosition(blockIndex) + blockOffset;
-                    read = _fileStream.ReadMaximum(buffer.Slice(totalRead, toRead));
+                    _fileStream.ReadExactly(buffer.Slice(totalRead, toRead));
                 }
                 else
                 {
                     _parentStream.Position = _position + totalRead;
-                    read = _parentStream.ReadMaximum(buffer.Slice(totalRead, toRead));
+                    _parentStream.ReadExactly(buffer.Slice(totalRead, toRead));
                 }
-
-                totalRead += read;
             }
             else if (blockStatus == PayloadBlockStatus.NotPresent)
             {
                 _parentStream.Position = _position + totalRead;
-                var read = _parentStream.ReadMaximum(buffer.Slice(totalRead, Math.Min(blockBytesRemaining, totalToRead - totalRead)));
-
-                totalRead += read;
+                _parentStream.ReadExactly(buffer.Slice(totalRead, toRead));
             }
             else
             {
-                var zeroed = Math.Min(blockBytesRemaining, totalToRead - totalRead);
-                buffer.Slice(totalRead, zeroed).Clear();
-                totalRead += zeroed;
+                buffer.Slice(totalRead, toRead).Clear();
             }
+
+            totalRead += toRead;
         }
 
         _position += totalRead;

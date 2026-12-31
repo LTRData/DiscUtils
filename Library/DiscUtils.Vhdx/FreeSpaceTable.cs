@@ -40,7 +40,7 @@ internal sealed class FreeSpaceTable
     {
         if (_faulted)
         {
-            throw new IOException("VHDX metadata write failed. Reopen the image before accessing content.");
+            throw new IOException("VHDX allocation or metadata persistence failed. Reopen the image before accessing content.");
         }
     }
 

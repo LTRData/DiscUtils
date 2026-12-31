@@ -379,8 +379,19 @@ public sealed class Chunk
             }
 
             pos = MathUtilities.RoundUp(_file.Length, Sizes.OneMiB);
-            _file.SetLength(pos + sizeBytes);
-            _freeSpace.ExtendTo(pos + sizeBytes, false);
+            try
+            {
+                _file.SetLength(pos + sizeBytes);
+                _freeSpace.ExtendTo(pos + sizeBytes, false);
+            }
+            catch
+            {
+                // A failed resize may already have changed the backing length.
+                // Rebuild ownership from the BAT on reopen.
+                _freeSpace.MarkFaulted();
+                throw;
+            }
+
             initialized = _freeSpace.ZeroOnExtension;
         }
 

@@ -701,6 +701,129 @@ public class DifferencingWriteTest
         Assert.Equal(0x66, reopened.Content.ReadByte());
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PrematureEofFailsWithinSectorRun(bool partial, bool inherited)
+    {
+        using var parent = CreateParentDiskWithPattern(0xAB);
+        using var initial = CreateDifferencingDisk(parent);
+        var child = partial || inherited;
+        using var stream = new NonZeroExtendingStream(child ? initial.ToArray() : [], 0xDE);
+        using var layer = child
+            ? new DiskImageFile(stream, Ownership.None)
+            : DiskImageFile.InitializeDynamic(stream, Ownership.None, DiskCapacity);
+        using var source = new NonZeroExtendingStream(new byte[DefaultSectorSize * 2], 0);
+        using var view = layer.OpenContent(SparseStream.FromStream(source, Ownership.None), Ownership.Dispose);
+        var content = Assert.IsType<ContentStream>(Assert.IsType<AligningStream>(view).WrappedStream);
+        var payload = stream.Length;
+        var buffer = new byte[DefaultSectorSize];
+        if (partial || !inherited)
+        {
+            buffer[0] = 0x77;
+            content.Write(buffer, 0, buffer.Length);
+        }
+
+        var position = partial && inherited ? DefaultSectorSize : 0;
+        var failing = inherited ? source : stream;
+        foreach (var prefix in new[] { 0, 17 })
+        {
+            content.Position = position;
+            var end = (inherited ? position : payload) + prefix;
+            failing.StopReadingAt(end);
+            Assert.Throws<EndOfStreamException>(() => content.Read(buffer, 0, buffer.Length));
+            failing.StopReadingAt(end);
+            Assert.Throws<EndOfStreamException>(() => content.Read(buffer.AsSpan()));
+            failing.StopReadingAt(end);
+            await Assert.ThrowsAsync<EndOfStreamException>(async () => Assert.Equal(buffer.Length, await content.ReadAsync(buffer.AsMemory(), default)));
+            Assert.Equal(position, content.Position);
+        }
+
+        failing.StopReadingAt(long.MaxValue);
+        Assert.Equal(buffer.Length, content.Read(buffer, 0, buffer.Length));
+        Assert.Equal(inherited ? 0 : 0x77, buffer[0]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task FlushFailureInvalidatesAllViews(int path)
+    {
+        using var stream = new NonZeroExtendingStream([], 0xDE);
+        using var layer = DiskImageFile.InitializeDynamic(stream, Ownership.None, DiskCapacity);
+        using var first = layer.OpenContent(null, Ownership.None);
+        using var second = layer.OpenContent(null, Ownership.None);
+        first.WriteByte(0x77);
+        Assert.Equal(0x77, second.ReadByte());
+        stream.FailFlush = true;
+        switch (path)
+        {
+            case 0:
+                Assert.Throws<IOException>(() => first.Flush());
+                break;
+            case 1:
+                Assert.Throws<IOException>(() => first.Flush(flushToDisk: true));
+                break;
+            case 2:
+                await Assert.ThrowsAsync<IOException>(() => first.FlushAsync());
+                Assert.True(stream.AsyncFlushCalled);
+                break;
+            case 3:
+                Assert.Throws<IOException>(() => layer.Flush());
+                break;
+            default:
+                Assert.Throws<IOException>(() => layer.Dispose());
+                break;
+        }
+
+        Assert.Throws<IOException>(() => second.ReadByte());
+        Assert.Throws<IOException>(() => first.WriteByte(0x22));
+        using var reopened = new Disk(stream, Ownership.None);
+        Assert.Equal(0x77, reopened.Content.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResizeFailureAfterExtensionRequiresReopen(bool asyncIo)
+    {
+        using var stream = new NonZeroExtendingStream([], 0xDE);
+        using var layer = DiskImageFile.InitializeDynamic(stream, Ownership.None, DiskCapacity);
+        using var first = layer.OpenContent(null, Ownership.None);
+        using var second = layer.OpenContent(null, Ownership.None);
+        first.WriteByte(0x77);
+        var length = stream.Length;
+        first.Position = DefaultBlockSize;
+        stream.FailAfterResize = true;
+        var sector = new byte[DefaultSectorSize];
+        if (asyncIo)
+        {
+            await Assert.ThrowsAsync<IOException>(async () => await first.WriteAsync(sector.AsMemory(), default));
+        }
+        else
+        {
+            Assert.Throws<IOException>(() => first.Write(sector, 0, sector.Length));
+        }
+
+        Assert.Equal(length + DefaultBlockSize, stream.Length);
+        Assert.Throws<IOException>(() => second.ReadByte());
+        Assert.Throws<IOException>(() => first.WriteByte(0x22));
+        using var reopened = new Disk(stream, Ownership.None);
+        Assert.Equal(0x77, reopened.Content.ReadByte());
+        reopened.Content.Position = DefaultBlockSize;
+        Assert.Equal(0, reopened.Content.ReadByte());
+        reopened.Content.WriteByte(0x22);
+        Assert.Equal(length + DefaultBlockSize, stream.Length);
+        reopened.Content.Position = DefaultBlockSize;
+        Assert.Equal(0, reopened.Content.ReadByte());
+        Assert.Equal(0x22, reopened.Content.ReadByte());
+    }
+
     [Fact]
     public void LayerViewsShareAllocationUpdates()
     {
@@ -953,9 +1076,52 @@ public class DifferencingWriteTest
             set => _inner.Position = value;
         }
 
-        public override void Flush() => _inner.Flush();
+        public bool AsyncFlushCalled { get; private set; }
 
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            AsyncFlushCalled = true;
+            return base.FlushAsync(cancellationToken);
+        }
+
+        public bool FailFlush { get; set; }
+        public bool FailAfterResize { get; set; }
+        private long _end = long.MaxValue;
+        private bool _returnedEof;
+
+        public void StopReadingAt(long end)
+        {
+            _end = end;
+            _returnedEof = false;
+        }
+
+        public override void Flush()
+        {
+            if (FailFlush)
+            {
+                FailFlush = false;
+                throw new IOException("Injected flush failure");
+            }
+
+            _inner.Flush();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            // Bound the negative control even if the caller retries from the same sector.
+            if (_returnedEof)
+            {
+                throw new InvalidOperationException("Retried after EOF");
+            }
+
+            if (Position >= _end)
+            {
+                _returnedEof = true;
+                return 0;
+            }
+
+            return _inner.Read(buffer, offset, (int)Math.Min(count, _end - Position));
+        }
 
         public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
 
@@ -978,6 +1144,11 @@ public class DifferencingWriteTest
                 }
 
                 _inner.Position = savedPos;
+                if (FailAfterResize)
+                {
+                    FailAfterResize = false;
+                    throw new IOException("Injected resize failure");
+                }
             }
         }
 

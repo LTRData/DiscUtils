@@ -621,6 +621,12 @@ public sealed class DiskImageFile : VirtualDiskLayer
                 _fileStream = null;
             }
         }
+        catch
+        {
+            // Disposing or flushing the backing stream can report deferred writes.
+            _freeSpace?.MarkFaulted();
+            throw;
+        }
         finally
         {
             base.Dispose(disposing);
@@ -629,8 +635,21 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     public override void Flush()
     {
-        _logicalStream?.Flush();
-        _fileStream?.Flush();
+        var writable = _fileStream?.CanWrite == true;
+        try
+        {
+            _logicalStream?.Flush();
+            _fileStream?.Flush();
+        }
+        catch
+        {
+            if (writable)
+            {
+                _freeSpace.MarkFaulted();
+            }
+
+            throw;
+        }
     }
 
     // MS-VHDX 2.5. Only children need the bitmap slot of the last chunk.
