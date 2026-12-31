@@ -46,7 +46,7 @@ internal class ExtentData : BaseItem
     public ulong Generation { get; private set; }
 
     /// <summary>
-    ///  (n) size of decoded extent 
+    /// Upper bound on the decoded extent size (ram_bytes).
     /// </summary>
     public ulong DecodedSize { get; private set; }
 
@@ -129,7 +129,9 @@ internal class ExtentData : BaseItem
         Stream stream = Type == ExtentDataType.Inline
             ? new MemoryStream(InlineData, writable: false)
             : new SubStream(context.RawStream, Ownership.None, allocation.Start, allocation.Length);
-        var decodedLength = (long)DecodedSize;
+        // ram_bytes can overestimate the decoded size after splitting. Only
+        // decode through the end of the requested slice.
+        var decodedLength = Type == ExtentDataType.Inline ? (long)DecodedSize : (long)(ExtentOffset + LogicalSize);
         var sliced = Type == ExtentDataType.Regular && (ExtentOffset != 0 || LogicalSize != DecodedSize);
         switch (Compression)
         {
@@ -171,7 +173,7 @@ internal class ExtentData : BaseItem
 
                     long processed = sizeof(uint);
                     var parts = new List<SparseStream>();
-                    var remaining = decodedLength;
+                    var remaining = (long)Math.Min(DecodedSize, 128UL * Sizes.OneKiB);
                     while (processed < totalLength)
                     {
                         stream.Position = processed;
@@ -258,7 +260,7 @@ internal class ExtentData : BaseItem
 
                 if (ExtentAddress == 0)
                 {
-                    if (Type != ExtentDataType.Regular || ExtentSize != 0 || Compression != ExtentDataCompression.None)
+                    if (Type != ExtentDataType.Regular || Compression != ExtentDataCompression.None)
                     {
                         throw new IOException("Invalid Btrfs hole");
                     }
@@ -267,11 +269,11 @@ internal class ExtentData : BaseItem
                 }
 
                 var compressed = Compression != ExtentDataCompression.None;
-                var available = compressed ? DecodedSize : ExtentSize;
+                var available = compressed ? Math.Min(DecodedSize, 128UL * Sizes.OneKiB) : ExtentSize;
                 if (ExtentSize == 0 || ExtentSize > ulong.MaxValue - ExtentAddress ||
                     ExtentOffset > available || LogicalSize > available - ExtentOffset ||
                     (compressed && (Type == ExtentDataType.PreAlloc || Compression > ExtentDataCompression.Zstd ||
-                        DecodedSize > 128 * Sizes.OneKiB || ExtentSize > 128 * Sizes.OneKiB)))
+                        ExtentSize > 128 * Sizes.OneKiB)))
                 {
                     throw new IOException("Invalid Btrfs file extent");
                 }

@@ -30,17 +30,19 @@ public class ExtentTests
         return new Context(new BtrfsFileSystemOptions()) { SuperBlock = super, RawStream = raw };
     }
 
-    private static ExtentData Parse(byte type, ulong offset, ulong size, byte compression = 0, bool hole = false)
+    private static ExtentData Parse(byte type, ulong offset, ulong size, byte compression = 0, bool hole = false,
+        ulong decodedSize = 3 * Block)
     {
         var item = new byte[53];
-        item[9] = 48;
+        BinaryPrimitives.WriteUInt64LittleEndian(item.AsSpan(8), decodedSize);
         item[16] = compression;
         item[20] = type;
         if (!hole)
         {
             item[22] = 16;
-            item[30] = compression == 0 ? (byte)48 : (byte)16;
         }
+
+        item[30] = compression == 0 ? (byte)48 : (byte)16;
 
         BinaryPrimitives.WriteUInt64LittleEndian(item.AsSpan(37), offset);
         BinaryPrimitives.WriteUInt64LittleEndian(item.AsSpan(45), size);
@@ -55,6 +57,7 @@ public class ExtentTests
     [InlineData(2, 0, 3, 0)]
     [InlineData(2, 1, 1, 0)]
     [InlineData(1, 1, 1, 1)]
+    [InlineData(1, 0, 1, 1)]
     public async Task MapsOnlyTheFileSlice(byte type, int offset, int blocks, byte compression)
     {
         var disk = Enumerable.Range(0, 6 * Block).Select(static n => (byte)(63 + (n / Block))).ToArray();
@@ -69,7 +72,8 @@ public class ExtentTests
 
         using var raw = new MemoryStream(disk, writable: false);
         var context = CreateContext(raw);
-        var extent = Parse(type, (ulong)offset * Block, (ulong)blocks * Block, compression);
+        var extent = Parse(type, (ulong)offset * Block, (ulong)blocks * Block, compression,
+            decodedSize: compression == 1 && offset == 0 ? 1UL << 40 : 3UL * Block);
         using var stream = extent.GetStream(context);
         var bytes = new byte[(blocks * Block) + 1];
         Assert.Equal(blocks * Block, stream.Length);
