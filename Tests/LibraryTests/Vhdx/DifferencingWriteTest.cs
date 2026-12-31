@@ -229,10 +229,140 @@ public class DifferencingWriteTest
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DifferencingWriteNotPresentToPartiallyPresentClearsDirtySectorBitmapSliceAsync(bool isAsync)
+    {
+        using var parentStream = CreateParentDiskWithPattern(0xAA);
+        using var diffStream = CreateDifferencingDisk(parentStream);
+
+        // Pre-allocate a dirty 1 MiB sector bitmap filled with 0xFF (as vhdmp.sys can leave for non-7 blocks)
+        // and also mark block 1 as PartiallyPresent with a backing block filled with 0xBB so we can verify
+        // clearing block 0's bitmap slice does not disturb neighboring block 1.
+        var sbOffset = MathUtilities.RoundUp(diffStream.Length, Sizes.OneMiB);
+        var block1Offset = sbOffset + Sizes.OneMiB;
+        diffStream.SetLength(block1Offset + DefaultBlockSize);
+
+        var dirtyBitmap = new byte[(int)Sizes.OneMiB];
+        dirtyBitmap.AsSpan().Fill(0xFF);
+        diffStream.Position = sbOffset;
+        diffStream.Write(dirtyBitmap, 0, dirtyBitmap.Length);
+
+        var block1Payload = new byte[DefaultBlockSize];
+        block1Payload.AsSpan().Fill(0xBB);
+        diffStream.Position = block1Offset;
+        diffStream.Write(block1Payload, 0, block1Payload.Length);
+
+        var batOffset = GetBatOffset(diffStream);
+        WriteRawBatEntry(diffStream, batOffset, entryIndex: 2048, ((ulong)(sbOffset / Sizes.OneMiB) << 20) | Chunk.SectorBitmapPresent);
+        WriteBatEntry(diffStream, batOffset, blockIndex: 1, PayloadBlockStatus.PartiallyPresent, fileOffsetMB: block1Offset / Sizes.OneMiB);
+        Assert.Equal(PayloadBlockStatus.NotPresent, ReadBatStatus(diffStream, batOffset, blockIndex: 0));
+
+        using (var disk = OpenDifferencingDisk(parentStream, diffStream))
+        {
+            var patch = new byte[DefaultSectorSize];
+            patch.AsSpan().Fill(0x66);
+            disk.Content.Position = 0;
+            if (isAsync)
+            {
+                await disk.Content.WriteAsync(patch.AsMemory(), CancellationToken.None);
+            }
+            else
+            {
+                disk.Content.Write(patch, 0, patch.Length);
+            }
+
+            disk.Content.Flush();
+        }
+
+        Assert.Equal(PayloadBlockStatus.PartiallyPresent, ReadBatStatus(diffStream, batOffset, blockIndex: 0));
+
+        using (var reopened = OpenDifferencingDisk(parentStream, diffStream))
+        {
+            var block0Buf = new byte[DefaultBlockSize];
+            reopened.Content.Position = 0;
+            reopened.Content.ReadExactly(block0Buf, 0, block0Buf.Length);
+
+            AssertAllBytesEqual(block0Buf.AsSpan(0, DefaultSectorSize), 0x66);
+            AssertAllBytesEqual(block0Buf.AsSpan(DefaultSectorSize), 0xAA);
+
+            // Neighboring block 1 must remain completely intact (0xBB).
+            var block1Sector = new byte[DefaultSectorSize];
+            reopened.Content.Position = DefaultBlockSize;
+            reopened.Content.ReadExactly(block1Sector, 0, block1Sector.Length);
+            AssertAllBytesEqual(block1Sector, 0xBB);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DifferencingWriteZeroesNonZeroExtendingBackingStreamOnExtensionAsync(bool isAsync)
+    {
+        using var parentStream = CreateParentDiskWithPattern(0xAA);
+        using var initialDiff = CreateDifferencingDisk(parentStream);
+
+        var batOffset = GetBatOffset(initialDiff);
+        WriteBatEntry(initialDiff, batOffset, blockIndex: 0, PayloadBlockStatus.Zero, fileOffsetMB: 0);
+
+        using var rawNonZeroStream = new NonZeroExtendingStream(initialDiff.ToArray(), extensionFillByte: 0xDE);
+        using var diffStream = SparseStream.FromStream(rawNonZeroStream, Ownership.None);
+
+        using (var disk = OpenDifferencingDisk(parentStream, diffStream))
+        {
+            // 1. Write to Zero (2) block 0 (FileOffsetMB == 0) -> extends stream and transitions to FullyPresent (6).
+            var patch0 = new byte[DefaultSectorSize];
+            patch0.AsSpan().Fill(0x44);
+            disk.Content.Position = 0;
+            if (isAsync)
+            {
+                await disk.Content.WriteAsync(patch0.AsMemory(), CancellationToken.None);
+            }
+            else
+            {
+                disk.Content.Write(patch0, 0, patch0.Length);
+            }
+
+            // 2. Write to NotPresent (0) block 1 -> extends stream for new 1 MiB sector bitmap and transitions to PartiallyPresent (7).
+            var patch1 = new byte[DefaultSectorSize];
+            patch1.AsSpan().Fill(0x88);
+            disk.Content.Position = DefaultBlockSize;
+            if (isAsync)
+            {
+                await disk.Content.WriteAsync(patch1.AsMemory(), CancellationToken.None);
+            }
+            else
+            {
+                disk.Content.Write(patch1, 0, patch1.Length);
+            }
+
+            disk.Content.Flush();
+        }
+
+        Assert.Equal(PayloadBlockStatus.FullyPresent, ReadBatStatus(diffStream, batOffset, blockIndex: 0));
+        Assert.Equal(PayloadBlockStatus.PartiallyPresent, ReadBatStatus(diffStream, batOffset, blockIndex: 1));
+
+        using (var reopened = OpenDifferencingDisk(parentStream, diffStream))
+        {
+            var block0Buf = new byte[DefaultBlockSize];
+            reopened.Content.Position = 0;
+            reopened.Content.ReadExactly(block0Buf, 0, block0Buf.Length);
+            AssertAllBytesEqual(block0Buf.AsSpan(0, DefaultSectorSize), 0x44);
+            AssertAllBytesEqual(block0Buf.AsSpan(DefaultSectorSize), 0x00);
+
+            var block1Buf = new byte[DefaultBlockSize];
+            reopened.Content.Position = DefaultBlockSize;
+            reopened.Content.ReadExactly(block1Buf, 0, block1Buf.Length);
+            AssertAllBytesEqual(block1Buf.AsSpan(0, DefaultSectorSize), 0x88);
+            AssertAllBytesEqual(block1Buf.AsSpan(DefaultSectorSize), 0xAA);
+        }
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
-        using var disk = Disk.InitializeDynamic(parentStream, Ownership.None, DiskCapacity, DefaultBlockSize);
+        using var disk = Disk.InitializeDynamic(parentStream, Ownership.None, DiskCapacity, geometry: null, blockSize: DefaultBlockSize);
 
         var data = new byte[DefaultBlockSize];
         data.AsSpan().Fill(fillByte);
@@ -261,7 +391,7 @@ public class DifferencingWriteTest
         return diffStream;
     }
 
-    private static Disk OpenDifferencingDisk(MemoryStream parentStream, MemoryStream diffStream)
+    private static Disk OpenDifferencingDisk(Stream parentStream, Stream diffStream)
     {
         var parentFile = new DiskImageFile(parentStream, Ownership.None);
         var diffFile = new DiskImageFile(diffStream, Ownership.None);
@@ -287,14 +417,16 @@ public class DifferencingWriteTest
         throw new InvalidOperationException("BAT region not found in VHDX region table.");
     }
 
-    private static void WriteBatEntry(Stream vhdxStream, long batOffset, int blockIndex, PayloadBlockStatus status, long fileOffsetMB)
+    private static void WriteRawBatEntry(Stream vhdxStream, long batOffset, int entryIndex, ulong raw)
     {
-        var raw = ((ulong)fileOffsetMB << 20) | ((ulong)status & 0x7UL);
         var buf = new byte[8];
         EndianUtilities.WriteBytesLittleEndian(raw, buf, 0);
-        vhdxStream.Position = batOffset + blockIndex * 8L;
+        vhdxStream.Position = batOffset + entryIndex * 8L;
         vhdxStream.Write(buf, 0, buf.Length);
     }
+
+    private static void WriteBatEntry(Stream vhdxStream, long batOffset, int blockIndex, PayloadBlockStatus status, long fileOffsetMB)
+        => WriteRawBatEntry(vhdxStream, batOffset, blockIndex, ((ulong)fileOffsetMB << 20) | ((ulong)status & 0x7UL));
 
     private static ulong ReadRawBatEntry(Stream vhdxStream, long batOffset, int entryIndex)
     {
@@ -316,6 +448,71 @@ public class DifferencingWriteTest
             {
                 Assert.Equal(expected, actual[i]);
             }
+        }
+    }
+
+    private sealed class NonZeroExtendingStream : Stream
+    {
+        private readonly MemoryStream _inner;
+        private readonly byte _extensionFillByte;
+
+        public NonZeroExtendingStream(byte[] initialBytes, byte extensionFillByte)
+        {
+            _inner = new MemoryStream();
+            _inner.Write(initialBytes, 0, initialBytes.Length);
+            _inner.Position = 0;
+            _extensionFillByte = extensionFillByte;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => _inner.Length;
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+        public override void SetLength(long value)
+        {
+            var oldLength = _inner.Length;
+            _inner.SetLength(value);
+            if (value > oldLength)
+            {
+                var savedPos = _inner.Position;
+                var fill = new byte[(int)Math.Min(64 * Sizes.OneKiB, value - oldLength)];
+                fill.AsSpan().Fill(_extensionFillByte);
+                _inner.Position = oldLength;
+                var remaining = value - oldLength;
+                while (remaining > 0)
+                {
+                    var toWrite = (int)Math.Min(remaining, fill.Length);
+                    _inner.Write(fill, 0, toWrite);
+                    remaining -= toWrite;
+                }
+
+                _inner.Position = savedPos;
+            }
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 }

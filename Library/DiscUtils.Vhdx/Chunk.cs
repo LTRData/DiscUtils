@@ -183,6 +183,10 @@ public sealed class Chunk
                     SectorBitmapPos = AllocateSpace((int)Sizes.OneMiB, zero: true);
                     sectorBitmapModified = true;
                 }
+                else
+                {
+                    ClearBlockBitmap(block);
+                }
 
                 blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
             }
@@ -251,6 +255,10 @@ public sealed class Chunk
                     SectorBitmapPos = await AllocateSpaceAsync((int)Sizes.OneMiB, zero: true, cancellationToken).ConfigureAwait(false);
                     sectorBitmapModified = true;
                 }
+                else
+                {
+                    await ClearBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
+                }
 
                 blockEntry.PayloadBlockStatus = PayloadBlockStatus.PartiallyPresent;
             }
@@ -290,6 +298,24 @@ public sealed class Chunk
         => status is PayloadBlockStatus.Undefined
             or PayloadBlockStatus.Zero
             or PayloadBlockStatus.Unmapped;
+
+    private void ClearBlockBitmap(int block)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var bitmap = LoadSectorBitmap();
+        Array.Clear(bitmap, offset, bytesPerBlock);
+        WriteBlockBitmap(block);
+    }
+
+    private async ValueTask ClearBlockBitmapAsync(int block, CancellationToken cancellationToken)
+    {
+        var bytesPerBlock = (int)(Sizes.OneMiB / BlocksPerChunk);
+        var offset = bytesPerBlock * block;
+        var bitmap = await LoadSectorBitmapAsync(cancellationToken).ConfigureAwait(false);
+        Array.Clear(bitmap, offset, bytesPerBlock);
+        await WriteBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
+    }
 
     private void ClearRange(long offset, int sizeBytes)
     {
@@ -379,7 +405,8 @@ public sealed class Chunk
             _file.SetLength(pos + sizeBytes);
             _freeSpace.ExtendTo(pos + sizeBytes, false);
         }
-        else if (zero)
+
+        if (zero)
         {
             ClearRange(pos, sizeBytes);
         }
@@ -395,7 +422,8 @@ public sealed class Chunk
             _file.SetLength(pos + sizeBytes);
             _freeSpace.ExtendTo(pos + sizeBytes, false);
         }
-        else if (zero)
+
+        if (zero)
         {
             await ClearRangeAsync(pos, sizeBytes, cancellationToken).ConfigureAwait(false);
         }
