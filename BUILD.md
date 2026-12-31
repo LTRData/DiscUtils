@@ -129,6 +129,12 @@ The draft Ext qualification PR also has an explicitly scoped full-catalog workfl
 
 `New-Ext4QualificationPlan.ps1` writes the complete inventory and batch allocation before downloading payloads. `Collect-Ext4Qualification.ps1` reconciles all batch inventories, exact source identities, completion records and result hashes against that inventory, verifies declared-case coverage (with synthetic verdicts counted separately), and preserves the combined A/B case and distinct field-difference deltas. Missing, duplicate or incomplete evidence fails the collection. Corpus reports are report-only; neither a successful batch nor a complete aggregate approves its verdicts or publishes a baseline. Review the full per-batch diagnostics, especially hangs, timeouts, untested cases and differences, before accepting the reader. A resource-constrained batch must be repeated on a suitable host with the same pinned inputs; do not reduce the roster to obtain a green job.
 
+### Non-Ext shared-framework parity (draft PR #154)
+
+The separate parity workflow uses the pinned catalog revisions for FAT, SquashFS, XFS, LVM, UDF, exFAT, Btrfs, ISO 9660 and partition tables. It selects a fresh three-fixture cohort per format from tracked manifests (smallest all-valid, smallest adverse, then a distinct smallest fixture with declared cases), writes the exact roster and manifest hashes before fetching, and runs the same candidate reader and format projects against the original #144 shared framework and the reconciled shared framework. This is representative parity, not a reconstruction of the earlier 23-fixture selection or full coverage of these formats.
+
+The original observer predates report-only mode, so it may fail a fixture against its tracked known-failure list; the artifact must still contain the exact executed roster, successful reference-validation facts and complete declared-case reports. The reconciled cell must complete its report-only run with matching pinned identities. The job compares exact verdict and field-difference rows, fails on unexplained differences or possible truncation, and preserves both reports and TRX evidence without publishing a baseline.
+
 ### Corpus diagnostics
 
 Use a fresh report folder for each run. With both report variables set, the runner writes `diagnostics.jsonl` beside the usual files. This is supplementary evidence. Verdicts and baseline comparison use the same rules in both modes.
