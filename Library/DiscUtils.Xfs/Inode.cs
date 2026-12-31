@@ -35,15 +35,23 @@ internal struct Inode : IByteArraySerializable
     public Inode(ulong number, Context context) : this()
     {
         var sb = context.SuperBlock;
-        RelativeInodeNumber = (uint)(number & sb.RelativeInodeMask);
-        AllocationGroup = (uint)((number & sb.AgInodeMask) >> (sb.AgBlocksLog2 + sb.InodesPerBlockLog2));
-        AgBlock = (uint)((number >> context.SuperBlock.InodesPerBlockLog2) & XFS_INO_MASK(context.SuperBlock.AgBlocksLog2));
-        BlockOffset = (uint)(number & XFS_INO_MASK(sb.InodesPerBlockLog2));
-    }
+        var relativeBits = sb.AgBlocksLog2 + sb.InodesPerBlockLog2;
+        // Only the group-relative inode number is limited to 32 bits. Extract the
+        // group from the full on-disk number before narrowing either component.
+        if (relativeBits > 32 || (number >> relativeBits) >= sb.AgCount)
+        {
+            throw new IOException("Invalid XFS inode allocation group");
+        }
 
-    private static uint XFS_INO_MASK(int k)
-    {
-        return (1u << k) - 1;
+        AllocationGroup = (uint)(number >> relativeBits);
+        var relative = number & ((1UL << relativeBits) - 1);
+        RelativeInodeNumber = (uint)relative;
+        AgBlock = (uint)(relative >> sb.InodesPerBlockLog2);
+        BlockOffset = (uint)(relative & ((1UL << sb.InodesPerBlockLog2) - 1));
+        if (AgBlock >= sb.AgBlocks)
+        {
+            throw new IOException("Invalid XFS inode block within allocation group");
+        }
     }
 
     public Inode(uint allocationGroup, uint relInode) : this()

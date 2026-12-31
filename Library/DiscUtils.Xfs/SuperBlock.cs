@@ -323,10 +323,6 @@ internal class SuperBlock : IByteArraySerializable
 
     /* must be padded to 64 bit alignment */
 
-    public uint RelativeInodeMask { get; private set; }
-
-    public uint AgInodeMask { get; private set; }
-
     public uint DirBlockSize { get; private set; }
 
     public int Size
@@ -419,10 +415,6 @@ internal class SuperBlock : IByteArraySerializable
                 throw new NotSupportedException("XFS Features not supported");
             }
         }
-
-        var agOffset = AgBlocksLog2 + InodesPerBlockLog2;
-        RelativeInodeMask = 0xffffffff >> (32 - agOffset);
-        AgInodeMask = ~RelativeInodeMask;
 
         DirBlockSize = Blocksize << DirBlockLog2;
         return Size;

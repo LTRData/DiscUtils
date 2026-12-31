@@ -11,6 +11,59 @@ namespace LibraryTests.Xfs;
 public class ExtentTests
 {
     [Theory]
+    [InlineData(0x40000021L, 1, 33)]
+    [InlineData(0x240000021L, 9, 33)]
+    [InlineData(0x200000027L, 8, 39)]
+    [InlineData(0xFFFFFFFFL, 3, 0x3FFFFFFF)]
+    [InlineData(0x100000000L, 4, 0)]
+    public void PreservesHighInodeBits(long number, uint group, uint relative)
+    {
+        // xfs-1k-huge has ten groups of 2^29 blocks and two inodes per block.
+        var header = new byte[512];
+        BinaryPrimitives.WriteUInt32BigEndian(header, SuperBlock.XfsMagic);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(84), 1U << 29);
+        header[91] = 10;
+        header[123] = 1;
+        header[124] = 29;
+        var super = new SuperBlock();
+        super.ReadFrom(header);
+        var context = new Context { SuperBlock = super };
+        var inode = new Inode((ulong)number, context);
+        Assert.Equal(group, inode.AllocationGroup);
+        Assert.Equal(relative, inode.RelativeInodeNumber);
+        Assert.Equal(relative / 2, inode.AgBlock);
+        Assert.Equal(relative % 2, inode.BlockOffset);
+    }
+
+    [Fact]
+    public void ChecksGroupBeforeNarrowingTheInodeNumber()
+    {
+        var header = new byte[512];
+        BinaryPrimitives.WriteUInt32BigEndian(header, SuperBlock.XfsMagic);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(84), 1U << 31);
+        header[91] = 2;
+        header[123] = 1;
+        header[124] = 31;
+        var super = new SuperBlock();
+        super.ReadFrom(header);
+        var context = new Context { SuperBlock = super };
+        var inode = new Inode(0x1FFFFFFFFUL, context);
+        Assert.Equal(1U, inode.AllocationGroup);
+        Assert.Equal(uint.MaxValue, inode.RelativeInodeNumber);
+        Assert.Equal(0x7FFFFFFFU, inode.AgBlock);
+        Assert.Equal(1U, inode.BlockOffset);
+        Assert.Throws<IOException>(() => new Inode(0x200000000UL, context));
+
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(84), 0x7FFFFFFFU);
+        super.ReadFrom(header);
+        Assert.Throws<IOException>(() => new Inode(0x1FFFFFFFFUL, context));
+
+        header[124] = 32;
+        super.ReadFrom(header);
+        Assert.Throws<IOException>(() => new Inode(1UL, context));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void RealtimeDataAndMappingsRequireAnotherDevice(bool tree)
