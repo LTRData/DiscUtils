@@ -175,6 +175,8 @@ internal struct Inode : IByteArraySerializable
     /// </summary>
     public uint AttributeExtents { get; private set; }
 
+    private bool HasLargeExtentCounts { get; set; }
+
     /// <summary>
     /// Specifies the offset into the inode's literal area where the extended attribute fork starts. This is
     /// an 8-bit value that is multiplied by 8 to determine the actual offset in bytes(ie.attribute data is
@@ -239,7 +241,8 @@ internal struct Inode : IByteArraySerializable
         ExtentSize = EndianUtilities.ToUInt32BigEndian(buffer[0x48..]);
         // NREXT64 moves the data count and reuses its old slot for the attribute count.
         const ulong largeExtentCounts = 1UL << 4;
-        if (Version >= 3 && (EndianUtilities.ToUInt64BigEndian(buffer[0x78..]) & largeExtentCounts) != 0)
+        HasLargeExtentCounts = Version >= 3 && (EndianUtilities.ToUInt64BigEndian(buffer[0x78..]) & largeExtentCounts) != 0;
+        if (HasLargeExtentCounts)
         {
             Extents = EndianUtilities.ToUInt64BigEndian(buffer[0x18..]);
             AttributeExtents = EndianUtilities.ToUInt32BigEndian(buffer[0x4C..]);
@@ -302,8 +305,17 @@ internal struct Inode : IByteArraySerializable
         return result;
     }
 
+    internal void ValidateExtentCounts(SuperBlock superBlock)
+    {
+        if (HasLargeExtentCounts && (superBlock.IncompatibleFeatures & IncompatibleFeatures.LargeExtentCounts) == 0)
+        {
+            throw new IOException("XFS inode uses large extent counts without the filesystem feature");
+        }
+    }
+
     public IBuffer GetContentBuffer(Context context)
     {
+        ValidateExtentCounts(context.SuperBlock);
         if (Format == InodeFormat.Local)
         {
             return new StreamBuffer(new MemoryStream(DataFork), Ownership.Dispose);
@@ -327,6 +339,7 @@ internal struct Inode : IByteArraySerializable
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents(Context context)
     {
+        ValidateExtentCounts(context.SuperBlock);
         var extents = Enumerable.Empty<Extent>();
 
         if (Format == InodeFormat.Extents)
@@ -344,7 +357,7 @@ internal struct Inode : IByteArraySerializable
         return MapExtents(context, extents).Select(static mapping => mapping.Allocation);
     }
 
-    private static IEnumerable<(long Offset, StreamExtent Allocation, ExtentFlag State)> MapExtents(
+    private static IEnumerable<(ulong StartBlock, StreamExtent Allocation, ExtentFlag State)> MapExtents(
         Context context, IEnumerable<Extent> extents)
     {
         var blockSize = context.SuperBlock.Blocksize;
@@ -352,30 +365,34 @@ internal struct Inode : IByteArraySerializable
         foreach (var extent in extents)
         {
             var physical = extent.GetOffset(context);
-            if (extent.StartOffset < end || extent.StartOffset + extent.BlockCount > (ulong)long.MaxValue / blockSize)
+            if (extent.StartOffset < end)
             {
                 throw new IOException("Invalid XFS logical extent range");
             }
 
             end = extent.StartOffset + extent.BlockCount;
             var allocation = new StreamExtent(physical, (long)extent.BlockCount * blockSize);
-            yield return ((long)extent.StartOffset * blockSize, allocation, extent.Flag);
+            yield return (extent.StartOffset, allocation, extent.Flag);
         }
     }
 
     public IBuffer BufferFromExtentList(Context context, IEnumerable<Extent> extents)
     {
         var builderExtents = new List<BuilderExtent>(extents is ICollection list ? list.Count : 1);
-        foreach (var (offset, allocation, state) in MapExtents(context, extents))
+        var length = checked((long)Length);
+        foreach (var (startBlock, allocation, state) in MapExtents(context, extents))
         {
-            // BuiltStream supplies zeroes for gaps, including allocated but unwritten blocks.
-            if (state == ExtentFlag.Normal)
+            // A 54-bit block offset beyond EOF may overflow even unsigned byte coordinates.
+            // BuiltStream supplies zeroes for holes and unwritten allocations.
+            var blockSize = context.SuperBlock.Blocksize;
+            if (state == ExtentFlag.Normal && Length != 0 && startBlock <= (Length - 1) / blockSize)
             {
-                var substream = new SubStream(context.RawStream, allocation.Start, allocation.Length);
+                var offset = (long)(startBlock * blockSize);
+                var substream = new SubStream(context.RawStream, allocation.Start, Math.Min(allocation.Length, length - offset));
                 builderExtents.Add(new BuilderSparseStreamExtent(offset, substream));
             }
         }
 
-        return new StreamBuffer(new ExtentStream(checked((long)Length), builderExtents), Ownership.Dispose);
+        return new StreamBuffer(new ExtentStream(length, builderExtents), Ownership.Dispose);
     }
 }

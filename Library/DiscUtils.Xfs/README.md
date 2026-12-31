@@ -52,6 +52,8 @@ File reads return zeroes for holes and unwritten allocations. `PathToExtents` in
 
 Version 3 inodes with NREXT64 use the large data and attribute extent counts defined by Linux v6.12 `xfs_dinode`. Inline data extent records must fit within the data fork.
 
+Logical reads ignore allocations entirely beyond EOF, even if converting their starting block to a byte offset would overflow. Physical reporting retains those allocations. The reader does not replay the XFS log or attach separate realtime devices. Dirty volumes can return stale on-disk contents and mappings that differ from a recovered mount.
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

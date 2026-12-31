@@ -11,6 +11,53 @@ namespace LibraryTests.Xfs;
 public class ExtentTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LargeExtentOffsetsStayInBlocksUntilInsideEof(bool featureEnabled)
+    {
+        var header = new byte[512];
+        BinaryPrimitives.WriteUInt32BigEndian(header, SuperBlock.XfsMagic);
+        header[6] = 16;
+        header[15] = 8;
+        header[87] = 8;
+        header[91] = 1;
+        header[101] = 5;
+        header[120] = 12;
+        header[124] = 3;
+        header[0xDB] = featureEnabled ? (byte)0x21 : (byte)1;
+        var super = new SuperBlock();
+        super.ReadFrom(header);
+        using var raw = new MemoryStream(Enumerable.Repeat((byte)0xcc, 32768).ToArray(), writable: false);
+        var context = new Context { RawStream = raw, SuperBlock = super };
+        var bytes = new byte[512];
+        bytes[4] = 3;
+        bytes[5] = (byte)InodeFormat.Extents;
+        bytes[0x1F] = 1;
+        bytes[0x7F] = 0x10;
+        BinaryPrimitives.WriteUInt64BigEndian(bytes.AsSpan(0x38), 8192);
+        WriteRecord(bytes.AsSpan(0xB0), 0, 3, 2);
+        // XFS-BMAP-082: converting this 54-bit block offset to bytes would wrap to -4096.
+        BinaryPrimitives.WriteUInt64BigEndian(bytes.AsSpan(0xB0), featureEnabled ? ((1UL << 54) - 1) << 9 : 0);
+        var inode = new Inode();
+        inode.ReadFrom(bytes);
+        if (!featureEnabled)
+        {
+            Assert.Throws<IOException>(() => inode.GetContentBuffer(context));
+            Assert.Throws<IOException>(() => inode.EnumerateAllocationExtents(context).ToArray());
+            return;
+        }
+
+        using var stream = new BufferStream(inode.GetContentBuffer(context), FileAccess.Read);
+        var data = Enumerable.Repeat((byte)1, 8192).ToArray();
+        Assert.Equal(data.Length, stream.Read(data, 0, data.Length));
+        Assert.Equal(new byte[data.Length], data);
+        Assert.Equal(0L, raw.Position);
+        var allocation = Assert.Single(inode.EnumerateAllocationExtents(context));
+        Assert.Equal(12288L, allocation.Start);
+        Assert.Equal(8192L, allocation.Length);
+    }
+
+    [Theory]
     [InlineData(0, 4)]
     [InlineData(1, 2)]
     [InlineData(1, 0)]
