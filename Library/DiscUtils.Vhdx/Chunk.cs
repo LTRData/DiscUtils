@@ -21,7 +21,6 @@
 //
 
 using System;
-using System.Buffers;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -34,8 +33,7 @@ namespace DiscUtils.Vhdx;
 /// Represents a chunk of blocks in the Block Allocation Table.
 /// </summary>
 /// <remarks>
-/// The BAT entries for a chunk are always present in the BAT, but the data blocks and
-/// sector bitmap blocks may (or may not) be present.
+/// The final fixed or dynamic chunk can end at its last payload entry.
 /// </remarks>
 public sealed class Chunk
 {
@@ -63,19 +61,11 @@ public sealed class Chunk
 
         _bat.Position = _chunk * chunkBatSize;
 
-        var batBuffer = ArrayPool<byte>.Shared.Rent(chunkBatSize);
-        try
-        {
-            var length = _bat.ReadMaximum(batBuffer, 0, chunkBatSize);
-            _batData = batBuffer.AsSpan(0, length).ToArray();
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(batBuffer);
-        }
+        _batData = _bat.ReadExactly((int)Math.Min(chunkBatSize, _bat.Length - _bat.Position));
     }
 
-    public bool HasSectorBitmap => new BatEntry(_batData, BlocksPerChunk * 8).BitmapBlockPresent;
+    public bool HasSectorBitmap => _batData.Length >= (BlocksPerChunk + 1) * 8
+        && new BatEntry(_batData, BlocksPerChunk * 8).BitmapBlockPresent;
 
     private long SectorBitmapPos
     {

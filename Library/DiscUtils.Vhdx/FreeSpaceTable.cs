@@ -23,6 +23,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Vhdx;
@@ -77,11 +78,35 @@ internal sealed class FreeSpaceTable
     public void Reserve(long start, long length)
     {
         ValidateRange(start, length, "reserve");
-        _freeExtents = [.. StreamExtent.Subtract(_freeExtents, new StreamExtent(start, length))];
+        if (length != 0)
+        {
+            Reserve([new StreamExtent(start, length)]);
+        }
     }
 
-    public void Reserve(IEnumerable<StreamExtent> extents)
+    public void Reserve(List<StreamExtent> extents)
     {
+        // Both lists are sorted. Check the BAT against other allocations and
+        // the holes left by the header, log and regions in a single pass.
+        var index = 0;
+        var previousEnd = 0L;
+        foreach (var extent in extents)
+        {
+            while (index < _freeExtents.Count && _freeExtents[index].Start + _freeExtents[index].Length <= extent.Start)
+            {
+                ++index;
+            }
+
+            if (extent.Start < previousEnd || index == _freeExtents.Count
+                || extent.Start < _freeExtents[index].Start
+                || extent.Start + extent.Length > _freeExtents[index].Start + _freeExtents[index].Length)
+            {
+                throw new IOException("Overlapping VHDX file allocations");
+            }
+
+            previousEnd = extent.Start + extent.Length;
+        }
+
         _freeExtents = [.. StreamExtent.Subtract(_freeExtents, extents)];
     }
 

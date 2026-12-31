@@ -496,6 +496,114 @@ public class DifferencingWriteTest
         Assert.Single(reopened.Content.GetExtentsInRange(capacity - 1, 1));
     }
 
+    [Theory]
+    [InlineData(PayloadBlockStatus.FullyPresent, 0)]
+    [InlineData(PayloadBlockStatus.FullyPresent, 6)]
+    [InlineData(PayloadBlockStatus.Zero, 2)]
+    [InlineData(PayloadBlockStatus.Unmapped, 5)]
+    [InlineData(PayloadBlockStatus.Undefined, 1)]
+    [InlineData(PayloadBlockStatus.PartiallyPresent, 4)]
+    public void WritableOpenRejectsInvalidOwnership(PayloadBlockStatus status, int offset)
+    {
+        using var stream = new MemoryStream();
+        using (Disk.InitializeDynamic(stream, Ownership.None, DiskCapacity))
+        {
+        }
+
+        stream.SetLength(7 * Sizes.OneMiB);
+        var bat = GetBatOffset(stream);
+        WriteBatEntry(stream, bat, 0, PayloadBlockStatus.FullyPresent, 4);
+        WriteBatEntry(stream, bat, 1, status, offset);
+        var before = stream.ToArray();
+        Assert.Throws<IOException>(() => new DiskImageFile(stream, Ownership.None));
+        Assert.True(before.AsSpan().SequenceEqual(stream.ToArray()));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(7)]
+    public void ChildRequiresValidNonOverlappingBitmap(int bitmap)
+    {
+        using var parent = CreateParentDiskWithPattern(0xAB);
+        using var stream = CreateDifferencingDisk(parent);
+        stream.SetLength(7 * Sizes.OneMiB);
+        var bat = GetBatOffset(stream);
+        WriteBatEntry(stream, bat, 0, PayloadBlockStatus.PartiallyPresent, 4);
+        if (bitmap != 0)
+        {
+            WriteRawBatEntry(stream, bat, 2048, ((ulong)bitmap << 20) | 6);
+        }
+
+        Assert.Throws<IOException>(() => new DiskImageFile(stream, Ownership.None));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LastSectorOfShortFinalBatChunk(bool child)
+    {
+        const long capacity = 254 * Sizes.OneGiB;
+        using var parent = new SparseMemoryStream();
+        using var stream = new SparseMemoryStream();
+        using (var image = DiskImageFile.InitializeDynamic(parent, Ownership.None, capacity))
+        {
+            using var layer = child
+                ? DiskImageFile.InitializeDifferencing(stream, Ownership.None, image, @"C:\p.vhdx", "p.vhdx", DateTime.UtcNow)
+                : DiskImageFile.InitializeDynamic(stream, Ownership.None, capacity);
+        }
+
+        using (var disk = child ? OpenDifferencingDisk(parent, stream) : new Disk(stream, Ownership.None))
+        {
+            disk.Content.Position = capacity - DefaultSectorSize;
+            var sector = new byte[DefaultSectorSize];
+            sector[DefaultSectorSize - 1] = 0x7B;
+            await disk.Content.WriteAsync(sector.AsMemory(), default);
+        }
+
+        Assert.True(stream.Extents.Sum(e => e.Length) < (2 * Sizes.OneMiB));
+        using var reopened = child ? OpenDifferencingDisk(parent, stream) : new Disk(stream, Ownership.None);
+        reopened.Content.Position = capacity - 2;
+        Assert.Equal(0, reopened.Content.ReadByte());
+        Assert.Equal(0x7B, reopened.Content.ReadByte());
+    }
+
+    [Fact]
+    public void LargeFixedOpenScansBatOnceAndWritesUseCachedChunk()
+    {
+        using var stream = new SparseMemoryStream();
+        using (Disk.InitializeFixed(stream, Ownership.None, 254 * Sizes.OneGiB))
+        {
+        }
+
+        using var counting = new CountingStream(stream);
+        using var disk = new Disk(counting, Ownership.None);
+        Assert.InRange(counting.BytesRead, 2 * Sizes.OneMiB, 3 * Sizes.OneMiB);
+        var before = counting.BytesRead;
+        var sector = new byte[DefaultSectorSize];
+        for (var i = 0; i < 128; ++i)
+        {
+            disk.Content.Write(sector, 0, sector.Length);
+        }
+
+        Assert.InRange(counting.BytesRead - before, 1, 64 * Sizes.OneKiB);
+    }
+
+    [Fact]
+    public void ReservedAbsentOffsetIsNeverUsedForWrites()
+    {
+        using var stream = new MemoryStream();
+        using (Disk.InitializeDynamic(stream, Ownership.None, DiskCapacity))
+        {
+        }
+
+        WriteBatEntry(stream, GetBatOffset(stream), 0, PayloadBlockStatus.NotPresent, 2);
+        Assert.Throws<IOException>(() => new DiskImageFile(stream, Ownership.None));
+        using var readOnly = new MemoryStream(stream.ToArray(), writable: false);
+        using var disk = new Disk(readOnly, Ownership.None);
+        Assert.Equal(0, disk.Content.ReadByte());
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
@@ -585,6 +693,25 @@ public class DifferencingWriteTest
             {
                 Assert.Equal(expected, actual[i]);
             }
+        }
+    }
+
+    private sealed class CountingStream(Stream source) : SubStream(source, 0, source.Length)
+    {
+        public long BytesRead { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = base.Read(buffer, offset, count);
+            BytesRead += read;
+            return read;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            var read = base.Read(buffer);
+            BytesRead += read;
+            return read;
         }
     }
 

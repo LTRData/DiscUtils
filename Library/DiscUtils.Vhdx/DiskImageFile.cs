@@ -919,33 +919,105 @@ public sealed class DiskImageFile : VirtualDiskLayer
 
     private List<StreamExtent> BatControlledFileExtents()
     {
-        _batStream.Position = 0;
-        var batData = _batStream.ReadExactly((int)_batStream.Length);
-        uint blockSize = _metadata.FileParameters.BlockSize;
-        long chunkSize = (1L << 23) * _metadata.LogicalSectorSize;
-        int chunkRatio = (int)(chunkSize / blockSize);
+        var blockSize = (long)_metadata.FileParameters.BlockSize;
+        if (blockSize is < Sizes.OneMiB or > (256 * Sizes.OneMiB) || !MathUtilities.IsPowerOfTwo(blockSize)
+            || _metadata.LogicalSectorSize is not (512 or 4096) || Capacity is < 0 or > MaximumCapacity
+            || Capacity % _metadata.LogicalSectorSize != 0)
+        {
+            throw new IOException("Invalid VHDX disk geometry");
+        }
+
+        var ratio = (1L << 23) * _metadata.LogicalSectorSize / blockSize;
+        var blocks = MathUtilities.Ceil(Capacity, blockSize);
+        var entries = BatEntryCount(blocks, ratio, NeedsParent);
+        if (entries * 8 > _batStream.Length)
+        {
+            throw new IOException("Truncated VHDX block allocation table");
+        }
 
         var extents = new List<StreamExtent>();
-        for (var i = 0; i < batData.Length; i += 8)
+        var fileLength = _logicalStream.Length;
+        var writable = _fileStream.CanWrite;
+        var requiresBitmap = false;
+        _batStream.Position = 0;
+        var buffer = new byte[(int)Math.Min(entries * 8, 64 * Sizes.OneKiB)];
+        for (var index = 0L; index < entries;)
         {
-            var entry = EndianUtilities.ToUInt64LittleEndian(batData, i);
-            var filePos = (long)((entry >> 20) & 0xFFFFFFFFFFF) * Sizes.OneMiB;
-            if (filePos != 0)
+            var count = (int)Math.Min(entries - index, buffer.Length / 8);
+            _batStream.ReadExactly(buffer, 0, count * 8);
+            for (var i = 0; i < count; ++i, ++index)
             {
-                if (i % ((chunkRatio + 1) * 8) == chunkRatio * 8)
+                var inChunk = index % (ratio + 1);
+                var bitmap = inChunk == ratio;
+                if (!bitmap && index - (index / (ratio + 1)) >= blocks)
                 {
-                    // This is a sector bitmap block (always 1MB in size)
-                    extents.Add(new StreamExtent(filePos, Sizes.OneMiB));
+                    // Unused payload slots preceding the final child bitmap.
+                    continue;
                 }
-                else
+
+                var raw = EndianUtilities.ToUInt64LittleEndian(buffer, i * 8);
+                if (raw == 0 && !bitmap)
                 {
-                    extents.Add(new StreamExtent(filePos, blockSize));
+                    continue;
+                }
+
+                var state = (PayloadBlockStatus)(raw & 7);
+                var present = state is PayloadBlockStatus.FullyPresent or PayloadBlockStatus.PartiallyPresent;
+                if (bitmap)
+                {
+                    if ((requiresBitmap && state != PayloadBlockStatus.FullyPresent)
+                        || (writable && state != PayloadBlockStatus.NotPresent && (!NeedsParent || state != PayloadBlockStatus.FullyPresent)))
+                    {
+                        throw new IOException("Invalid or missing VHDX sector bitmap");
+                    }
+
+                    requiresBitmap = false;
+                }
+                else if (state == PayloadBlockStatus.PartiallyPresent)
+                {
+                    if (!NeedsParent)
+                    {
+                        throw new IOException("Partial VHDX payload without parent");
+                    }
+
+                    requiresBitmap = true;
+                }
+
+                if (writable && ((raw & 0xFFFF8) != 0 || state is (PayloadBlockStatus)4 or (PayloadBlockStatus)5))
+                {
+                    throw new IOException("Invalid VHDX BAT entry");
+                }
+
+                var offset = (long)(raw & ~0xFFFFFUL);
+                if (!present && (!writable || offset == 0))
+                {
+                    continue;
+                }
+
+                // Preserve validated retained offsets (including Windows soft anchors
+                // for Zero). Reserved absent offsets cannot authorize a write.
+                var size = bitmap ? Sizes.OneMiB : blockSize;
+                if (state == PayloadBlockStatus.NotPresent || offset < Sizes.OneMiB || offset > fileLength - size)
+                {
+                    throw new IOException("Invalid VHDX BAT allocation");
+                }
+
+                if (writable)
+                {
+                    if (extents.Count > 0 && (extents[^1].Start + extents[^1].Length) == offset)
+                    {
+                        var last = extents[^1];
+                        extents[^1] = new StreamExtent(last.Start, last.Length + size);
+                    }
+                    else
+                    {
+                        extents.Add(new StreamExtent(offset, size));
+                    }
                 }
             }
         }
 
         extents.Sort();
-
         return extents;
     }
 

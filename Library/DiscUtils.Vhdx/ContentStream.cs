@@ -419,6 +419,14 @@ public sealed class ContentStream : MappedStream
         }
     }
 
+    private void CheckWriteRange(int count)
+    {
+        if (_position < 0 || count < 0 || _position > _length - count)
+        {
+            throw new IOException("Write outside VHDX capacity");
+        }
+    }
+
     public override void Write(byte[] buffer, int offset, int count)
     {
         CheckDisposed();
@@ -433,6 +441,7 @@ public sealed class ContentStream : MappedStream
             throw new IOException("Unaligned write");
         }
 
+        CheckWriteRange(count);
         var totalWritten = 0;
 
         while (totalWritten < count)
@@ -483,6 +492,7 @@ public sealed class ContentStream : MappedStream
             throw new IOException("Unaligned write");
         }
 
+        CheckWriteRange(buffer.Length);
         var totalWritten = 0;
 
         while (totalWritten < buffer.Length)
@@ -533,6 +543,7 @@ public sealed class ContentStream : MappedStream
             throw new IOException("Unaligned write");
         }
 
+        CheckWriteRange(buffer.Length);
         var totalWritten = 0;
 
         while (totalWritten < buffer.Length)
