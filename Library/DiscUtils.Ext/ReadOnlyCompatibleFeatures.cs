@@ -28,7 +28,7 @@ namespace DiscUtils.Ext;
 /// Feature flags for features backwards compatible with read-only mounting.
 /// </summary>
 [Flags]
-internal enum ReadOnlyCompatibleFeatures : ushort
+internal enum ReadOnlyCompatibleFeatures : uint
 {
     /// <summary>
     /// Indicates that not all block groups contain a backup superblock.
@@ -48,23 +48,32 @@ internal enum ReadOnlyCompatibleFeatures : ushort
     /// <summary>
     /// Ext4 feature - support for storing huge files.
     /// </summary>
-    HugeFile,
+    HugeFile = 0x0008,
 
     /// <summary>
     /// Ext4 feature - checksum block group structures.
     /// </summary>
-    GdtChecksum,
+    GdtChecksum = 0x0010,
 
     /// <summary>
     /// Ext4 feature - Unknown.
     /// </summary>
-    DirNlink,
+    DirNlink = 0x0020,
 
     /// <summary>
     /// Ext4 feature - extra inode size.
     /// </summary>
-    ExtraInodeSize,
+    ExtraInodeSize = 0x0040,
 
     /// <summary>Group free counts and cached overhead use allocation clusters.</summary>
-    BigAlloc = 0x0200
+    BigAlloc = 0x0200,
+
+    /// <summary>Filesystem metadata uses CRC-32C checksums.</summary>
+    MetadataChecksum = 0x0400,
+
+    /// <summary>Regular files may have fs-verity metadata beyond their logical end.</summary>
+    Verity = 0x8000,
+
+    /// <summary>Orphan slots may need recovery. File validation depends on COMPAT_ORPHAN_FILE alone.</summary>
+    OrphanPresent = 0x10000
 }

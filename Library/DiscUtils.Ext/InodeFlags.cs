@@ -41,7 +41,7 @@ internal enum InodeFlags : uint
     CompressionDirty = 0x00000100,
     CompressionCompressed = 0x00000200,
     CompressionDintCompress = 0x00000400,
-    CompressionError = 0x00000800,
+    Encrypted = 0x00000800,
     IndexedDirectory = 0x00001000,
     AfsDirectory = 0x00002000,
     JournalFileData = 0x00004000,
@@ -50,5 +50,8 @@ internal enum InodeFlags : uint
     TopDir = 0x00020000,
     HugeFile = 0x00040000,
     ExtentsUsed = 0x00080000,
-    Migrating = 0x00100000
+    Verity = 0x00100000,
+    EaInode = 0x00200000,
+    InlineData = 0x10000000,
+    Casefold = 0x40000000
 }

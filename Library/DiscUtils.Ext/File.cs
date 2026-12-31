@@ -32,6 +32,7 @@ namespace DiscUtils.Ext;
 internal class File : IVfsFile
 {
     private IBuffer _content;
+    private VerityBuffer _verityContent;
 
     public File(Context context, uint inodeNum, Inode inode)
     {
@@ -46,51 +47,84 @@ internal class File : IVfsFile
 
     internal uint InodeNumber { get; }
 
+#nullable enable annotations
+    /// <summary>Returns null when the inode has no external attribute block.</summary>
+    internal InodeAttributes? ReadExternalAttributes()
+        => InodeAttributes.ReadExternal(Context, InodeNumber, Inode.AttributeBlock);
+#nullable restore annotations
+
     public DateTime LastAccessTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.AccessTime).UtcDateTime;
+        get => Inode.AccessTimeUtc;
 
         set => throw new NotImplementedException();
     }
 
     public DateTime LastWriteTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.ModificationTime).UtcDateTime;
+        get => Inode.ModificationTimeUtc;
 
         set => throw new NotImplementedException();
     }
 
     public DateTime CreationTimeUtc
     {
-        get => DateTimeOffset.FromUnixTimeSeconds(Inode.CreationTime).UtcDateTime;
+        get => Inode.BirthTimeUtc ?? Inode.ChangeTimeUtc;
 
         set => throw new NotImplementedException();
     }
 
     public FileAttributes FileAttributes
     {
-        get => FromMode(Inode.Mode);
+        get => Utilities.FileAttributesFromUnixFileType(Inode.FileType);
 
         set => throw new NotImplementedException();
     }
 
     public long FileLength => Inode.FileSize;
 
+    // Physical mapping can populate this cache without opening a stream.
+    private IBuffer ContentBuffer => _content ??= Inode.GetContentBuffer(Context);
+
+    // The volume feature may have been cleared while inode flags remain.
+    // Physical mapping can cache a buffer, but never authorizes reading its contents.
+    protected void RequireUnencrypted(string message)
+    {
+        if ((Inode.Flags & InodeFlags.Encrypted) != 0)
+        {
+            throw new NotSupportedException(message);
+        }
+    }
+
     public IBuffer FileContent
     {
         get
         {
-            _content ??= Inode.GetContentBuffer(Context);
+            var verity = (Inode.Flags & InodeFlags.Verity) != 0 && Inode.FileType == UnixFileType.Regular;
+            if (!Inode.IsSpecial)
+            {
+                RequireUnencrypted(verity
+                    ? "Encrypted ext verity metadata is unsupported"
+                    : "Encrypted ext file contents are unsupported");
+            }
 
-            return _content;
+            if (_verityContent == null && verity)
+            {
+                if (ContentBuffer is not ExtentsFileBuffer extents)
+                {
+                    throw new IOException("Invalid ext verity file without extent storage");
+                }
+
+                _verityContent = new VerityBuffer(Context, extents, extents.ValidateVerityMetadata());
+            }
+
+            return _verityContent ?? ContentBuffer;
         }
     }
 
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
     {
-        _content ??= Inode.GetContentBuffer(Context);
-
-        if (_content is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || ContentBuffer is not IFileBuffer fileBuffer)
         {
             return [];
         }
@@ -100,18 +134,11 @@ internal class File : IVfsFile
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        _content ??= Inode.GetContentBuffer(Context);
-
-        if (_content is not IFileBuffer fileBuffer)
+        if (Inode.IsSpecial || Inode.ResidentData != null || ContentBuffer is not IFileBuffer fileBuffer)
         {
             return [];
         }
 
         return fileBuffer.EnumerateAllocationClusters();
-    }
-
-    private static FileAttributes FromMode(uint mode)
-    {
-        return Utilities.FileAttributesFromUnixFileType((UnixFileType)((mode >> 12) & 0xF));
     }
 }

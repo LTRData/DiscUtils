@@ -28,7 +28,7 @@ namespace DiscUtils.Ext;
 /// Feature flags for backwards compatible features.
 /// </summary>
 [Flags]
-internal enum CompatibleFeatures : ushort
+internal enum CompatibleFeatures : uint
 {
     /// <summary>
     /// Indicates pre-allocation hints are present.
@@ -61,5 +61,8 @@ internal enum CompatibleFeatures : ushort
     DirectoryIndex = 0x0020,
 
     /// <summary>Backup superblock groups are listed explicitly in the superblock.</summary>
-    SparseSuperblock2 = 0x0200
+    SparseSuperblock2 = 0x0200,
+
+    /// <summary>The superblock identifies a file of orphan inode numbers.</summary>
+    OrphanFile = 0x1000
 }

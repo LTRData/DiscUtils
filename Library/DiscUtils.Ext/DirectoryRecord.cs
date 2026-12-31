@@ -21,6 +21,7 @@
 //
 
 using System;
+using System.IO;
 using System.Text;
 using DiscUtils.CoreCompat;
 using DiscUtils.Streams;
@@ -29,17 +30,7 @@ namespace DiscUtils.Ext;
 
 internal struct DirectoryRecord : IByteArraySerializable
 {
-    public const byte FileTypeUnknown = 0;
-    public const byte FileTypeRegularFile = 1;
-    public const byte FileTypeDirectory = 2;
-    public const byte FileTypeCharacterDevice = 3;
-    public const byte FileTypeBlockDevice = 4;
-    public const byte FileTypeFifo = 5;
-    public const byte FileTypeSocket = 6;
-    public const byte FileTypeSymlink = 7;
-
     private readonly Encoding _nameEncoding;
-    public byte FileType;
 
     public uint Inode;
     public string Name;
@@ -49,17 +40,61 @@ internal struct DirectoryRecord : IByteArraySerializable
         _nameEncoding = nameEncoding;
     }
 
-    public int Size => MathUtilities.RoundUp(8 + Name.Length, 4);
+    public int Size { get; private set; }
 
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
-        Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
-        var recordLen = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
-        int nameLen = buffer[6];
-        FileType = buffer[7];
-        Name = _nameEncoding.GetString(buffer.Slice(8, nameLen)).SanitizeFileName();
+        var error = Parse(buffer, false, false);
+        return error == null ? Size : throw new IOException(error);
+    }
 
-        return recordLen;
+    // The caller supplies exactly the remainder of one record region. Return only
+    // structural failures here so a point lookup can distinguish them from decoding errors.
+    internal string Parse(ReadOnlySpan<byte> buffer, bool fullLinearBlock, bool raw)
+    {
+        if (buffer.Length < 12)
+        {
+            return "Incomplete ext directory record";
+        }
+
+        Inode = EndianUtilities.ToUInt32LittleEndian(buffer);
+        Size = RecordLength(buffer);
+        // Linux also accepts both full-block encodings on smaller blocks. Restrict
+        // this to live records at the start of complete checksum-free linear blocks.
+        if (fullLinearBlock && Inode != 0 && Size is 0 or ushort.MaxValue)
+        {
+            Size = buffer.Length;
+        }
+
+        // Names are limited to 255 bytes. Converted volumes can retain a type
+        // in byte 7 even after FILETYPE is cleared. Never use it to classify entries.
+        var nameLen = buffer[6];
+        if (Size < 12 || (Size % 4) != 0 || Size > buffer.Length || nameLen > Size - 8)
+        {
+            return "Invalid ext directory record length";
+        }
+
+        if (Inode != 0)
+        {
+            var name = buffer.Slice(8, nameLen);
+            if (name.IsEmpty || name.IndexOfAny((byte)0, (byte)'/') >= 0)
+            {
+                return "Invalid ext directory entry name";
+            }
+
+            Name = raw
+                ? EncodingUtilities.GetLatin1Encoding().GetString(name)
+                : _nameEncoding.GetString(name).SanitizeFileName();
+        }
+
+        return null;
+    }
+
+    // A full 64 KiB record has two encodings in the 16-bit rec_len field.
+    internal static int RecordLength(ReadOnlySpan<byte> buffer)
+    {
+        var length = EndianUtilities.ToUInt16LittleEndian(buffer[4..]);
+        return buffer.Length == 65536 && length is 0 or ushort.MaxValue ? 65536 : length;
     }
 
     void IByteArraySerializable.WriteTo(Span<byte> buffer)

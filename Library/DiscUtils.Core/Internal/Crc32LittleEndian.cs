@@ -22,6 +22,10 @@
 
 using System;
 using System.Collections.Immutable;
+#if NET8_0_OR_GREATER
+using System.Numerics;
+using DiscUtils.Streams;
+#endif
 
 namespace DiscUtils.Internal;
 
@@ -55,6 +59,34 @@ internal sealed class Crc32LittleEndian : Crc32
     public static uint Compute(Crc32Algorithm algorithm, ReadOnlySpan<byte> buffer)
     {
         return Process(Tables[(int)algorithm], 0xFFFFFFFF, buffer) ^ 0xFFFFFFFF;
+    }
+
+    /// <summary>
+    /// Updates an uncomplemented CRC accumulator using the supplied initial state.
+    /// The returned state can be passed directly to another call for incremental checksums.
+    /// </summary>
+    internal static uint ComputeRaw(Crc32Algorithm algorithm, uint initial, ReadOnlySpan<byte> buffer)
+    {
+#if NET8_0_OR_GREATER
+        // A metadata slice can begin at any byte. Read complete words without
+        // requiring alignment, in the least-significant-byte-first CRC32C order.
+        if (algorithm == Crc32Algorithm.Castagnoli && BitConverter.IsLittleEndian)
+        {
+            while (buffer.Length >= sizeof(ulong))
+            {
+                initial = BitOperations.Crc32C(initial, EndianUtilities.ToUInt64LittleEndian(buffer));
+                buffer = buffer[sizeof(ulong)..];
+            }
+
+            foreach (var value in buffer)
+            {
+                initial = BitOperations.Crc32C(initial, value);
+            }
+
+            return initial;
+        }
+#endif
+        return Process(Tables[(int)algorithm], initial, buffer);
     }
 
     public override void Process(ReadOnlySpan<byte> buffer)

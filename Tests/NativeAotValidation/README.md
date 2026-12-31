@@ -64,6 +64,8 @@ The [reviewed inventories](Baselines) start at 89b69e53409fe1efaf1d9c53e27b8efa9
 with 392 and 431 findings respectively. See [#123](https://github.com/LTRData/DiscUtils/issues/123#issuecomment-7914018506)
 for the additional CAB caller of the shared unmanaged helper. These inventories
 describe observed output, without certifying the validity of any method.
+The current inventories include the reviewed Ext/Core changes and the exact-base
+FAT/VHDX signature migrations recorded below.
 
 The comparator groups by assembly, diagnostic code, full method signature
 (including generated names) and diagnostic detail. For BadTypeSpec it keeps
@@ -103,6 +105,58 @@ and link the investigation. For verifier updates, compare both versions on
 the same source and investigate diagnostics exposed by earlier parser failures.
 CI never writes to the checked-in baselines.
 
+### Exact-base review: PR #154
+
+The independent [comparison run 52892561361](https://github.com/LTRData/DiscUtils/actions/runs/52892561361)
+used base `8da1177d77b814b928e58cc905a9bf4bdfa6bf9b`, merge candidate
+`77188d73f99eb1b3485586d86391e2566b0c9a35`, SDK 11.0.101 and ILVerify
+10.0.15 / 11.0.0. All 37 implementation assemblies were checked for each
+framework. The candidate inventories from the tracked-baseline job and the
+independent exact-base jobs matched byte for byte.
+
+The exact-base totals are 392 → 419 (net10.0) and 431 → 458 (net11.0):
+31 added occurrences, four resolved and one changed offset on each framework.
+The [review record](ReviewedDeltas/154.json) preserves all three exact normalized
+arrays, including duplicate occurrences, full signatures, detail and offsets.
+The [source review](https://github.com/LTRData/DiscUtils/pull/154#issuecomment-8242798653)
+classified the additions as follows:
+
+| Diagnostic | Occurrences | Review |
+| --- | ---: | --- |
+| InitOnly | 5 | Read-only CRC table reads and compiler-generated static UTF-8 literals; no mutation of the readonly backing data. |
+| StackUnexpected | 4 | Compiler-generated UTF-8 literal static-data addresses consumed as spans. |
+| ReturnPtrToStack | 5 | Directory leaf enumerator and lookup/read slices of input spans or managed arrays, not a local stack allocation. |
+| Unverifiable | 17 | Bounded stack scratch for checksums, directory hashing and casefolding, inode/verity metadata and extent-depth validation; large scratch buffers use rented storage. |
+
+These are observed verifier limitations or valid-but-unverifiable patterns,
+not a claim that every method or every C# compiler version is formally verified.
+The distinct NativeAOT workflow passed both frameworks. No verifier error code
+or assembly is suppressed. The old Ext method identities are removed from the
+tracked inventory so their recurrence is detectable.
+
+The prior integration inventory (`0bc671673b7deda24fbc72c87c9029762447cca0`)
+already contained the Ext additions. Relative to that inventory, later base
+changes migrated existing findings to the new `Vhdx.LogEntry.TryRead` overload
+(fixed-size header stack buffer, now with `Guid expectedLogGuid`) on both
+frameworks and the `Fat.ClusterStream` constructor (added `bool detectLength`,
+existing `BadTypeSpec` referencing DiscUtils.Streams) on net11.0. Both findings
+are identical in the exact base and candidate logs and their source methods
+are identical. These are not new Ext regressions. The remaining five offset
+changes reflect the Ext inode checks and existing FAT directory operations.
+The updated inventories use the observed candidate revision, retiring the
+old method identities; the FAT `BadTypeSpec` remains tracked under #123.
+
+In the separate exact-base CI job, a nonzero verifier comparison remains a
+failure unless the PR-number-specific review record matches the exact base,
+SDK, verifier, full added/resolved/moved arrays and complete checked-in
+candidate inventory (apart from source revision). The original comparison
+status, summary and diagnostics remain in the artifact. Missing files, tool
+failures, unexpected occurrences/offsets, stale base or tool versions, and
+unreviewed PRs are not accepted. The strict mode, historical negative control
+and independent tracked-baseline regression gate are unchanged. This record
+is evidence for PR #154 only; it cannot authorize differences in another PR.
+
+
 ### Comparator tests
 
 The following checks require Bash and jq. The second also requires the two
@@ -110,6 +164,7 @@ commits in local Git history, SDK 11.0.101 and a Linux x64 host.
 
 ```sh
 bash tools/Test-IlVerifyComparator.sh
+bash tools/Test-IlVerifyReviewedDelta.sh
 bash tools/Test-IlVerifyHistory.sh TestResults-ILVerifyHistory
 ```
 

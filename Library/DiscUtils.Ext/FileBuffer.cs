@@ -22,11 +22,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
-using LTRData.Extensions.Buffers;
 using Buffer = DiscUtils.Streams.Buffer;
 
 namespace DiscUtils.Ext;
@@ -36,10 +36,13 @@ internal class FileBuffer : Buffer, IFileBuffer
     private readonly Context _context;
     private readonly Inode _inode;
 
-    public FileBuffer(Context context, Inode inode)
+    private readonly Action<long> _validateBlock;
+
+    public FileBuffer(Context context, Inode inode, Action<long> validateBlock = null)
     {
         _context = context;
         _inode = inode;
+        _validateBlock = validateBlock;
     }
 
     public override bool CanRead => true;
@@ -48,394 +51,354 @@ internal class FileBuffer : Buffer, IFileBuffer
 
     public override long Capacity => _inode.FileSize;
 
+    public long? GetInitializedFirstBlock()
+    {
+        var offset = ResolveBlock(0, out _);
+        return offset == 0 ? null : offset / _context.SuperBlock.BlockSize;
+    }
+
+    // Legacy maps and external attribute pointers both reserve zero for absence.
+    internal static bool IsValidBlock(SuperBlock sb, ulong block)
+        => (block == 0) || ((block > sb.FirstDataBlock) && (block < sb.TotalBlocks));
+
+    internal static void ValidateBlock(SuperBlock sb, uint block)
+    {
+        if (!IsValidBlock(sb, block))
+        {
+            throw new IOException("Invalid ext block pointer");
+        }
+    }
+
+    private long BlockOffset(uint block, bool direct = false)
+    {
+        ValidateBlock(_context.SuperBlock, block);
+        if (block != 0)
+        {
+            // Namespace direct slots were checked together at inode construction.
+            // Internal readers still need their own per-transfer checks.
+            if (!direct)
+            {
+                _inode.ValidateMapping?.Invoke(block, 1);
+            }
+
+            _validateBlock?.Invoke(block);
+        }
+
+        return (long)block * _context.SuperBlock.BlockSize;
+    }
+
+    private (uint Block, int? Top, int? Outer, int? Inner) GetBlockPath(long logical)
+    {
+        if (logical < _inode.DirectBlocks.Length)
+        {
+            return (_inode.DirectBlocks[logical], null, null, null);
+        }
+
+        logical -= _inode.DirectBlocks.Length;
+        var entries = _context.SuperBlock.BlockSize / sizeof(uint);
+        if (logical < entries)
+        {
+            return (_inode.IndirectBlock, null, null, (int)logical);
+        }
+
+        logical -= entries;
+        if (logical < (long)entries * entries)
+        {
+            return (_inode.DoubleIndirectBlock, null, (int)(logical / entries), (int)(logical % entries));
+        }
+
+        logical -= (long)entries * entries;
+        var branchSize = (long)entries * entries;
+        if (logical < branchSize * entries)
+        {
+            return (_inode.TripleIndirectBlock, (int)(logical / branchSize),
+                (int)((logical / entries) % entries), (int)(logical % entries));
+        }
+
+        throw new IOException("Ext logical block exceeds the legacy block map");
+    }
+
+    public IEnumerable<(LogicalBlockState State, long Count, long? PhysicalBlock)> ReadLogicalBlocks(long first, Memory<byte> destination,
+        bool includePartial = false)
+    {
+        var size = _context.SuperBlock.BlockSize;
+        var length = CheckedLength();
+        var blocks = includePartial ? MathUtilities.Ceil(length, size) : length / size;
+        if (first < 0 || first > blocks)
+        {
+            throw new ArgumentOutOfRangeException(nameof(first));
+        }
+
+        if (destination.Length != size)
+        {
+            throw new ArgumentException("Expected one filesystem block", nameof(destination));
+        }
+
+        var logical = first;
+        while (logical < blocks)
+        {
+            var offset = ResolveBlock(logical, out var count);
+            if (offset == 0)
+            {
+                count = Math.Min(count, blocks - logical);
+                yield return (LogicalBlockState.Unmapped, count, null);
+            }
+            else
+            {
+                _context.RawStream.Position = offset;
+                _context.RawStream.ReadExactly(destination.Span);
+                yield return (LogicalBlockState.Initialized, 1, offset / size);
+            }
+
+            logical += count;
+        }
+    }
+
+    private long ResolveBlock(long logical, out long count)
+    {
+        // A missing indirect pointer covers the rest of that subtree. Count from
+        // the requested slot, without following pointers in the next subtree.
+        var entries = (long)_context.SuperBlock.BlockSize / sizeof(uint);
+        count = 1;
+        var path = GetBlockPath(logical);
+        var offset = BlockOffset(path.Block, direct: !path.Inner.HasValue);
+        if (path.Top.HasValue)
+        {
+            if (offset == 0)
+            {
+                count = ((entries - path.Top.Value) * entries - path.Outer.Value) * entries - path.Inner.Value;
+                return 0;
+            }
+
+            _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
+            offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
+        }
+
+        if (path.Outer.HasValue)
+        {
+            if (offset == 0)
+            {
+                count = (entries - path.Outer.Value) * entries - path.Inner.Value;
+                return 0;
+            }
+
+            _context.RawStream.Position = offset + (path.Outer.Value * sizeof(uint));
+            offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
+        }
+
+        if (path.Inner.HasValue)
+        {
+            if (offset == 0)
+            {
+                count = entries - path.Inner.Value;
+                return 0;
+            }
+
+            _context.RawStream.Position = offset + (path.Inner.Value * sizeof(uint));
+            offset = BlockOffset(EndianUtilities.ReadUInt32LittleEndian(_context.RawStream));
+        }
+
+        return offset;
+    }
+
+    private async ValueTask<long> ResolveBlockAsync(long logical, CancellationToken cancellationToken)
+    {
+        var path = GetBlockPath(logical);
+        var offset = BlockOffset(path.Block, direct: !path.Inner.HasValue);
+        if (offset != 0 && path.Top.HasValue)
+        {
+            _context.RawStream.Position = offset + (path.Top.Value * sizeof(uint));
+            offset = BlockOffset(await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false));
+        }
+
+        if (offset != 0 && path.Outer.HasValue)
+        {
+            _context.RawStream.Position = offset + (path.Outer.Value * sizeof(uint));
+            offset = BlockOffset(await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false));
+        }
+
+        if (offset != 0 && path.Inner.HasValue)
+        {
+            _context.RawStream.Position = offset + (path.Inner.Value * sizeof(uint));
+            offset = BlockOffset(await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false));
+        }
+
+        return offset;
+    }
+
     public IEnumerable<StreamExtent> EnumerateAllocationExtents()
     {
-        var pos = 0;
+        // i_blocks counts sectors including metadata. Only i_size bounds logical lookups.
+        var blockSize = _context.SuperBlock.BlockSize;
+        foreach (var block in EnumerateBlocks(0, MathUtilities.Ceil(CheckedLength(), blockSize)))
+        {
+            yield return new StreamExtent(block.Offset, Math.Min(blockSize, Capacity - (block.Logical * blockSize)));
+        }
+    }
 
-        if (pos >= _inode.FileSize)
+    private IEnumerable<(long Logical, long Offset)> EnumerateBlocks(long first, long blocks)
+    {
+        var blockSize = _context.SuperBlock.BlockSize;
+        var entries = blockSize / sizeof(uint);
+        var doubleSize = (long)entries * entries;
+        if (blocks > _inode.DirectBlocks.Length + entries + doubleSize + doubleSize * entries)
+        {
+            throw new IOException("Ext file size exceeds the legacy block map");
+        }
+
+        var logical = 0L;
+        for (; logical < _inode.DirectBlocks.Length; logical++)
+        {
+            if (logical >= blocks)
+            {
+                yield break;
+            }
+
+            var pointer = _inode.DirectBlocks[logical];
+            if (logical >= first && pointer != 0)
+            {
+                yield return (logical, BlockOffset(pointer, direct: true));
+            }
+        }
+
+        foreach (var extent in EnumerateBranch(_inode.IndirectBlock, logical, 1, entries, first, blocks))
+        {
+            yield return extent;
+        }
+
+        logical += entries;
+        foreach (var extent in EnumerateBranch(_inode.DoubleIndirectBlock, logical, 2, doubleSize, first, blocks))
+        {
+            yield return extent;
+        }
+
+        logical += doubleSize;
+        foreach (var extent in EnumerateBranch(_inode.TripleIndirectBlock, logical, 3, doubleSize * entries, first, blocks))
+        {
+            yield return extent;
+        }
+    }
+
+    // Depth is determined by the inode slot and decreases at each level.
+    // Missing pointers skip their entire logical subtree.
+    private IEnumerable<(long Logical, long Offset)> EnumerateBranch(uint pointer, long logical, int depth,
+        long capacity, long first, long blocks)
+    {
+        if (pointer == 0 || logical >= blocks || logical + capacity <= first)
         {
             yield break;
         }
 
-        var blockSize = _context.SuperBlock.BlockSize;
-
-        var count = _inode.FileSize;
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(count, _inode.FileSize - pos);
-
-        while (totalBytesRemaining > 0)
+        var offset = BlockOffset(pointer);
+        var entries = _context.SuperBlock.BlockSize / sizeof(uint);
+        var childCapacity = capacity / entries;
+        var firstIndex = Math.Max(0, first - logical) / childCapacity;
+        logical += firstIndex * childCapacity;
+        for (var index = firstIndex; index < entries && logical < blocks; index++, logical += childCapacity)
         {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * (long)blockSize);
-
-            uint physicalBlock = 0;
-            if (logicalBlock < 12)
+            _context.RawStream.Position = offset + index * sizeof(uint);
+            var child = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
+            if (child == 0)
             {
-                physicalBlock = _inode.DirectBlocks[logicalBlock];
-            }
-            else
-            {
-                logicalBlock -= 12;
-                if (logicalBlock < blockSize / 4)
-                {
-                    if (_inode.IndirectBlock != 0)
-                    {
-                        _context.RawStream.Position = _inode.IndirectBlock * (long)blockSize + logicalBlock * 4;
-                        physicalBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-                    }
-                }
-                else
-                {
-                    logicalBlock -= blockSize / 4;
-                    if (logicalBlock < blockSize / 4 * (blockSize / 4))
-                    {
-                        if (_inode.DoubleIndirectBlock != 0)
-                        {
-                            _context.RawStream.Position = _inode.DoubleIndirectBlock * (long)blockSize +
-                                                          logicalBlock / (blockSize / 4) * 4;
-                            var indirectBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-
-                            if (indirectBlock != 0)
-                            {
-                                _context.RawStream.Position = indirectBlock * (long)blockSize +
-                                                              logicalBlock % (blockSize / 4) * 4;
-                                physicalBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Triple indirection");
-                    }
-                }
+                continue;
             }
 
-            var toRead = (int)Math.Min(totalBytesRemaining, blockSize - blockOffset);
-            if (physicalBlock != 0)
+            // Only indirect blocks need their own iterator. Validate each data
+            // pointer at its yield point without reading the next word ahead.
+            if (depth == 1)
             {
-                yield return new(physicalBlock * (long)blockSize + blockOffset, toRead);
+                yield return (logical, BlockOffset(child));
+                continue;
             }
 
-            totalBytesRemaining -= toRead;
-            totalRead += toRead;
+            foreach (var extent in EnumerateBranch(child, logical, depth - 1, childCapacity, first, blocks))
+            {
+                yield return extent;
+            }
         }
     }
 
     public IEnumerable<Range<long, long>> EnumerateAllocationClusters()
     {
-        if (_inode.FileSize == 0)
+        foreach (var extent in EnumerateAllocationExtents())
         {
-            yield break;
-        }
-
-        var blockSize = _context.SuperBlock.BlockSize;
-
-        var count = _inode.BlocksCount;
-        var totalRead = 0;
-        var totalBlocksRemaining = count;
-
-        while (totalBlocksRemaining > 0)
-        {
-            var logicalBlock = (uint)totalRead;
-
-            uint physicalBlock = 0;
-            if (logicalBlock < 12)
-            {
-                physicalBlock = _inode.DirectBlocks[logicalBlock];
-            }
-            else
-            {
-                logicalBlock -= 12;
-                if (logicalBlock < blockSize / 4)
-                {
-                    if (_inode.IndirectBlock != 0)
-                    {
-                        _context.RawStream.Position = _inode.IndirectBlock * (long)blockSize + logicalBlock * 4;
-                        physicalBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-                    }
-                }
-                else
-                {
-                    logicalBlock -= blockSize / 4;
-                    if (logicalBlock < blockSize / 4 * (blockSize / 4))
-                    {
-                        if (_inode.DoubleIndirectBlock != 0)
-                        {
-                            _context.RawStream.Position = _inode.DoubleIndirectBlock * (long)blockSize +
-                                                          logicalBlock / (blockSize / 4) * 4;
-                            var indirectBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-
-                            if (indirectBlock != 0)
-                            {
-                                _context.RawStream.Position = indirectBlock * (long)blockSize +
-                                                              logicalBlock % (blockSize / 4) * 4;
-                                physicalBlock = EndianUtilities.ReadUInt32LittleEndian(_context.RawStream);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Triple indirection");
-                    }
-                }
-            }
-
-            if (physicalBlock != 0)
-            {
-                yield return new(physicalBlock, 1);
-            }
-
-            totalBlocksRemaining--;
-            totalRead++;
+            yield return new(extent.Start / _context.SuperBlock.BlockSize, 1);
         }
     }
 
-    public override int Read(long pos, byte[] buffer, int offset, int count)
+    private long CheckedLength()
+        => _inode.FileSize >= 0 ? _inode.FileSize : throw new IOException("Invalid ext file size");
+
+    private int ReadCount(long pos, int count)
     {
-        if (pos > _inode.FileSize)
+        if (pos < 0)
         {
-            return 0;
+            throw new ArgumentOutOfRangeException(nameof(pos));
         }
 
-        var blockSize = _context.SuperBlock.BlockSize;
+        var length = CheckedLength();
+        return pos >= length ? 0 : (int)Math.Min(count, length - pos);
+    }
 
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(count, _inode.FileSize - pos);
+    public override int Read(long pos, byte[] buffer, int offset, int count)
+        => Read(pos, buffer.AsSpan(offset, count));
 
-        Span<byte> indirectData = stackalloc byte[4];
-
-        while (totalBytesRemaining > 0)
+    public override int Read(long pos, Span<byte> buffer)
+    {
+        var count = ReadCount(pos, buffer.Length);
+        var blockSize = (int)_context.SuperBlock.BlockSize;
+        var total = 0;
+        while (total < count)
         {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * (long)blockSize);
-
-            uint physicalBlock = 0;
-            if (logicalBlock < 12)
+            var offset = ResolveBlock(pos / blockSize, out _);
+            var within = (int)(pos % blockSize);
+            var size = Math.Min(count - total, blockSize - within);
+            var destination = buffer.Slice(total, size);
+            if (offset == 0)
             {
-                physicalBlock = _inode.DirectBlocks[logicalBlock];
+                destination.Clear();
             }
             else
             {
-                logicalBlock -= 12;
-                if (logicalBlock < blockSize / 4)
-                {
-                    if (_inode.IndirectBlock != 0)
-                    {
-                        _context.RawStream.Position = _inode.IndirectBlock * (long)blockSize + logicalBlock * 4;
-                        _context.RawStream.ReadExactly(indirectData);
-                        physicalBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-                    }
-                }
-                else
-                {
-                    logicalBlock -= blockSize / 4;
-                    if (logicalBlock < blockSize / 4 * (blockSize / 4))
-                    {
-                        if (_inode.DoubleIndirectBlock != 0)
-                        {
-                            _context.RawStream.Position = _inode.DoubleIndirectBlock * (long)blockSize +
-                                                          logicalBlock / (blockSize / 4) * 4;
-                            _context.RawStream.ReadExactly(indirectData);
-                            var indirectBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-
-                            if (indirectBlock != 0)
-                            {
-                                _context.RawStream.Position = indirectBlock * (long)blockSize +
-                                                              logicalBlock % (blockSize / 4) * 4;
-                                _context.RawStream.ReadExactly(indirectData);
-                                physicalBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Triple indirection");
-                    }
-                }
+                _context.RawStream.Position = offset + within;
+                _context.RawStream.ReadExactly(destination);
             }
 
-            var toRead = (int)Math.Min(totalBytesRemaining, blockSize - blockOffset);
-            int numRead;
-            if (physicalBlock == 0)
-            {
-                Array.Clear(buffer, offset + totalRead, toRead);
-                numRead = toRead;
-            }
-            else
-            {
-                _context.RawStream.Position = physicalBlock * (long)blockSize + blockOffset;
-                numRead = _context.RawStream.Read(buffer, offset + totalRead, toRead);
-            }
-
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
+            pos += size;
+            total += size;
         }
 
-        return totalRead;
+        return total;
     }
 
     public override async ValueTask<int> ReadAsync(long pos, Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        if (pos > _inode.FileSize)
+        cancellationToken.ThrowIfCancellationRequested();
+        var count = ReadCount(pos, buffer.Length);
+        var blockSize = (int)_context.SuperBlock.BlockSize;
+        var total = 0;
+        while (total < count)
         {
-            return 0;
-        }
-
-        var blockSize = _context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(buffer.Length, _inode.FileSize - pos);
-
-        while (totalBytesRemaining > 0)
-        {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * (long)blockSize);
-
-            uint physicalBlock = 0;
-            if (logicalBlock < 12)
+            cancellationToken.ThrowIfCancellationRequested();
+            var offset = await ResolveBlockAsync(pos / blockSize, cancellationToken).ConfigureAwait(false);
+            var within = (int)(pos % blockSize);
+            var size = Math.Min(count - total, blockSize - within);
+            var destination = buffer.Slice(total, size);
+            if (offset == 0)
             {
-                physicalBlock = _inode.DirectBlocks[logicalBlock];
+                destination.Span.Clear();
             }
             else
             {
-                logicalBlock -= 12;
-                if (logicalBlock < blockSize / 4)
-                {
-                    if (_inode.IndirectBlock != 0)
-                    {
-                        _context.RawStream.Position = _inode.IndirectBlock * (long)blockSize + logicalBlock * 4;
-                        physicalBlock = await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    logicalBlock -= blockSize / 4;
-                    if (logicalBlock < blockSize / 4 * (blockSize / 4))
-                    {
-                        if (_inode.DoubleIndirectBlock != 0)
-                        {
-                            _context.RawStream.Position = _inode.DoubleIndirectBlock * (long)blockSize +
-                                                          logicalBlock / (blockSize / 4) * 4;
-                            var indirectBlock = await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false);
-
-                            if (indirectBlock != 0)
-                            {
-                                _context.RawStream.Position = indirectBlock * (long)blockSize +
-                                                              logicalBlock % (blockSize / 4) * 4;
-                                physicalBlock = await EndianUtilities.ReadUInt32LittleEndianAsync(_context.RawStream, cancellationToken).ConfigureAwait(false);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Triple indirection");
-                    }
-                }
+                _context.RawStream.Position = offset + within;
+                await _context.RawStream.ReadExactlyAsync(destination, cancellationToken).ConfigureAwait(false);
             }
 
-            var toRead = (int)Math.Min(totalBytesRemaining, blockSize - blockOffset);
-            int numRead;
-            if (physicalBlock == 0)
-            {
-                buffer.Span.Slice(totalRead, toRead).Clear();
-                numRead = toRead;
-            }
-            else
-            {
-                _context.RawStream.Position = physicalBlock * (long)blockSize + blockOffset;
-                await _context.RawStream.ReadExactlyAsync(buffer.Slice(totalRead, toRead), cancellationToken).ConfigureAwait(false);
-                numRead = toRead;
-            }
-
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
+            pos += size;
+            total += size;
         }
 
-        return totalRead;
-    }
-
-    public override int Read(long pos, Span<byte> buffer)
-    {
-        if (pos > _inode.FileSize)
-        {
-            return 0;
-        }
-
-        var blockSize = _context.SuperBlock.BlockSize;
-
-        var totalRead = 0;
-        var totalBytesRemaining = (int)Math.Min(buffer.Length, _inode.FileSize - pos);
-
-        Span<byte> indirectData = stackalloc byte[4];
-
-        while (totalBytesRemaining > 0)
-        {
-            var logicalBlock = (uint)((pos + totalRead) / blockSize);
-            var blockOffset = (int)(pos + totalRead - logicalBlock * (long)blockSize);
-
-            uint physicalBlock = 0;
-            if (logicalBlock < 12)
-            {
-                physicalBlock = _inode.DirectBlocks[logicalBlock];
-            }
-            else
-            {
-                logicalBlock -= 12;
-                if (logicalBlock < blockSize / 4)
-                {
-                    if (_inode.IndirectBlock != 0)
-                    {
-                        _context.RawStream.Position = _inode.IndirectBlock * (long)blockSize + logicalBlock * 4;
-                        _context.RawStream.ReadExactly(indirectData);
-                        physicalBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-                    }
-                }
-                else
-                {
-                    logicalBlock -= blockSize / 4;
-                    if (logicalBlock < blockSize / 4 * (blockSize / 4))
-                    {
-                        if (_inode.DoubleIndirectBlock != 0)
-                        {
-                            _context.RawStream.Position = _inode.DoubleIndirectBlock * (long)blockSize +
-                                                          logicalBlock / (blockSize / 4) * 4;
-                            _context.RawStream.ReadExactly(indirectData);
-                            var indirectBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-
-                            if (indirectBlock != 0)
-                            {
-                                _context.RawStream.Position = indirectBlock * (long)blockSize +
-                                                              logicalBlock % (blockSize / 4) * 4;
-                                _context.RawStream.ReadExactly(indirectData);
-                                physicalBlock = EndianUtilities.ToUInt32LittleEndian(indirectData);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("Triple indirection");
-                    }
-                }
-            }
-
-            var toRead = (int)Math.Min(totalBytesRemaining, blockSize - blockOffset);
-            int numRead;
-            if (physicalBlock == 0)
-            {
-                buffer.Slice(totalRead, toRead).Clear();
-                numRead = toRead;
-            }
-            else
-            {
-                _context.RawStream.Position = physicalBlock * (long)blockSize + blockOffset;
-                numRead = _context.RawStream.Read(buffer.Slice(totalRead, toRead));
-            }
-
-            totalBytesRemaining -= numRead;
-            totalRead += numRead;
-        }
-
-        return totalRead;
+        return total;
     }
 
     public override void Write(long pos, byte[] buffer, int offset, int count)
@@ -451,10 +414,18 @@ internal class FileBuffer : Buffer, IFileBuffer
         throw new NotImplementedException();
     }
 
-    public override IEnumerable<Streams.StreamExtent> GetExtentsInRange(long start, long count)
+    public override IEnumerable<StreamExtent> GetExtentsInRange(long start, long count)
     {
-        return StreamExtent.Intersect(
-            SingleValueEnumerable.Get(new Streams.StreamExtent(0, Capacity)),
-            new Streams.StreamExtent(start, count));
+        var range = new LogicalFileRange(start, count, CheckedLength());
+        if (range.End <= range.Start)
+        {
+            yield break;
+        }
+
+        var blockSize = _context.SuperBlock.BlockSize;
+        foreach (var block in EnumerateBlocks(range.Start / blockSize, MathUtilities.Ceil(range.End, blockSize)))
+        {
+            yield return range.Clip(block.Logical * blockSize, blockSize);
+        }
     }
 }

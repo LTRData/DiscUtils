@@ -1,0 +1,83 @@
+name: Non-Ext shared corpus parity
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: non-ext-parity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    if: github.event.pull_request.number == 154
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - project: Fat
+            format: fat
+            dataset: 7b404e9db1d8309059454279c089cafdb7061ea3
+          - project: SquashFs
+            format: squashfs
+            dataset: 9d2ac6ac45837b4f854457faea81a4c47a6a0c0b
+          - project: Xfs
+            format: xfs
+            dataset: 8870583cf54253f056027b7dda68c83df30de3d8
+          - project: Lvm
+            format: lvm
+            dataset: 49e2dc2a5634f35af7dab23ceb16b330f3fca775
+          - project: Udf
+            format: udf
+            dataset: 3480384d26054d278dc3451839e76b5bd9eda40b
+          - project: ExFat
+            format: exfat
+            dataset: 9964e5eaeb6e8c0a58bc2bd147e615131bdb1793
+          - project: Btrfs
+            format: btrfs
+            dataset: 05411404249e55e7cd99402f45f6dc08e1377349
+          - project: Iso9660
+            format: iso9660
+            dataset: db63047d0377daa95ac87d4d122aae47cd868445
+          - project: Partitions
+            format: partitions
+            dataset: 589f264aca1f0d185bd8b894734fb63b11cbb594
+    env:
+      PROJECT: ${{ matrix.project }}
+      FORMAT: ${{ matrix.format }}
+      DATASET_SHA: ${{ matrix.dataset }}
+      OBSERVER_SHA: 0a2e6c0d3f407dcc3fa54116792df6ae458ae22d
+      DISCUTILS_CORPUS_PARALLEL: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LordMike/DiscUtils-Test-Fixtures
+          ref: ${{ matrix.dataset }}
+          path: qualification-fixtures
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Compare original and reconciled shared framework
+        shell: pwsh
+        run: |
+          ./Tests/CorpusTests/Invoke-NonExtParity.ps1 -Project $env:PROJECT -Format $env:FORMAT -ObserverSha $env:OBSERVER_SHA -DatasetRoot "$env:GITHUB_WORKSPACE/qualification-fixtures" -DatasetRevision $env:DATASET_SHA -Reports "$env:RUNNER_TEMP/non-ext-parity"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: non-ext-parity-${{ matrix.format }}
+          path: ${{ runner.temp }}/non-ext-parity
+          if-no-files-found: error
+          retention-days: 30

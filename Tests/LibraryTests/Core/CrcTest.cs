@@ -10,6 +10,20 @@ public class CrcTest
     private static readonly byte[] Check = Encoding.ASCII.GetBytes("123456789");
 
     [Theory]
+    [InlineData(0, 0xbb3d)]
+    [InlineData(0xffff, 0x4b37)]
+    public void Crc16RawKnownAnswersAndIncrementalState(int initial, int expected)
+    {
+        Assert.Equal((ushort)initial, Crc16LittleEndian.ComputeRaw((ushort)initial, ReadOnlySpan<byte>.Empty));
+        Assert.Equal((ushort)expected, Crc16LittleEndian.ComputeRaw((ushort)initial, Check));
+        for (var split = 0; split <= Check.Length; split++)
+        {
+            var intermediate = Crc16LittleEndian.ComputeRaw((ushort)initial, Check.AsSpan(0, split));
+            Assert.Equal((ushort)expected, Crc16LittleEndian.ComputeRaw(intermediate, Check.AsSpan(split)));
+        }
+    }
+
+    [Theory]
     [InlineData((int)Crc32Algorithm.Common, 0xCBF43926u)]
     [InlineData((int)Crc32Algorithm.Castagnoli, 0xE3069283u)]
     public void Crc32LittleEndianKnownAnswers(int id, uint expected)
@@ -19,11 +33,143 @@ public class CrcTest
         Assert.Equal(expected, Crc32LittleEndian.Compute(algorithm, Check, 0, Check.Length));
     }
 
+    [Theory]
+    [InlineData((int)Crc32Algorithm.Common, 0xedb88320u)]
+    [InlineData((int)Crc32Algorithm.Castagnoli, 0x82f63b78u)]
+    [InlineData((int)Crc32Algorithm.Koopman, 0xeb31d82eu)]
+    [InlineData((int)Crc32Algorithm.Aeronautical, 0xd5828281u)]
+    public void RawCrcMatchesBitwiseUpdatesAcrossUnalignedWords(int id, uint polynomial)
+    {
+        var bytes = new byte[80];
+        new Random(1234).NextBytes(bytes);
+        var algorithm = (Crc32Algorithm)id;
+        for (var offset = 0; offset < 8; offset++)
+        {
+            var seed = 0xfeed1234u + (uint)offset;
+            var expected = seed;
+            for (var length = 0; length <= 64; length++)
+            {
+                var data = bytes.AsSpan(offset, length);
+                var split = length / 2;
+                var first = Crc32LittleEndian.ComputeRaw(algorithm, seed, data[..split]);
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, first, data[split..]));
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, seed, data));
+
+                expected = UpdateByte(expected, bytes[offset + length], polynomial);
+            }
+        }
+    }
+
+    private static uint UpdateByte(uint state, byte value, uint polynomial)
+    {
+        state ^= value;
+        for (var bit = 0; bit < 8; bit++)
+        {
+            state = (state >> 1) ^ ((state & 1) == 0 ? 0u : polynomial);
+        }
+
+        return state;
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(0xffffffffu)]
+    [InlineData(0x12345678u)]
+    public void RawCrc32CContinuesAcrossLongInteriorSlices(uint seed)
+    {
+        const Crc32Algorithm algorithm = Crc32Algorithm.Castagnoli;
+        foreach (var length in new[] { 123, 124, 125, 127, 128, 129, 1020, 4084, 65524 })
+        {
+            for (var offset = 0; offset < 8; offset++)
+            {
+                var bytes = new byte[offset + length + 8];
+                new Random(1234).NextBytes(bytes);
+                var original = (byte[])bytes.Clone();
+                var expected = seed;
+                foreach (var value in original.AsSpan(offset, length))
+                {
+                    expected = UpdateByte(expected, value, 0x82f63b78u);
+                }
+
+                var data = bytes.AsSpan(offset, length);
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, seed, data));
+                foreach (var split in new[] { 7, 8, 9 })
+                {
+                    var state = Crc32LittleEndian.ComputeRaw(algorithm, seed, data[..split]);
+                    state = Crc32LittleEndian.ComputeRaw(algorithm, state, ReadOnlySpan<byte>.Empty);
+                    state = Crc32LittleEndian.ComputeRaw(algorithm, state, data[split..^1]);
+                    Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, state, data[^1..]));
+                }
+
+                Assert.Equal(original, bytes);
+                Array.Resize(ref bytes, offset + length);
+                Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, seed, bytes.AsSpan(offset)));
+            }
+        }
+    }
+
+    [Fact]
+    public void RawCrc32CMatchesZeroedMetadataFields()
+    {
+        const Crc32Algorithm algorithm = Crc32Algorithm.Castagnoli;
+        const uint seed = 0xabcdef01;
+        var bytes = new byte[256];
+        new Random(5678).NextBytes(bytes);
+        var original = (byte[])bytes.Clone();
+        var zero = new byte[4];
+        foreach (var size in new[] { 2, 4 })
+        {
+            // Inode checksum halves end at 126 and 132. An xattr block checksum ends at 20.
+            var offsets = size == 2 ? new[] { 124, 130 } : new[] { 16 };
+            var reference = (byte[])original.Clone();
+            var state = seed;
+            var start = 0;
+            foreach (var offset in offsets)
+            {
+                Array.Clear(reference, offset, size);
+                state = Crc32LittleEndian.ComputeRaw(algorithm, state, bytes.AsSpan(start, offset - start));
+                state = Crc32LittleEndian.ComputeRaw(algorithm, state, zero.AsSpan(0, size));
+                start = offset + size;
+            }
+
+            var expected = seed;
+            foreach (var value in reference)
+            {
+                expected = UpdateByte(expected, value, 0x82f63b78u);
+            }
+
+            Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, state, bytes.AsSpan(start)));
+            Assert.Equal(original, bytes);
+        }
+    }
+
     [Fact]
     public void Crc32CEdgeCases()
     {
         Assert.Equal(0u, Crc32LittleEndian.Compute(Crc32Algorithm.Castagnoli, ReadOnlySpan<byte>.Empty));
         Assert.Equal(0x8A9136AAu, Crc32LittleEndian.Compute(Crc32Algorithm.Castagnoli, new byte[32]));
+    }
+
+    [Theory]
+    [InlineData(uint.MaxValue, 0x1cf96d7cu)]
+    [InlineData(0u, 0x58e3fa20u)]
+    [InlineData(0x12345678u, 0x9c3d13c9u)]
+    public void Crc32CRawStateContinuesAcrossChunks(uint initial, uint expected)
+    {
+        const Crc32Algorithm algorithm = Crc32Algorithm.Castagnoli;
+        Assert.Equal(initial, Crc32LittleEndian.ComputeRaw(algorithm, initial, ReadOnlySpan<byte>.Empty));
+        Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, initial, Check));
+        for (var split = 0; split <= Check.Length; split++)
+        {
+            var intermediate = Crc32LittleEndian.ComputeRaw(algorithm, initial, Check.AsSpan(0, split));
+            Assert.Equal(expected, Crc32LittleEndian.ComputeRaw(algorithm, intermediate, Check.AsSpan(split)));
+        }
+
+        Assert.Equal(0xe3069283u, Crc32LittleEndian.Compute(algorithm, Check));
+        var crc = new Crc32LittleEndian(algorithm);
+        crc.Process(Check, 0, 4);
+        crc.Process(Check.AsSpan(4));
+        Assert.Equal(0xe3069283u, crc.Value);
     }
 
     [Theory]

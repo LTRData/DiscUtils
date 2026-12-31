@@ -32,6 +32,7 @@ After the solution build and package check, CI runs each project against its own
 | Project | Windows | Linux and macOS |
 | --- | --- | --- |
 | LibraryTests, RegistrationTests | net46, net48, net10.0, net11.0 | net10.0, net11.0 |
+| CorpusTests and CorpusTests.Ext4 (dataset-independent tests) | net10.0, net11.0 | net10.0, net11.0 |
 | SourceGeneratorTests | net11.0 | net11.0 |
 | MountFuseTests | Build only | net10.0, net11.0 on Linux. Build only on macOS. |
 
@@ -80,6 +81,71 @@ Large independently generated storage fixtures are maintained separately in [LTR
 The optional LVM2 image-pair tests use the separate `LVM-fixtures.md` fixture set. Set `DISCUTILS_LVM_FIXTURES` to the directory containing both `lvm-<layout>-1.raw` and `lvm-<layout>-2.raw` for each of `linear`, `raid0` and `raid1`. Run with `--filter FullyQualifiedName~LibraryTests.Lvm` to check discovery, ext4 labels, space counts against Linux `statfs` and the SHA-256 hashes of `payload.txt`. Without this variable, the synthetic mapping tests still run.
 
 Keep reference images read-only; use disposable images for mutation and native checker workloads. Report fixture revision, manifest coverage, actual reference comparisons, missing or excluded images and optional native dependencies. Unconfigured optional fixtures may skip; a configured but invalid dataset or required listed file missing must not silently turn a failed qualification into a pass. Compare portable manifest keys independently of host path separators while keeping original filesystem paths for I/O.
+
+### Corpus sets
+
+`Tests/CorpusTests.Btrfs`, `.ExFat`, `.Ext4`, `.Fat`, `.Iso9660`, `.Lvm`, `.Partitions`, `.SquashFs`, `.Udf` and `.Xfs` read a set of small images each, made with Linux, and compare every object with what Linux shows. [Tests/CorpusTests](Tests/CorpusTests) has the shared part and its self-tests. Regular build CI has no sets: it runs the shared self-tests and the dataset-independent Ext4 tests. The corpus cases in the Ext4 project are explicitly skipped without a set. The other format projects are built in CI and run separately during dataset qualification. They need modern .NET, so they say nothing about net46 and net48.
+
+The sets come from [DiscUtils/Test-Fixtures](https://github.com/DiscUtils/Test-Fixtures): the manifests are in Git, and the listings and images are release files. In a checkout, `python tools/corpus/common/fetch.py squashfs` downloads those of one format beside its manifests. Its `docs/using-the-sets.md` says what a reader has to do with a fixture, and `Guide.cs` follows it.
+
+| Variable | Meaning |
+| --- | --- |
+| `DISCUTILS_DATASET` | A checkout of Test-Fixtures that has the sets in `images/<format>`. |
+| `DISCUTILS_CORPUS` | A folder with a subfolder for each format. It goes before `DISCUTILS_DATASET`. |
+| `DISCUTILS_CORPUS_<FORMAT>` | The folder with one format's manifests, for example `DISCUTILS_CORPUS_EXT4`. It goes before both. |
+| `DISCUTILS_CORPUS_<FORMAT>_IMAGES` | The folder with the listings and images, when they are not beside the manifests. |
+| `DISCUTILS_CORPUS_ONLY` | Only these fixtures, separated by `;`. Unknown, duplicate or blank selections are errors. |
+| `DISCUTILS_CORPUS_<FORMAT>_ONLY` | Select fixtures for one format, overriding the global selection. A format with this setting must have a dataset. |
+| `DISCUTILS_CORPUS_<FORMAT>_REQUIRED` | `1`: fail when this format is absent instead of skipping and disallow writing the known-failure baseline. Use for qualification. |
+| `DISCUTILS_CORPUS_COMPARISON` | `1`: explicit report-only comparison, never writes the project baseline; requires a pinned inventory, isolated worker and a fresh report folder. |
+| `DISCUTILS_CORPUS_<FORMAT>_INVENTORY` / `_INVENTORY_SHA256` | JSONL inventory and its SHA-256 digest. Each row pins the format, fixture name, raw manifest SHA-256 and ordered case IDs. |
+| `DISCUTILS_CORPUS_PARALLEL` | How many fixtures are read at a time. The default is half the processors. |
+| `DISCUTILS_CORPUS_DIAGNOSTICS` | Set to `1` with `DISCUTILS_CORPUS_REPORT` for the optional [diagnostic report](#corpus-diagnostics). |
+| `DISCUTILS_CORPUS_REPORT` | A folder for the report. `<format>/<framework>` in it gets `summary.md`, `results.tsv` with each case, and `differences/`. |
+| `DISCUTILS_CORPUS_BASELINE` | `write`: write `known-failures.tsv` from this run instead of comparing with it. Not permitted for required qualification runs. |
+| `DISCUTILS_CORPUS_INPROCESS` | `1`: read in the test process, for a debugger. A hang or crash then ends the run. |
+
+```sh
+dotnet test Tests/CorpusTests.SquashFs/CorpusTests.SquashFs.csproj -c Release -f net10.0
+```
+
+A test is a fixture. It is read in a child process, so a reader that hangs, crashes or takes too much memory costs one object and is named. Leave out `--blame-hang-timeout`: a shorter time than the whole set takes can end the run while its tests still go on. The largest ext4 fixture takes several minutes, and about 20 GB of memory in the test process. The cases that DiscUtils does not pass yet are in the project's `known-failures.tsv`. A test fails when a case is worse than the list says, fails in another way, or is right now. A change that fixes cases therefore updates the list: run the set with `DISCUTILS_CORPUS_BASELINE=write`, and review the diff of the file. The lists are those on Windows, where a name with a backslash reads differently than elsewhere: other systems can show a few more differences, and cannot write the list. Write it with one framework (`-f`). With a fixture selection only the lines of those fixtures change. For qualification, set the format's required flag (e.g. `DISCUTILS_CORPUS_EXT4_REQUIRED=1`), leave `DISCUTILS_CORPUS_BASELINE` unset, verify the pinned fixture inventory, and give each run a distinct report directory. A missing dataset then fails instead of producing skipped tests.
+
+### Comparative Ext4 qualification
+
+The draft Ext4 qualification PR has two separate CI comparisons: the deliberately small three-fixture smoke set and an 18-fixture representative set. The script `Tests/CorpusTests/Invoke-Ext4Comparison.ps1` uses temporary Git worktrees and the fixture checkout's existing fetcher, and checks the exact catalog revision and selected manifest blobs before fetching assets. It runs:
+
+* A: base reader with the pinned PR #144 Ext4 adapter and the reconciled shared framework.
+* B: candidate reader with the identical reference adapter and shared framework.
+* E: candidate reader with its native Ext4 adapter and that shared framework.
+
+A/B isolate reader changes, whereas E has different observable capabilities and must be reviewed independently. Each cell requires the exact selected fixture and case roster, both reference-validation facts, successful test execution, matching inventory and asset hashes, and complete matching report identity. `reader-changes.tsv` lists changed A/B verdict/kind/answer rows; `reader-field-changes.tsv` separately lists added and removed exact field-difference rows; per-cell `results.tsv`, complete differences, identity and completion records remain available. No baseline is updated. A green report-only job means evidence collection completed; wrong, untested and incomplete observations still require review. The CI smoke roster is not the full qualification inventory.
+
+For other report-only runs, supply a separately reviewed inventory with uppercase manifest SHA-256 and cases in manifest order, sorted by fixture name ordinally; supply its SHA-256 independently. Set the format required flag, comparison mode, and a fresh report folder. The runner checks stored and decoded asset lengths and hashes, rejects ambiguous asset resolution, and rechecks input identities at completion. Do not equate complete evidence collection with a passing corpus or a release authorization.
+
+### Full Ext4 corpus qualification
+
+The draft Ext qualification PR also has an explicitly scoped full-catalog workflow. It pins the contributor fixture commit, enumerates **all 593 tracked manifests** using Git (never from downloaded assets), checks each manifest against its Git blob, and partitions the roster deterministically into 20 disjoint batches with at most six simultaneous CI runners. The largest reference listings are spread across batches and each process uses two fixture workers. Each batch executes the same A/B/E comparisons described above. Large or unavailable inputs are not silently excluded.
+
+`New-Ext4QualificationPlan.ps1` writes the complete inventory and batch allocation before downloading payloads. `Collect-Ext4Qualification.ps1` reconciles all batch inventories, exact source identities, completion records and result hashes against that inventory, verifies declared-case coverage (with synthetic verdicts counted separately), and preserves the combined A/B case and distinct field-difference deltas. Missing, duplicate or incomplete evidence fails the collection. Corpus reports are report-only; neither a successful batch nor a complete aggregate approves its verdicts or publishes a baseline. Review the full per-batch diagnostics, especially hangs, timeouts, untested cases and differences, before accepting the reader. A resource-constrained batch must be repeated on a suitable host with the same pinned inputs; do not reduce the roster to obtain a green job.
+
+### Non-Ext shared-framework parity (draft PR #154)
+
+The separate parity workflow uses the pinned catalog revisions for FAT, SquashFS, XFS, LVM, UDF, exFAT, Btrfs, ISO 9660 and partition tables. It selects a fresh three-fixture cohort per format from tracked manifests (smallest all-valid, smallest adverse, then a distinct smallest fixture with declared cases), writes the exact roster and manifest hashes before fetching, and runs the same candidate reader and format projects against the original #144 shared framework and the reconciled shared framework. This is representative parity, not a reconstruction of the earlier 23-fixture selection or full coverage of these formats.
+
+The original observer predates report-only mode, so it may fail a fixture against its tracked known-failure list; the artifact must still contain the exact executed roster, successful reference-validation facts and complete declared-case reports. The reconciled cell must complete its report-only run with matching pinned identities. The job compares exact verdict and field-difference rows, fails on unexplained differences or possible truncation, and preserves both reports and TRX evidence without publishing a baseline.
+
+### Corpus diagnostics
+
+Use a fresh report folder for each run. With both report variables set, the runner writes `diagnostics.jsonl` beside the usual files. This is supplementary evidence. Verdicts and baseline comparison use the same rules in both modes.
+
+* **run** gives schema version 1, run identifier, format, runtime, selection scope and execution mode.
+* **fixture** records each selected name once in ordinal order, including unmatched requests, missing files, cancelled work and failures. Check the stage, answer availability, reader opening, effective opening after format policy, completion, gaps, rows and distinct visible paths separately. A completed answer may include skips. An effective refusal can also arise from an empty volume list.
+* **attempt** preserves each pass in order. `Starts` counts intact operation markers. The last marker is the last operation announced. A retry skips the operation and path from each earlier terminating event. An interrupted attempt can lack totals, even with usable rows. A done marker and the process exit are recorded independently. Debugger mode has no child exit.
+* **case** retains the comparison branch, verdict, kinds, coverage reasons and baseline change. A strict or lenient answer names the branch used for comparison. Either can yield a wrong verdict. A dash identifies an unassigned row.
+* **end** reconciles selection, states, attempts, cases and complete answers and indicates whether this run wrote the regular reports. Require matching run identifiers and a footer before using a report. A started run invalidates its old companion and publishes a replacement after closing the temporary file, even when every reader task faults. Discovery failure before startup or process termination may leave no current report.
+
+Worker totals count operation calls, returns, exceptions, skips and explicit failures. Counts of hints, alternate hole sets and hole probes describe the observation procedure. They cannot establish field equality, filesystem recovery or complete verification of sparse data. The report retains up to eight sampled operations per fixture with at most 16 KiB of encoded examples. Check omission counts and truncation flags before interpreting paths or messages. Treat these reports as local diagnostic data since they can contain filenames and exception text.
 
 ### Baseline and hosted verification
 

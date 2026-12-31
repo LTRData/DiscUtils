@@ -215,12 +215,24 @@ public class ExtFileSystemTest
         using var data = Helpers.Helpers.LoadTestDataFileFromGZipFile("Ext", "data.ext4.links.gz");
         using var fs = new ExtFileSystem(data, new FileSystemParameters());
 
-        var filesFound = fs.GetFiles("/link1rel", "file*", SearchOption.AllDirectories).ToArray();
+        // Both aliases inside dir3 reach dir2. Each exposes its absolute and relative links.
+        string[] expected =
+        [
+            "/link1rel/dir2/link4abs/file4",
+            "/link1rel/dir2/link4rel/file4",
+            "/link1rel/dir3/link2rel/link4abs/file4",
+            "/link1rel/dir3/link2rel/link4rel/file4",
+            "/link1rel/dir3/link2abs/link4abs/file4",
+            "/link1rel/dir3/link2abs/link4rel/file4",
+            "/link1rel/link4rel/file4",
+            "/link1rel/link4abs/file4"
+        ];
 
-        Assert.Equal(6, filesFound.Length);
-
-        var file4Found = fs.GetFiles("/link1rel", "file4", SearchOption.AllDirectories).ToArray();
-
-        Assert.Equal(6, file4Found.Length);
+        foreach (var pattern in new[] { "file*", "file4" })
+        {
+            var paths = fs.GetFiles("/link1rel", pattern, SearchOption.AllDirectories)
+                .Select(static path => path.Replace('\\', '/'));
+            Assert.Equal(expected, paths);
+        }
     }
 }

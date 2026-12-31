@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\CorpusTests\CorpusTests.Format.props" />
+
+  <ItemGroup>
+    <Compile Include="..\LibraryTests\Corpus\ExtAclProjection.cs" Link="ExtAclProjection.cs" />
+    <EmbeddedResource Include="raw.img.gz" LogicalName="raw.img.gz" />
+    <ProjectReference Include="..\..\Library\DiscUtils.Ext\DiscUtils.Ext.csproj" />
+  </ItemGroup>
+</Project>

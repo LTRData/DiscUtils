@@ -25,10 +25,10 @@ using System;
 namespace DiscUtils.Ext;
 
 /// <summary>
-/// Feature flags for features backwards compatible with read-only mounting.
+/// Features that the reader must understand before opening the filesystem.
 /// </summary>
 [Flags]
-internal enum IncompatibleFeatures : ushort
+internal enum IncompatibleFeatures : uint
 {
     /// <summary>
     /// File compression used (not used in mainline?).
@@ -65,13 +65,31 @@ internal enum IncompatibleFeatures : ushort
     /// </summary>
     SixtyFourBit = 0x080,
 
+    /// <summary>Multiple mount protection record for coordinating writers.</summary>
+    MultiMountProtection = 0x0100,
+
     /// <summary>
     /// Ext4 feature for storage of block groups.
     /// </summary>
     FlexBlockGroups = 0x0200,
 
+    /// <summary>Attribute values can reside in dedicated inodes.</summary>
+    EaInode = 0x0400,
+
     /// <summary>
     /// Metadata checksum seed stored in super block
     /// </summary>
     ChecksumSeed = 0x2000,
+
+    /// <summary>Extended inode sizes and up to three directory index levels.</summary>
+    LargeDirectory = 0x4000,
+
+    /// <summary>File, link and directory data can reside in the inode.</summary>
+    InlineData = 0x8000,
+
+    /// <summary>Inodes can contain encrypted names and data.</summary>
+    Encrypt = 0x10000,
+
+    /// <summary>Directories can use case-insensitive name lookup.</summary>
+    Casefold = 0x20000,
 }

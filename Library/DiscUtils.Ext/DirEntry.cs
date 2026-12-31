@@ -28,10 +28,17 @@ namespace DiscUtils.Ext;
 
 internal class DirEntry : VfsDirEntry
 {
-    public DirEntry(DirectoryRecord record)
+    private readonly Func<uint, UnixFileType> _readInodeType;
+    private UnixFileType? _fileType;
+
+    public DirEntry(DirectoryRecord record, Func<uint, UnixFileType> readInodeType)
     {
         Record = record;
+        _readInodeType = readInodeType;
     }
+
+    // Resolve only the requested entry. A failed read must remain retryable.
+    private UnixFileType FileType => _fileType ??= _readInodeType(Record.Inode);
 
     public override DateTime CreationTimeUtc => throw new NotSupportedException();
 
@@ -43,9 +50,9 @@ internal class DirEntry : VfsDirEntry
 
     public override bool HasVfsTimeInfo => false;
 
-    public override bool IsDirectory => Record.FileType == DirectoryRecord.FileTypeDirectory;
+    public override bool IsDirectory => FileType == UnixFileType.Directory;
 
-    public override bool IsSymlink => Record.FileType == DirectoryRecord.FileTypeSymlink;
+    public override bool IsSymlink => FileType == UnixFileType.Link;
 
     public override DateTime LastAccessTimeUtc => throw new NotSupportedException();
 

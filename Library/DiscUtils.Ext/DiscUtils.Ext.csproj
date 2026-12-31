@@ -8,4 +8,10 @@
     <ProjectReference Include="..\DiscUtils.Core\DiscUtils.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="Casefold121.bin" LogicalName="DiscUtils.Ext.Casefold121.bin" />
+    <None Remove="Unicode-LICENSE.txt" />
+    <None Include="Unicode-LICENSE.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
 </Project>

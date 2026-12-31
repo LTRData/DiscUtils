@@ -18,7 +18,12 @@ $root = [IO.Path]::GetFullPath($ResultsDirectory)
 function Get-TestProjects($tfm) {
     'LibraryTests'
     'RegistrationTests'
-    if ($tfm -in 'net10.0', 'net11.0' -and ($IsLinux -or [OperatingSystem]::IsFreeBSD())) { 'MountFuseTests' }
+    if ($tfm -in 'net10.0', 'net11.0') {
+        'CorpusTests'
+        'CorpusTests.Ext4'
+        # The remaining format projects require external data and run during corpus qualification.
+        if ($IsLinux -or [OperatingSystem]::IsFreeBSD()) { 'MountFuseTests' }
+    }
     if ($tfm -eq 'net11.0') { 'SourceGeneratorTests' }
 }
 
