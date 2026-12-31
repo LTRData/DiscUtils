@@ -30,6 +30,20 @@ namespace DiscUtils.Vhdx;
 
 internal sealed class FreeSpaceTable
 {
+    // Shared by every content view of a layer. Only reopening the image
+    // reconstructs both ownership and cached metadata after uncertain I/O.
+    private bool _faulted;
+
+    public void MarkFaulted() => _faulted = true;
+
+    public void CheckHealthy()
+    {
+        if (_faulted)
+        {
+            throw new IOException("VHDX metadata write failed. Reopen the image before accessing content.");
+        }
+    }
+
     private long _fileSize;
     private List<StreamExtent> _freeExtents;
 

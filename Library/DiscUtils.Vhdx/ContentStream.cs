@@ -48,7 +48,7 @@ public sealed class ContentStream : MappedStream
     private long _position;
 
     internal ContentStream(SparseStream fileStream, bool? canWrite, Stream batStream, FreeSpaceTable freeSpaceTable,
-                         Metadata metadata, long length, SparseStream parentStream, Ownership ownsParent)
+                         ObjectCache<int, Chunk> chunks, Metadata metadata, long length, SparseStream parentStream, Ownership ownsParent)
     {
         _fileStream = fileStream;
         _canWrite = canWrite;
@@ -60,7 +60,7 @@ public sealed class ContentStream : MappedStream
         _parentStream = parentStream;
         _ownsParent = ownsParent;
 
-        _chunks = new ObjectCache<int, Chunk>();
+        _chunks = chunks;
     }
 
     public override bool CanRead => _parentStream is not null;
@@ -642,6 +642,7 @@ public sealed class ContentStream : MappedStream
 
     public Chunk GetChunk(long position, out int chunk, out int block, out int sector)
     {
+        _freeSpaceTable.CheckHealthy();
         var chunkSize = (1L << 23) * _metadata.LogicalSectorSize;
         var chunkRatio = (int)(chunkSize / _metadata.FileParameters.BlockSize);
 

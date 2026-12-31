@@ -46,6 +46,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// Block Allocation Table for disk content.
     /// </summary>
     private Stream _batStream;
+    private readonly ObjectCache<int, Chunk> _chunks = new();
 
     /// <summary>
     /// The object that can be used to locate relative file paths.
@@ -465,6 +466,9 @@ public sealed class DiskImageFile : VirtualDiskLayer
     /// <param name="parent">The parent file's content (if any).</param>
     /// <param name="ownsParent">Whether the created stream assumes ownership of parent stream.</param>
     /// <returns>The new content stream.</returns>
+    /// <remarks>After an uncertain BAT or sector bitmap write, all views of this layer
+    /// reject further content access. Dispose the layer and reopen the image to revalidate it.
+    /// A partially persisted write may require repair.</remarks>
     public override SparseStream OpenContent(SparseStream parent, Ownership ownsParent)
     {
         return DoOpenContent(parent, ownsParent);
@@ -580,7 +584,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
         }
 
         var contentStream = new ContentStream(_logicalStream as SparseStream ?? SparseStream.FromStream(_logicalStream, Ownership.None),
-            _fileStream.CanWrite, _batStream, _freeSpace, _metadata, Capacity, theParent, theOwnership);
+            _fileStream.CanWrite, _batStream, _freeSpace, _chunks, _metadata, Capacity, theParent, theOwnership);
         return new AligningStream(contentStream, Ownership.Dispose, (int)_metadata.LogicalSectorSize);
     }
 

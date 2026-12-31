@@ -604,6 +604,150 @@ public class DifferencingWriteTest
         Assert.Equal(0, disk.Content.ReadByte());
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PrivateInitializationFailureReusesSpace(bool child, bool cancel)
+    {
+        using var parent = CreateParentDiskWithPattern(0xAB);
+        using var initial = child ? CreateDifferencingDisk(parent) : new MemoryStream();
+        if (!child)
+        {
+            using var image = DiskImageFile.InitializeDynamic(initial, Ownership.None, DiskCapacity);
+        }
+
+        using var stream = new NonZeroExtendingStream(initial.ToArray(), 0xDE);
+        var bat = GetBatOffset(stream);
+        var length = stream.Length + DefaultBlockSize + (child ? Sizes.OneMiB : 0);
+        using var source = new CancellationTokenSource();
+        using (var disk = child ? OpenDifferencingDisk(parent, stream) : new Disk(stream, Ownership.None))
+        {
+            stream.FailAt = stream.Length + (child ? DefaultBlockSize : 0) + (64 * Sizes.OneKiB);
+            stream.Cancel = cancel ? source : null;
+            var sector = new byte[DefaultSectorSize];
+            sector[0] = 0x77;
+            if (cancel)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await disk.Content.WriteAsync(sector.AsMemory(), source.Token));
+            }
+            else
+            {
+                Assert.Throws<IOException>(() => disk.Content.Write(sector, 0, sector.Length));
+            }
+
+            Assert.Equal(0UL, ReadRawBatEntry(stream, bat, 0));
+            disk.Content.Position = 0;
+            Assert.Equal(child ? 0xAB : 0, disk.Content.ReadByte());
+            disk.Content.Position = 0;
+            disk.Content.Write(sector, 0, sector.Length);
+            Assert.Equal(length, stream.Length);
+        }
+
+        using var reopened = child ? OpenDifferencingDisk(parent, stream) : new Disk(stream, Ownership.None);
+        Assert.Equal(0x77, reopened.Content.ReadByte());
+        reopened.Content.Position = DefaultSectorSize;
+        Assert.Equal(child ? 0xAB : 0, reopened.Content.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(false, false, 0)]
+    [InlineData(false, true, 8)]
+    [InlineData(true, false, 0)]
+    [InlineData(true, true, 1)]
+    public async Task UncertainMetadataWriteRequiresReopen(bool bitmap, bool cancel, int persisted)
+    {
+        using var parent = CreateParentDiskWithPattern(0xAA);
+        using var initial = CreateDifferencingDisk(parent);
+        using var stream = new NonZeroExtendingStream(initial.ToArray(), 0xDE);
+        var bat = GetBatOffset(stream);
+        using var source = new CancellationTokenSource();
+        using (var disk = OpenDifferencingDisk(parent, stream))
+        {
+            disk.Content.WriteByte(0x66);
+            var position = bitmap ? DefaultSectorSize : DefaultBlockSize;
+            disk.Content.Position = position;
+            stream.FailAt = bitmap ? ReadBatFileOffsetMB(stream, bat, 2048) * Sizes.OneMiB : bat + 8;
+            stream.Cancel = cancel ? source : null;
+            stream.PersistBytes = persisted;
+            var sector = new byte[DefaultSectorSize];
+            sector[0] = 0x77;
+            if (cancel)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await disk.Content.WriteAsync(sector.AsMemory(), source.Token));
+            }
+            else
+            {
+                Assert.Throws<IOException>(() => disk.Content.Write(sector.AsSpan()));
+            }
+
+            disk.Content.Position = position;
+            Assert.Throws<IOException>(() => disk.Content.ReadByte());
+            Assert.Throws<IOException>(() => disk.Content.Write(sector, 0, sector.Length));
+        }
+
+        using var reopened = OpenDifferencingDisk(parent, stream);
+        Assert.Equal(0x66, reopened.Content.ReadByte());
+        reopened.Content.Position = bitmap ? DefaultSectorSize : DefaultBlockSize;
+        Assert.Equal(bitmap && persisted != 0 ? 0x77 : 0xAA, reopened.Content.ReadByte());
+        reopened.Content.Position = DefaultBlockSize;
+        reopened.Content.WriteByte(0x5C);
+        reopened.Content.Position = 0;
+        Assert.Equal(0x66, reopened.Content.ReadByte());
+    }
+
+    [Fact]
+    public void LayerViewsShareAllocationUpdates()
+    {
+        using var stream = new MemoryStream();
+        using var layer = DiskImageFile.InitializeDynamic(stream, Ownership.None, DiskCapacity);
+        using var first = layer.OpenContent(null, Ownership.None);
+        using var second = layer.OpenContent(null, Ownership.None);
+        Assert.Equal(0, first.ReadByte());
+        second.WriteByte(0x33);
+        first.Position = 0;
+        Assert.Equal(0x33, first.ReadByte());
+        first.Position = DefaultBlockSize;
+        first.WriteByte(0x55);
+        using var reopened = new Disk(stream, Ownership.None);
+        Assert.Equal(0x33, reopened.Content.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstChildPayloadFailurePreservesInheritance(bool asyncIo)
+    {
+        using var parent = CreateParentDiskWithPattern(0xAA);
+        using var initial = CreateDifferencingDisk(parent);
+        using var stream = new NonZeroExtendingStream(initial.ToArray(), 0xDE);
+        var sector = new byte[DefaultSectorSize];
+        using (var disk = OpenDifferencingDisk(parent, stream))
+        {
+            stream.FailAt = stream.Length;
+            stream.PersistBytes = 17;
+            if (asyncIo)
+            {
+                await Assert.ThrowsAsync<IOException>(async () => await disk.Content.WriteAsync(sector.AsMemory(), default));
+            }
+            else
+            {
+                Assert.Throws<IOException>(() => disk.Content.Write(sector, 0, sector.Length));
+            }
+
+            disk.Content.Position = 0;
+            Assert.Equal(0xAA, disk.Content.ReadByte());
+            disk.Content.Position = DefaultSectorSize;
+            disk.Content.WriteByte(0x33);
+        }
+
+        using var reopened = OpenDifferencingDisk(parent, stream);
+        Assert.Equal(0xAA, reopened.Content.ReadByte());
+        reopened.Content.Position = DefaultSectorSize;
+        Assert.Equal(0x33, reopened.Content.ReadByte());
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
@@ -767,7 +911,24 @@ public class DifferencingWriteTest
             }
         }
 
-        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public long FailAt { get; set; } = -1;
+        public int PersistBytes { get; set; }
+        public CancellationTokenSource? Cancel { get; set; }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (FailAt >= Position && FailAt - Position < count)
+            {
+                var prefix = (int)(FailAt - Position);
+                FailAt = -1;
+                _inner.Write(buffer, offset, Math.Min(prefix + PersistBytes, count));
+                Cancel?.Cancel();
+                Cancel?.Token.ThrowIfCancellationRequested();
+                throw new IOException("Injected persistence failure");
+            }
+
+            _inner.Write(buffer, offset, count);
+        }
 
         protected override void Dispose(bool disposing)
         {
