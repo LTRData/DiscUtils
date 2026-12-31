@@ -14,13 +14,13 @@ public class XfsTests
             Options = new XfsFileSystemOptions { FileNameEncoding = Encoding.UTF8 }
         };
 
-        var inode = new Inode(1, context);
+        var inode = new Inode(0, 1);
         inode.ReadFrom(GetInodeBuffer());
 
         var symlink = new Symlink(context, inode);
         Assert.Equal("init.d", symlink.TargetPath);
 
-        inode = new Inode(1, context);
+        inode = new Inode(0, 1);
         var inodeBuffer = GetInodeBuffer();
         inodeBuffer[0x6C] = 60; //garbage after first null byte
         inode.ReadFrom(inodeBuffer);

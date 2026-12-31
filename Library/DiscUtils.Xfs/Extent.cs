@@ -23,6 +23,7 @@
 
 using DiscUtils.Streams;
 using System;
+using System.IO;
 
 namespace DiscUtils.Xfs;
 
@@ -49,7 +50,7 @@ internal struct Extent : IByteArraySerializable
         BlockCount = (uint)(lower & 0x001FFFFF);
         StartBlock = (middle >> 5) & 0x000FFFFFFFFFFFFF;
         StartOffset = (upper >> 9) & 0x003FFFFFFFFFFFFF;
-        Flag = (ExtentFlag)((buffer[0x0] >> 6) & 0x3);
+        Flag = (ExtentFlag)(buffer[0] >> 7);
         return Size;
     }
 
@@ -58,15 +59,34 @@ internal struct Extent : IByteArraySerializable
         throw new NotImplementedException();
     }
 
-    public long GetOffset(Context context)
-    {
-        return GetOffset(context, StartBlock);
-    }
+    public long GetOffset(Context context) => GetOffset(context, StartBlock, BlockCount);
 
-    public static long GetOffset(Context context, ulong block)
+    public static long GetOffset(Context context, ulong block, uint count = 1)
     {
-        var daddr = (long)((block >> context.SuperBlock.AgBlocksLog2) * context.SuperBlock.AgBlocks + (block & (1u << context.SuperBlock.AgBlocksLog2) - 1u)) << (context.SuperBlock.BlocksizeLog2 - 9);
-        return daddr * 512;
+        var sb = context.SuperBlock;
+        var bits = sb.AgBlocksLog2;
+        if (bits > 32 || sb.AgBlocks == 0 || sb.AgBlocks > (1UL << bits) ||
+            (bits > 0 && sb.AgBlocks <= (1UL << (bits - 1))) ||
+            sb.BlocksizeLog2 is < 9 or > 16 || sb.Blocksize != (1U << sb.BlocksizeLog2))
+        {
+            throw new IOException("Invalid XFS block geometry");
+        }
+
+        // The encoded AG stride is a power of two, the on-disk stride need not be.
+        var group = block >> bits;
+        var index = block & ((1UL << bits) - 1);
+        if (group >= sb.AgCount || count == 0 || index + count > sb.AgBlocks)
+        {
+            throw new IOException("Invalid XFS allocation group range");
+        }
+
+        var start = (group * sb.AgBlocks) + index;
+        if (start + count > sb.DataBlocks || start + count > (ulong)context.RawStream.Length / sb.Blocksize)
+        {
+            throw new IOException("XFS allocation exceeds the data device");
+        }
+
+        return (long)(start * sb.Blocksize);
     }
 
     public byte[] GetData(Context context)

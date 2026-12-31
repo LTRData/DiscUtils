@@ -61,5 +61,11 @@ internal enum IncompatibleFeatures : uint
     /// the entire filesystem.
     /// </summary>
     MetaUUID = (1 << 2),
+
+    /// <summary>
+    /// Version 3 inodes may use the NREXT64 extent counter layout.
+    /// </summary>
+    LargeExtentCounts = (1 << 5),
+
     Supported = FType
 }

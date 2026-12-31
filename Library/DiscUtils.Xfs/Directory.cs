@@ -47,6 +47,7 @@ internal class Directory : File, IVfsDirectory<DirEntry, File>
         {
             if (_allEntries is null)
             {
+                Inode.ValidateDataFork(Context.SuperBlock);
                 var result = new FastDictionary<DirEntry>(StringComparer.Ordinal, static entry => entry.FileName);
                 if (Inode.Format == InodeFormat.Local)
                 {
