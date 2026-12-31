@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using DiscUtils;
 using DiscUtils.Streams;
 
@@ -257,17 +258,28 @@ public class CorpusComparisonTests
         var report = new CorpusReport(output);
         var opens = 0;
         using var session = new CorpusSession(report, () => AttributeReader(++opens == 1), CorpusLimits.Default);
-        Assert.True(session.Open(false));
-        Assert.False(session.Run("/file", "xattrs", fs =>
+        // Keep the worker incomplete until the timeout and subsequent reopen are
+        // observed, regardless of thread scheduling on a busy CI runner.
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
         {
-            Thread.Sleep(150);
-            return ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributesNoFollow("file");
-        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
-        Assert.True(session.Run("/file", "xattr-value", fs =>
-            ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributeNoFollow("file", 2, []), out var value));
-        Assert.Equal(new byte[] { 98 }, value);
-        Assert.Equal(2, opens);
-        Assert.Equal(0, report.Field("xattrs").Matched);
+            Assert.True(session.Open(false));
+            Assert.False(session.Run("/file", "xattrs", fs =>
+            {
+                release.Task.GetAwaiter().GetResult();
+                return ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributesNoFollow("file");
+            }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+            Assert.Contains("timeout\t/file\txattrs\tfailure", output.ToString());
+            Assert.True(session.Run("/file", "xattr-value", fs =>
+                ((DiscUtils.Ext.ExtFileSystem)fs).GetExtendedAttributeNoFollow("file", 2, []), out var value));
+            Assert.Equal(new byte[] { 98 }, value);
+            Assert.Equal(2, opens);
+            Assert.Equal(0, report.Field("xattrs").Matched);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+        }
     }
 
     [Theory]
@@ -477,16 +489,27 @@ public class CorpusComparisonTests
         var report = new CorpusReport(output);
         var opens = 0;
         using var session = new CorpusSession(report, () => LinkReader(++opens == 1 ? "gone" : "file"), CorpusLimits.Default);
-        Assert.True(session.Open(false));
-        Assert.False(session.Run("/link", "readlink", fs =>
+        // Keep the worker incomplete until the timeout and subsequent reopen are
+        // observed, regardless of thread scheduling on a busy CI runner.
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
         {
-            Thread.Sleep(150);
-            return ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link");
-        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
-        Assert.True(session.Run("/link", "readlink", fs => ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link"), out var target));
-        Assert.True(session.IsExt);
-        Assert.Equal("file", target);
-        Assert.Equal(2, opens);
+            Assert.True(session.Open(false));
+            Assert.False(session.Run("/link", "readlink", fs =>
+            {
+                release.Task.GetAwaiter().GetResult();
+                return ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link");
+            }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+            Assert.Contains("timeout\t/link\treadlink\tfailure", output.ToString());
+            Assert.True(session.Run("/link", "readlink", fs => ((DiscUtils.Ext.ExtFileSystem)fs).ReadLink("link"), out var target));
+            Assert.True(session.IsExt);
+            Assert.Equal("file", target);
+            Assert.Equal(2, opens);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+        }
     }
 
     private static CorpusSession.Image RawReader(params byte[][] names)
@@ -650,15 +673,26 @@ public class CorpusComparisonTests
         var report = new CorpusReport(output);
         var opens = 0;
         using var session = new CorpusSession(report, () => ++opens == 1 ? RawReader([254]) : RawReader([255]), CorpusLimits.Default);
-        Assert.True(session.Open(false));
-        Assert.False(session.Run("/", "lstat", _ =>
+        // Keep the worker incomplete until the timeout and subsequent reopen are
+        // observed, regardless of thread scheduling on a busy CI runner.
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
         {
-            Thread.Sleep(150);
-            return 0;
-        }, out _, timeout: TimeSpan.FromMilliseconds(10)));
-        Assert.True(session.Run("/�", "lstat", fs => ((DiscUtils.Ext.ExtFileSystem)fs).GetRawFileInfo([[255]]), out var metadata));
-        Assert.Equal(11, metadata.UnixInfo.Inode);
-        Assert.Equal(2, opens);
+            Assert.True(session.Open(false));
+            Assert.False(session.Run("/", "lstat", _ =>
+            {
+                release.Task.GetAwaiter().GetResult();
+                return 0;
+            }, out _, timeout: TimeSpan.FromMilliseconds(10)));
+            Assert.Contains("timeout\t/\tlstat\tfailure", output.ToString());
+            Assert.True(session.Run("/�", "lstat", fs => ((DiscUtils.Ext.ExtFileSystem)fs).GetRawFileInfo([[255]]), out var metadata));
+            Assert.Equal(11, metadata.UnixInfo.Inode);
+            Assert.Equal(2, opens);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+        }
     }
 
     [Fact]
