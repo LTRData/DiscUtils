@@ -46,6 +46,10 @@ foreach (var file in fs.Root.GetFiles())
     Console.WriteLine(file.FullName);
 ```
 
+## File extent mapping
+
+Preallocated ranges read as zeroes and remain in `PathToExtents`. Holes have no allocation. Uncompressed ranges report only the mapped slice. Compressed ranges report the stored allocation, which may repeat when several slices share it. The slice offset applies after decompression. See Linux v6.12 `btrfs_file_extent_item` and `fs/btrfs/compression.h`. Existing device and codec limitations still apply.
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

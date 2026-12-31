@@ -198,13 +198,13 @@ internal class Context : VfsContext
         throw new IOException($"Unsupported chunk tree node type {node.GetType().Name}");
     }
 
-    internal ulong MapToPhysical(ulong logical)
+    internal ulong MapToPhysical(ulong logical, ulong length = 1)
     {
         foreach (var chunk in _chunkMap)
         {
             if (ContainsLogical(chunk, logical))
             {
-                return MapChunkToPhysical(chunk, logical);
+                return MapChunkToPhysical(chunk, logical, length);
             }
         }
 
@@ -217,7 +217,7 @@ internal class Context : VfsContext
 
             if (ContainsLogical(chunk, logical))
             {
-                return MapChunkToPhysical(chunk, logical);
+                return MapChunkToPhysical(chunk, logical, length);
             }
         }
 
@@ -227,10 +227,10 @@ internal class Context : VfsContext
     private static bool ContainsLogical(ChunkItem chunk, ulong logical)
     {
         return logical >= chunk.Key.Offset &&
-               logical < chunk.Key.Offset + chunk.ChunkSize;
+               logical - chunk.Key.Offset < chunk.ChunkSize;
     }
 
-    private static ulong MapChunkToPhysical(ChunkItem chunk, ulong logical)
+    private static ulong MapChunkToPhysical(ChunkItem chunk, ulong logical, ulong length)
     {
         CheckStriping(chunk.Type);
 
@@ -240,7 +240,13 @@ internal class Context : VfsContext
         }
 
         var stripe = chunk.Stripes[0];
-        return stripe.Offset + (logical - chunk.Key.Offset);
+        var offset = logical - chunk.Key.Offset;
+        if (length > chunk.ChunkSize - offset || offset > ulong.MaxValue - stripe.Offset)
+        {
+            throw new IOException("Invalid Btrfs chunk range");
+        }
+
+        return stripe.Offset + offset;
     }
 
     internal NodeHeader ReadTree(ulong logical, byte level)
