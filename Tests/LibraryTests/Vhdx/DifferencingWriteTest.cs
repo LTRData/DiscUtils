@@ -789,6 +789,35 @@ public class DifferencingWriteTest
         Assert.Equal(length, stream.Length);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ParentLocatorOffsetsCanExceedSixteenBits(bool asyncIo)
+    {
+        // Each UTF-16 value fits a ushort byte length, while the last key and
+        // value start beyond 64 KiB. No host paths are opened.
+        var absolute = @"C:\" + new string('a', 32700);
+        const string relative = "parent.vhdx";
+        using var parent = new SparseMemoryStream();
+        using var image = DiskImageFile.InitializeDynamic(parent, Ownership.None, DiskCapacity);
+        using var stream = new SparseMemoryStream();
+        using (var child = asyncIo
+            ? await DiskImageFile.InitializeDifferencingAsync(stream, Ownership.None, image, absolute, relative, DateTime.UtcNow, default)
+            : DiskImageFile.InitializeDifferencing(stream, Ownership.None, image, absolute, relative, DateTime.UtcNow))
+        {
+            Assert.True(child.NeedsParent);
+        }
+
+        using var reopened = new DiskImageFile(stream, Ownership.None);
+        var entries = reopened.Information.ParentLocatorEntries;
+        Assert.Equal(absolute, entries["absolute_win32_path"]);
+        Assert.Equal(relative, entries["relative_path"]);
+        using var metadata = reopened.OpenRegion(new Guid("8b7ca206-4790-4b9a-b8fe-575f050f886e"));
+        var table = metadata.ReadExactly(64 * Sizes.OneKiB);
+        var count = EndianUtilities.ToUInt16LittleEndian(table, 10);
+        AssertAllBytesEqual(table.AsSpan(32 + (count * 32)), 0);
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
