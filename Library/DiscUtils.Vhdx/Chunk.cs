@@ -294,10 +294,11 @@ public sealed class Chunk
         return blockEntry.PayloadBlockStatus;
     }
 
-    private static bool IsLocallyZeroedState(PayloadBlockStatus status)
+    private bool IsLocallyZeroedState(PayloadBlockStatus status)
         => status is PayloadBlockStatus.Undefined
             or PayloadBlockStatus.Zero
-            or PayloadBlockStatus.Unmapped;
+            or PayloadBlockStatus.Unmapped
+            || (status == PayloadBlockStatus.NotPresent && (_fileParameters.Flags & FileParametersFlags.HasParent) == 0);
 
     private void ClearBlockBitmap(int block)
     {
@@ -317,51 +318,29 @@ public sealed class Chunk
         await WriteBlockBitmapAsync(block, cancellationToken).ConfigureAwait(false);
     }
 
+    // SparseStream.Clear may rent the entire request. Keep the fallback bounded
+    // while allowing sparse implementations to discard storage directly.
+    private const int ClearBufferSize = 64 * Sizes.OneKiB;
+
     private void ClearRange(long offset, int sizeBytes)
     {
-        const int maxChunkBytes = 64 * Sizes.OneKiB;
-        var chunkSize = Math.Min(sizeBytes, maxChunkBytes);
-        var zeroBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
-        try
+        _file.Position = offset;
+        while (sizeBytes > 0)
         {
-            Array.Clear(zeroBuffer, 0, chunkSize);
-            _file.Position = offset;
-
-            var remaining = sizeBytes;
-            while (remaining > 0)
-            {
-                var toWrite = Math.Min(remaining, chunkSize);
-                _file.Write(zeroBuffer, 0, toWrite);
-                remaining -= toWrite;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(zeroBuffer);
+            var count = Math.Min(sizeBytes, ClearBufferSize);
+            _file.Clear(count);
+            sizeBytes -= count;
         }
     }
 
     private async ValueTask ClearRangeAsync(long offset, int sizeBytes, CancellationToken cancellationToken)
     {
-        const int maxChunkBytes = 64 * Sizes.OneKiB;
-        var chunkSize = Math.Min(sizeBytes, maxChunkBytes);
-        var zeroBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
-        try
+        _file.Position = offset;
+        while (sizeBytes > 0)
         {
-            Array.Clear(zeroBuffer, 0, chunkSize);
-            _file.Position = offset;
-
-            var remaining = sizeBytes;
-            while (remaining > 0)
-            {
-                var toWrite = Math.Min(remaining, chunkSize);
-                await _file.WriteAsync(zeroBuffer.AsMemory(0, toWrite), cancellationToken).ConfigureAwait(false);
-                remaining -= toWrite;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(zeroBuffer);
+            var count = Math.Min(sizeBytes, ClearBufferSize);
+            await _file.ClearAsync(count, cancellationToken).ConfigureAwait(false);
+            sizeBytes -= count;
         }
     }
 

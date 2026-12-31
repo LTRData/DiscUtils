@@ -578,7 +578,7 @@ public sealed class DiskImageFile : VirtualDiskLayer
             theOwnership = Ownership.Dispose;
         }
 
-        var contentStream = new ContentStream(SparseStream.FromStream(_logicalStream, Ownership.None),
+        var contentStream = new ContentStream(_logicalStream as SparseStream ?? SparseStream.FromStream(_logicalStream, Ownership.None),
             _fileStream.CanWrite, _batStream, _freeSpace, _metadata, Capacity, theParent, theOwnership);
         return new AligningStream(contentStream, Ownership.Dispose, (int)_metadata.LogicalSectorSize);
     }

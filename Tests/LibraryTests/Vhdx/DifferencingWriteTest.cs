@@ -359,6 +359,57 @@ public class DifferencingWriteTest
         }
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 1)]
+    [InlineData(false, 2)]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    public async Task DynamicPartialWriteInitializesWholeBlock(bool reuse, int path)
+    {
+        using var initial = new MemoryStream();
+        using (var disk = Disk.InitializeDynamic(initial, Ownership.None, DiskCapacity))
+        {
+            disk.Content.WriteByte(0x71);
+        }
+
+        using var stream = new NonZeroExtendingStream(initial.ToArray(), 0xDE);
+        var expectedLength = stream.Length + DefaultBlockSize;
+        if (reuse)
+        {
+            stream.SetLength(expectedLength);
+        }
+
+        var patch = new byte[DefaultSectorSize];
+        patch.AsSpan().Fill(0x42);
+        using (var disk = new Disk(stream, Ownership.None))
+        {
+            disk.Content.Position = DefaultBlockSize + DefaultSectorSize;
+            if (path == 0)
+            {
+                disk.Content.Write(patch, 0, patch.Length);
+            }
+            else if (path == 1)
+            {
+                disk.Content.Write(patch.AsSpan());
+            }
+            else
+            {
+                await disk.Content.WriteAsync(patch.AsMemory(), CancellationToken.None);
+            }
+        }
+
+        Assert.Equal(expectedLength, stream.Length);
+        using var reopened = new Disk(stream, Ownership.None);
+        Assert.Equal(0x71, reopened.Content.ReadByte());
+        reopened.Content.Position = DefaultBlockSize;
+        var block = reopened.Content.ReadExactly(DefaultBlockSize);
+        AssertAllBytesEqual(block.AsSpan(0, DefaultSectorSize), 0);
+        AssertAllBytesEqual(block.AsSpan(DefaultSectorSize, DefaultSectorSize), 0x42);
+        AssertAllBytesEqual(block.AsSpan(2 * DefaultSectorSize), 0);
+    }
+
     private static MemoryStream CreateParentDiskWithPattern(byte fillByte)
     {
         var parentStream = new MemoryStream();
