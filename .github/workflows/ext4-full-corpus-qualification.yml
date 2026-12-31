@@ -1,0 +1,114 @@
+name: Ext4 full corpus qualification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+# This temporary, expensive qualification is confined to the Ext draft PR.
+concurrency:
+  group: ext4-full-qualification-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  OBSERVER_SHA: 0a2e6c0d3f407dcc3fa54116792df6ae458ae22d
+  DATASET_SHA: f93e3389d37c66c5746b9fdc19ed76b48fbf4b5d
+
+jobs:
+  plan:
+    if: github.event.pull_request.number == 154
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.inventory.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LordMike/DiscUtils-Test-Fixtures
+          ref: f93e3389d37c66c5746b9fdc19ed76b48fbf4b5d
+          path: qualification-fixtures
+          persist-credentials: false
+      - name: Pin full catalog and shard allocation
+        id: inventory
+        shell: pwsh
+        run: |
+          ./Tests/CorpusTests/New-Ext4QualificationPlan.ps1 -DatasetRoot "$env:GITHUB_WORKSPACE/qualification-fixtures" -DatasetRevision $env:DATASET_SHA -BaseSha $env:BASE_SHA -ObserverSha $env:OBSERVER_SHA -Reports "$env:RUNNER_TEMP/ext4-full-plan"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ext4-full-plan
+          path: ${{ runner.temp }}/ext4-full-plan
+          if-no-files-found: error
+          retention-days: 30
+
+  shard:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      FIXTURES: ${{ matrix.fixtures }}
+      DISCUTILS_CORPUS_PARALLEL: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LordMike/DiscUtils-Test-Fixtures
+          ref: f93e3389d37c66c5746b9fdc19ed76b48fbf4b5d
+          path: qualification-fixtures
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Collect A/B/E comparison evidence
+        shell: pwsh
+        run: |
+          ./Tests/CorpusTests/Invoke-Ext4Comparison.ps1 -BaseSha $env:BASE_SHA -ObserverSha $env:OBSERVER_SHA -DatasetRoot "$env:GITHUB_WORKSPACE/qualification-fixtures" -DatasetRevision $env:DATASET_SHA -Fixtures ($env:FIXTURES -split ',') -Reports "$env:RUNNER_TEMP/ext4-full-shard"
+      - name: Preserve complete or partial shard evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext4-full-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ext4-full-shard
+          if-no-files-found: warn
+          retention-days: 30
+
+  collect:
+    needs: [plan, shard]
+    if: always() && github.event.pull_request.number == 154 && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ext4-full-*
+          path: ${{ runner.temp }}/ext4-artifacts
+      - name: Reconcile exact full-corpus coverage
+        shell: pwsh
+        run: |
+          ./Tests/CorpusTests/Collect-Ext4Qualification.ps1 -Artifacts "$env:RUNNER_TEMP/ext4-artifacts" -Reports "$env:RUNNER_TEMP/ext4-full-summary"
+      - name: Preserve aggregate evidence and missing-shard diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext4-full-summary
+          path: ${{ runner.temp }}/ext4-full-summary
+          if-no-files-found: warn
+          retention-days: 30

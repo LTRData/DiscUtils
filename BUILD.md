@@ -123,6 +123,12 @@ A/B isolate reader changes, whereas E has different observable capabilities and 
 
 For other report-only runs, supply a separately reviewed inventory with uppercase manifest SHA-256 and cases in manifest order, sorted by fixture name ordinally; supply its SHA-256 independently. Set the format required flag, comparison mode, and a fresh report folder. The runner checks stored and decoded asset lengths and hashes, rejects ambiguous asset resolution, and rechecks input identities at completion. Do not equate complete evidence collection with a passing corpus or a release authorization.
 
+### Full Ext4 corpus qualification
+
+The draft Ext qualification PR also has an explicitly scoped full-catalog workflow. It pins the contributor fixture commit, enumerates **all 593 tracked manifests** using Git (never from downloaded assets), checks each manifest against its Git blob, and partitions the roster deterministically into 20 disjoint batches with at most six simultaneous CI runners. The largest reference listings are spread across batches and each process uses two fixture workers. Each batch executes the same A/B/E comparisons described above. Large or unavailable inputs are not silently excluded.
+
+`New-Ext4QualificationPlan.ps1` writes the complete inventory and batch allocation before downloading payloads. `Collect-Ext4Qualification.ps1` reconciles all batch inventories, exact source identities, completion records and result hashes against that inventory, verifies declared-case coverage (with synthetic verdicts counted separately), and preserves the combined A/B case and distinct field-difference deltas. Missing, duplicate or incomplete evidence fails the collection. Corpus reports are report-only; neither a successful batch nor a complete aggregate approves its verdicts or publishes a baseline. Review the full per-batch diagnostics, especially hangs, timeouts, untested cases and differences, before accepting the reader. A resource-constrained batch must be repeated on a suitable host with the same pinned inputs; do not reduce the roster to obtain a green job.
+
 ### Corpus diagnostics
 
 Use a fresh report folder for each run. With both report variables set, the runner writes `diagnostics.jsonl` beside the usual files. This is supplementary evidence. Verdicts and baseline comparison use the same rules in both modes.
