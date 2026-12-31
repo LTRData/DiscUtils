@@ -50,6 +50,8 @@ foreach (var file in fs.Root.GetFiles())
 
 Preallocated ranges read as zeroes and remain in `PathToExtents`. Holes have no allocation. Uncompressed ranges report only the mapped slice. Compressed ranges report the stored allocation, which may repeat when several slices share it. The slice offset applies after decompression. See Linux v6.12 `btrfs_file_extent_item` and `fs/btrfs/compression.h`. Existing device and codec limitations still apply.
 
+Zstandard decoding is unavailable on net46. LZO coverage includes one inline segment and regular extents with consecutive 4 KiB decoded segments. The existing LZO reader assumes 4 KiB segments and does not skip padding before a segment header at a sector boundary. Other sector sizes and padded segment headers remain limitations.
+
 ## Related packages
 
 - [LTRData.DiscUtils](https://www.nuget.org/packages/LTRData.DiscUtils)

@@ -58,6 +58,13 @@ public class ExtentTests
     [InlineData(2, 1, 1, 0)]
     [InlineData(1, 1, 1, 1)]
     [InlineData(1, 0, 1, 1)]
+    [InlineData(1, 1, 2, 1)]
+    [InlineData(1, 0, 2, 2)]
+    [InlineData(1, 1, 2, 2)]
+#if NET462_OR_GREATER || NETCOREAPP
+    [InlineData(1, 0, 2, 3)]
+    [InlineData(1, 1, 2, 3)]
+#endif
     public async Task MapsOnlyTheFileSlice(byte type, int offset, int blocks, byte compression)
     {
         var disk = Enumerable.Range(0, 6 * Block).Select(static n => (byte)(63 + (n / Block))).ToArray();
@@ -66,6 +73,16 @@ public class ExtentTests
             // zlib.compress(b"A"*4096 + b"B"*4096 + b"C"*4096), padded to a sector.
             byte[] encoded = [120, 156, 237, 193, 1, 13, 0, 0, 12, 2, 160, 108, 254, 253, 59, 217,
                 195, 1, 9, 0, 0, 0, 176, 238, 0, 0, 0, 128, 121, 15, 0, 0, 0, 204, 43, 170, 89, 96, 181];
+            Array.Clear(disk, 2 * Block, Block);
+            encoded.CopyTo(disk, 2 * Block);
+        }
+        else if (compression is 2 or 3)
+        {
+            // Three 4 KiB runs of A, B and C. Linux v6.12 fs/btrfs/lzo.c framing around
+            // liblzo2 2.10 lzo1x_1_compress per sector, or zstd 1.5.7 --no-check on all three.
+            var encoded = Convert.FromBase64String(compression == 2
+                ? "lAAAACwAAAACQUFBQUEgAAAAAAAAAAAAAAAAAAAA2hAADEFBQUFBQUFBQUFBQUFBQREAACwAAAACQkJCQkIgAAAAAAAAAAAAAAAAAAAA2hAADEJCQkJCQkJCQkJCQkJCQhEAACwAAAACQ0NDQ0MgAAAAAAAAAAAAAAAAAAAA2hAADENDQ0NDQ0NDQ0NDQ0NDQxEAAA=="
+                : "KLUv/WAAL4UAACBBQUJDAxQAL/wX/t/9YwE=");
             Array.Clear(disk, 2 * Block, Block);
             encoded.CopyTo(disk, 2 * Block);
         }
@@ -87,14 +104,56 @@ public class ExtentTests
 
         stream.Position = Block - 2;
         Assert.Equal(Math.Min(3, (blocks * Block) - Block + 2), stream.Read(bytes, 0, 3));
+        if (blocks > 1 && compression != 0)
+        {
+            Assert.Equal(new byte[] { (byte)(65 + offset), (byte)(65 + offset), (byte)(66 + offset) }, bytes.Take(3));
+        }
+
         var range = extent.GetExtent(context);
         Assert.Equal((compression == 0 ? 2 + offset : 2) * Block, range.Start);
-        Assert.Equal(blocks * Block, range.Length);
+        Assert.Equal(compression == 0 ? blocks * Block : Block, range.Length);
         Assert.True(raw.CanRead);
         if (type == 2)
         {
             Assert.Equal(0, raw.Position);
         }
+    }
+
+    [Fact]
+    public void ReadsSingleInlineLzoSegment()
+    {
+        // liblzo2 2.10 lzo1x_1_compress on 512 A bytes with the two little-endian lengths.
+        var encoded = Convert.FromBase64String("JgAAAB4AAAACQUFBQUEgAMwQAAxBQUFBQUFBQUFBQUFBQUERAAA=");
+        var item = new byte[21 + encoded.Length];
+        BinaryPrimitives.WriteUInt64LittleEndian(item.AsSpan(8), 512);
+        item[16] = 2;
+        encoded.CopyTo(item, 21);
+        var extent = new ExtentData(new Key(256, ItemType.ExtentData, 0));
+        extent.ReadFrom(item);
+        using var raw = new MemoryStream();
+        using var stream = extent.GetStream(CreateContext(raw));
+        var data = new byte[513];
+        Assert.Equal(512, stream.Read(data, 0, data.Length));
+        Assert.Equal(Enumerable.Repeat((byte)'A', 512), data.Take(512));
+        Assert.Equal(-1, stream.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(3, 1)]
+    [InlineData(Block + 1, 1)]
+    [InlineData(8, 0)]
+    [InlineData(9, 2)]
+    public void RejectsInvalidLzoLengths(int total, int segment)
+    {
+        var disk = new byte[4 * Block];
+        BinaryPrimitives.WriteInt32LittleEndian(disk.AsSpan(2 * Block), total);
+        BinaryPrimitives.WriteInt32LittleEndian(disk.AsSpan((2 * Block) + 4), segment);
+        using var raw = new MemoryStream(disk, writable: false);
+        var context = CreateContext(raw);
+        var extent = Parse(1, Block, Block, 2);
+        Assert.Throws<IOException>(() => extent.GetStream(context));
+        Assert.True(raw.CanRead);
+        Assert.Equal(Block, extent.GetExtent(context).Length);
     }
 
     [Fact]
