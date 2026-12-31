@@ -105,6 +105,10 @@ function Invoke-Cell {
         $archive = Join-Path $temporary 'shared.tar'
         Invoke-Checked git @('-C', $source, 'archive', "--output=$archive", $ObserverSha, 'Tests/CorpusTests')
         Invoke-Checked tar @('-xf', $archive, '-C', $worktree)
+        # Keep the effective target matrix identical. The older conditional
+        # TargetFrameworks expression does not resolve correctly in the current
+        # build system; this is build plumbing, not observer behavior.
+        Copy-Item -LiteralPath (Join-Path $source 'Tests/CorpusTests/CorpusTests.Format.props') -Destination (Join-Path $worktree 'Tests/CorpusTests/CorpusTests.Format.props') -Force
     }
     # The original framework predates comparison-mode identity/completion reports.
     # It runs with the same explicit roster and reports even if a fixture differs
@@ -115,7 +119,9 @@ function Invoke-Cell {
     $trx = Join-Path $Reports "$Name-trx"
     & dotnet test (Join-Path $worktree "Tests/CorpusTests.$Project/CorpusTests.$Project.csproj") -c Release -f net10.0 --logger 'trx;LogFileName=run.trx' --results-directory $trx | Out-Host
     $exitCode = $LASTEXITCODE
-    [xml] $report = Get-Content -Raw -LiteralPath (Join-Path $trx 'run.trx')
+    $trxPath = Join-Path $trx 'run.trx'
+    if (!(Test-Path -LiteralPath $trxPath)) { throw "$Name failed before producing test evidence (dotnet test exit $exitCode)" }
+    [xml] $report = Get-Content -Raw -LiteralPath $trxPath
     $tests = @($report.SelectNodes("//*[local-name()='UnitTestResult']"))
     $observed = @(foreach ($test in $tests) {
         if ($test.testName -match '\.Fixture\(fixture: "([^"]+)"\)$') {
