@@ -13,11 +13,36 @@
     <Company>LTR Data</Company>
     <Authors>Kenneth Bell;LordMike;Olof Lagerkvist</Authors>
     <OutputPath>..\$(Configuration)</OutputPath>
-    <FileVersion>1.0.93</FileVersion>
+    <FileVersion>1.0.94</FileVersion>
 
 	<GenerateDocumentationFile>true</GenerateDocumentationFile>
 
     <NoWarn>CS1591;CS0649</NoWarn>
+
+    <PackageReleaseNotes>
+      DiscUtils 1.0.94
+
+Major improvements:
+- Extensive Ext2/Ext3/Ext4 reader corrections, including sparse files, indexed directories, casefold, inline data, checksums, fs-verity and new metadata inspection APIs.
+- Significant VHDX allocation, initialization, log replay and differencing disk reliability improvements.
+- Corrected XFS, Btrfs and HFS+ file reads and physical extent mappings.
+- Improved FAT and NTFS open-file handling and NTFS access control inheritance.
+- Added read-only CAB archive filesystem support.
+- Improved ISO 9660 handling of invalid metadata and sparse stream disposal.
+- Migrated MountFuse to FuseDotNet 3.x.
+- Expanded regression testing and NativeAOT/ILVerify validation.
+
+Important compatibility changes:
+- MountFuse consumers should rebuild with FuseDotNet 3.x and matching DiscUtils packages.
+- VirtualFileSystem introduces a dependency on LTRData.Cabinet 1.1.1.
+- Stricter Ext and VHDX validation may reject previously accepted damaged or unsupported images.
+- Ext logical sparse extents, timestamps, volume labels and filename lookup behavior have changed for improved correctness.
+- FAT and NTFS deletion or replacement of open files may now throw IOException.
+- Existing library target frameworks are retained.
+
+Full changelog:
+https://github.com/LTRData/DiscUtils/compare/a776bc63...432db639
+    </PackageReleaseNotes>
     
   </PropertyGroup>
 
