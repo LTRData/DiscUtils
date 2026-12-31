@@ -111,6 +111,9 @@ internal sealed class MetadataTable : IByteArraySerializable
             entry.Value.WriteTo(buffer[bufferOffset..]);
             bufferOffset += 32;
         }
+
+        // WriteStruct can supply a pooled buffer with unrelated contents.
+        buffer[bufferOffset..FixedSize].Clear();
     }
 
     private static Dictionary<Guid, object> InitMetadataTable()

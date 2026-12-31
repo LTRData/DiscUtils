@@ -126,13 +126,13 @@ internal sealed class ParentLocator : IByteArraySerializable
             var valueData = EndianUtilities.StringToLittleEndianUnicodeBytes(entry.Value);
 
             keyData.CopyTo(buffer[(20 + Count * 12 + entryOffset)..]);
-            EndianUtilities.WriteBytesLittleEndian((ushort)(20 + Count * 12 + entryOffset), buffer[(20 + item * 12)..]);
-            EndianUtilities.WriteBytesLittleEndian((ushort)keyData.Length, buffer[(20 + item * 12 + 8)..]);
+            EndianUtilities.WriteBytesLittleEndian(20 + (Count * 12) + entryOffset, buffer[(20 + item * 12)..]);
+            EndianUtilities.WriteBytesLittleEndian(checked((ushort)keyData.Length), buffer[(20 + item * 12 + 8)..]);
             entryOffset += keyData.Length;
 
             valueData.CopyTo(buffer[(20 + Count * 12 + entryOffset)..]);
-            EndianUtilities.WriteBytesLittleEndian((ushort)(20 + Count * 12 + entryOffset), buffer[(20 + item * 12 + 4)..]);
-            EndianUtilities.WriteBytesLittleEndian((ushort)valueData.Length, buffer[(20 + item * 12 + 10)..]);
+            EndianUtilities.WriteBytesLittleEndian(20 + (Count * 12) + entryOffset, buffer[(20 + item * 12 + 4)..]);
+            EndianUtilities.WriteBytesLittleEndian(checked((ushort)valueData.Length), buffer[(20 + item * 12 + 10)..]);
             entryOffset += valueData.Length;
 
             ++item;

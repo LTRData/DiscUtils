@@ -23,17 +23,49 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Vhdx;
 
 internal sealed class FreeSpaceTable
 {
+    // Shared by every content view of a layer. Only reopening the image
+    // reconstructs both ownership and cached metadata after uncertain I/O.
+    private bool _faulted;
+
+    public void MarkFaulted() => _faulted = true;
+
+    public void CheckHealthy()
+    {
+        if (_faulted)
+        {
+            throw new IOException("VHDX allocation or metadata persistence failed. Reopen the image before accessing content.");
+        }
+    }
+
     private long _fileSize;
     private List<StreamExtent> _freeExtents;
 
-    public FreeSpaceTable(long fileSize)
+    public bool ZeroOnExtension { get; }
+
+    // Only exact implementations with documented zero-extension semantics.
+    // In particular, FileStream.SetLength on Windows leaves contents undefined.
+    public static bool ExtendsWithZeros(Stream stream)
     {
+#if NET5_0_OR_GREATER
+        if (OperatingSystem.IsLinux() && stream.GetType() == typeof(FileStream))
+        {
+            return true;
+        }
+#endif
+        return stream.GetType() == typeof(MemoryStream);
+    }
+
+    public FreeSpaceTable(Stream stream)
+    {
+        ZeroOnExtension = ExtendsWithZeros(stream);
+        var fileSize = stream.Length;
         // There used to be a check here that the file size is a multiple of 1 MB.
         // However, the
         // VHDX Format Specification 1.00 25-August-2012 only states this:
@@ -77,11 +109,35 @@ internal sealed class FreeSpaceTable
     public void Reserve(long start, long length)
     {
         ValidateRange(start, length, "reserve");
-        _freeExtents = [.. StreamExtent.Subtract(_freeExtents, new StreamExtent(start, length))];
+        if (length != 0)
+        {
+            Reserve([new StreamExtent(start, length)]);
+        }
     }
 
-    public void Reserve(IEnumerable<StreamExtent> extents)
+    public void Reserve(List<StreamExtent> extents)
     {
+        // Both lists are sorted. Check the BAT against other allocations and
+        // the holes left by the header, log and regions in a single pass.
+        var index = 0;
+        var previousEnd = 0L;
+        foreach (var extent in extents)
+        {
+            while (index < _freeExtents.Count && _freeExtents[index].Start + _freeExtents[index].Length <= extent.Start)
+            {
+                ++index;
+            }
+
+            if (extent.Start < previousEnd || index == _freeExtents.Count
+                || extent.Start < _freeExtents[index].Start
+                || extent.Start + extent.Length > _freeExtents[index].Start + _freeExtents[index].Length)
+            {
+                throw new IOException("Overlapping VHDX file allocations");
+            }
+
+            previousEnd = extent.Start + extent.Length;
+        }
+
         _freeExtents = [.. StreamExtent.Subtract(_freeExtents, extents)];
     }
 
