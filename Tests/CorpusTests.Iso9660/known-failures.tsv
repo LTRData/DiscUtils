@@ -67,7 +67,6 @@ iso9660-inv-rrreloc-005	-	wrong	extra
 iso9660-inv-rrreloc-006	-	wrong	extra
 iso9660-inv-rrreloc-006	ISO9660-INV-RRRELOC-006	wrong	atime,extra,missing,mtime
 iso9660-inv-susp-004	ISO9660-INV-SUSP-004	wrong	extra,missing
-iso9660-inv-susp-007	ISO9660-INV-SUSP-007	hang	hang
 iso9660-inv-time-002	ISO9660-INV-TIME-002	wrong	mtime
 iso9660-inv-tree-001	ISO9660-INV-TREE-001	wrong	extra,missing
 iso9660-inv-vd-009	ISO9660-INV-VD-009	wrong	extra,missing

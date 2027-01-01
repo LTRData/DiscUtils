@@ -22,6 +22,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using DiscUtils.Streams;
 
 namespace DiscUtils.Iso9660;
@@ -35,10 +36,20 @@ internal sealed class SuspRecords
         _records = [];
 
         var contEntry = Parse(context, data[context.SuspSkipBytes..]);
+        HashSet<long> visited = null;
         while (contEntry != null)
         {
-            context.RawStream.Position = contEntry.Block * (long)context.VolumeDescriptor.LogicalBlockSize +
-                                          contEntry.BlockOffset;
+            var position = contEntry.Block * (long)context.VolumeDescriptor.LogicalBlockSize +
+                           contEntry.BlockOffset;
+
+            // A continuation area that was already read leads to the same areas again, without end
+            visited ??= [];
+            if (!visited.Add(position))
+            {
+                throw new InvalidDataException($"Invalid SUSP CE entry - continuation area at {position} was already read");
+            }
+
+            context.RawStream.Position = position;
 
             var contData = context.RawStream.ReadExactly((int)contEntry.Length);
 
