@@ -81,6 +81,9 @@ internal class FatBuffer
 
     internal int Size => _buffer.Length;
 
+    /// <summary>Changes each time <see cref="SetNext"/> sets an entry.</summary>
+    internal long Version { get; private set; }
+
     internal static bool IsFree(uint val)
     {
         return val == 0;
@@ -152,6 +155,8 @@ internal class FatBuffer
 
     internal void SetNext(uint cluster, uint next)
     {
+        Version++;
+
         switch (_type)
         {
             case FatType.Fat16:
