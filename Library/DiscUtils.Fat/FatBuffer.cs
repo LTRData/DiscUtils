@@ -64,20 +64,24 @@ internal class FatBuffer
     private readonly FatType _type;
     private uint _nextFreeCandidate;
 
-    public FatBuffer(FatType type, byte[] buffer, int sectorSize)
+    public FatBuffer(FatType type, byte[] buffer, int sectorSize, uint dataClusters = uint.MaxValue)
     {
         _type = type;
         _buffer = buffer;
         _sectorSize = sectorSize;
+
+        // A trailing pair of bytes holds one more complete FAT12 entry. Table padding
+        // does not describe data clusters, even if it contains complete zero entries.
+        var capacity = type switch
+        {
+            FatType.Fat12 => (int)(buffer.Length * 2L / 3),
+            FatType.Fat16 => buffer.Length / 2,
+            _ => buffer.Length / 4,
+        };
+        NumEntries = (int)Math.Min(capacity, dataClusters + 2L);
     }
 
-    internal int NumEntries => _type switch
-    {
-        FatType.Fat12 => _buffer.Length / 3 * 2,
-        FatType.Fat16 => _buffer.Length / 2,
-        // FAT32
-        _ => _buffer.Length / 4,
-    };
+    internal int NumEntries { get; }
 
     internal int Size => _buffer.Length;
 
@@ -204,7 +208,7 @@ internal class FatBuffer
         for (uint i = 0; i < numEntries; i++)
         {
             var candidate = (i + _nextFreeCandidate) % numEntries;
-            if (IsFree(GetNext(candidate)))
+            if (candidate >= 2 && IsFree(GetNext(candidate)))
             {
                 cluster = candidate;
                 _nextFreeCandidate = candidate + 1;

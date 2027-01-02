@@ -22,6 +22,10 @@ dotnet add package LTRData.DiscUtils.Fat
 
 Includes floppy and partition formatting. Select FormatPartition for a partition or FormatFloppy for a floppy image. FAT variant, capacity and geometry constraints apply.
 
+On FAT32 volumes with mirroring disabled, reads and writes use only the active FAT selected by the boot sector. An index outside the declared copies prevents opening the volume. Mirrored volumes read the first table and update dirty sectors in all copies.
+
+Allocation is limited to complete FAT entries backed by clusters in the declared data region. This includes a final FAT12 entry stored in two trailing bytes when its cluster exists.
+
 ## Registration
 
 For automatic discovery, register the providers implemented by this package:

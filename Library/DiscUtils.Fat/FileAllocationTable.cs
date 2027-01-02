@@ -30,21 +30,30 @@ namespace DiscUtils.Fat;
 internal class FileAllocationTable
 {
     private readonly FatBuffer _buffer;
-    private readonly int _bytesPerSector;
-    private readonly ushort _firstFatSector;
-    private readonly byte _numFats;
+    private readonly long _firstWriteOffset;
+    private readonly int _copiesToWrite;
     private readonly Stream _stream;
 
     public FileAllocationTable(FatType type, Stream stream, ushort firstFatSector, uint fatSize, byte numFats,
-                               byte activeFat, int bytesPerSector)
+                               byte activeFat, bool mirrorFat, int bytesPerSector, uint dataClusters)
     {
-        _stream = stream;
-        _firstFatSector = firstFatSector;
-        _numFats = numFats;
-        _bytesPerSector = bytesPerSector;
+        if (activeFat >= numFats)
+        {
+            throw new InvalidFileSystemException("Active FAT index is outside the declared FAT copies.");
+        }
 
-        _stream.Position = (firstFatSector + fatSize * activeFat) * bytesPerSector;
-        _buffer = new FatBuffer(type, _stream.ReadExactly((int)(fatSize * bytesPerSector)), bytesPerSector);
+        var tableSize = (long)fatSize * bytesPerSector;
+        if (tableSize <= 0 || tableSize > int.MaxValue)
+        {
+            throw new InvalidFileSystemException("Invalid or unsupported FAT size.");
+        }
+
+        _stream = stream;
+        // Mirrored volumes read copy zero and update all copies. Otherwise only the selected copy is used.
+        _firstWriteOffset = (long)firstFatSector * bytesPerSector + activeFat * tableSize;
+        _copiesToWrite = mirrorFat ? numFats : 1;
+        _stream.Position = _firstWriteOffset;
+        _buffer = new FatBuffer(type, _stream.ReadExactly((int)tableSize), bytesPerSector, dataClusters);
     }
 
     internal static bool IsFree(uint val)
@@ -84,9 +93,9 @@ internal class FileAllocationTable
 
     internal void Flush()
     {
-        for (var i = 0; i < _numFats; ++i)
+        for (var i = 0; i < _copiesToWrite; ++i)
         {
-            _buffer.WriteDirtyRegions(_stream, _firstFatSector * _bytesPerSector + _buffer.Size * i);
+            _buffer.WriteDirtyRegions(_stream, _firstWriteOffset + (long)_buffer.Size * i);
         }
 
         _buffer.ClearDirtyRegions();
@@ -94,9 +103,9 @@ internal class FileAllocationTable
 
     internal async ValueTask FlushAsync(CancellationToken cancellationToken)
     {
-        for (var i = 0; i < _numFats; ++i)
+        for (var i = 0; i < _copiesToWrite; ++i)
         {
-            await _buffer.WriteDirtyRegionsAsync(_stream, _firstFatSector * _bytesPerSector + _buffer.Size * i, cancellationToken).ConfigureAwait(false);
+            await _buffer.WriteDirtyRegionsAsync(_stream, _firstWriteOffset + (long)_buffer.Size * i, cancellationToken).ConfigureAwait(false);
         }
 
         _buffer.ClearDirtyRegions();
