@@ -37,7 +37,7 @@ namespace DiscUtils.Fat;
 /// <summary>
 /// Class for accessing FAT file systems.
 /// </summary>
-public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBasedFileSystem
+public sealed partial class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBasedFileSystem, IFileExtentFileSystem, IFreeSpaceFileSystem
 {
     /// <summary>
     /// The Epoch for FAT file systems (1st Jan, 1980).
@@ -1209,7 +1209,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
         var filter = Utilities.ConvertWildcardsToRegEx(searchPattern, ignoreCase: true);
 
         var results = DoSearch(path, filter, searchOption == SearchOption.AllDirectories, false, true);
-        
+
         return results;
     }
 

@@ -113,4 +113,7 @@ internal class FileAllocationTable
     }
 
     internal int NumEntries => _buffer.NumEntries;
+
+    /// <summary>Changes each time an entry of the table is set.</summary>
+    internal long Version => _buffer.Version;
 }

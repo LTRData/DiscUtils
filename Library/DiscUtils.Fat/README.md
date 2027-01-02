@@ -17,6 +17,8 @@ dotnet add package LTRData.DiscUtils.Fat
 | Read files and directories | Yes |
 | Create / format a filesystem | Yes |
 | Modify files and directories | Yes, with a writable backing stream |
+| Say where each part of a file is stored (`IFileExtentFileSystem`) | Yes |
+| List free clusters (`IFreeSpaceFileSystem`) | Yes |
 
 ## Usage notes
 

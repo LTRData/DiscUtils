@@ -81,6 +81,9 @@ internal class FatBuffer
 
     internal int Size => _buffer.Length;
 
+    /// <summary>Changes each time <see cref="SetNext"/> sets an entry.</summary>
+    internal long Version { get; private set; }
+
     internal static bool IsFree(uint val)
     {
         return val == 0;
@@ -103,7 +106,7 @@ internal class FatBuffer
         {
             FatType.Fat12 => (val & 0x0FFF) == 0x0FF7,
             FatType.Fat16 => (val & 0xFFFF) == 0xFFF7,
-            FatType.Fat32 => (val & 0x0FFFFFF8) == 0x0FFFFFF7,
+            FatType.Fat32 => (val & 0x0FFFFFFF) == 0x0FFFFFF7,
             _ => throw new ArgumentException("Unknown FAT type"),
         };
     }
@@ -152,6 +155,8 @@ internal class FatBuffer
 
     internal void SetNext(uint cluster, uint next)
     {
+        Version++;
+
         switch (_type)
         {
             case FatType.Fat16:

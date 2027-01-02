@@ -73,6 +73,8 @@ Assess these interfaces individually. Consumers discover capabilities by interfa
 | [IUnixFileSystem](Library/DiscUtils.Core/IUnixFileSystem.cs) | UnixFileSystemInfo, UID/GID, permissions, file type and other representable Unix metadata. See Ext, Btrfs, XFS. |
 | [IAllocationExtentsFileSystem](Library/DiscUtils.Core/IAllocationExtentsFileSystem.cs) | PathToExtents: physical allocation ranges in the underlying filesystem stream. See Btrfs and XFS for nontrivial allocation models. |
 | [IClusterBasedFileSystem](Library/DiscUtils.Core/IClusterBasedFileSystem.cs) | Extends allocation extents with sector/cluster geometry, conversions, cluster ranges and allocated cluster counts. See Ext and FAT. |
+| [IFileExtentFileSystem](Library/DiscUtils.Core/IFileExtentFileSystem.cs) | Where each range of a file's content is stored, with flags for unwritten, encoded, inline, shared and unknown ranges. See FAT. |
+| [IFreeSpaceFileSystem](Library/DiscUtils.Core/IFreeSpaceFileSystem.cs) | The ranges of the underlying filesystem stream that are marked free. See FAT. |
 | [IFileSystemWithClusterMap](Library/DiscUtils.Core/IFileSystemWithClusterMap.cs) | Full ClusterMap with allocation roles and associations. See NTFS. |
 | [IDosFileSystem](Library/DiscUtils.Core/IDosFileSystem.cs) | DOS/Windows-style short names, standard information, file IDs and volume metadata. See FAT. |
 | [IFileSystemWithAltStreams](Library/DiscUtils.Core/IFileSystemWithAltStreams.cs) | Named alternate data streams. |
@@ -151,6 +153,8 @@ Keep coordinate systems distinct:
 | MappedStream.MapContent | Mapping of a logical range to underlying storage according to the mapped-stream contract. |
 | IAllocationExtentsFileSystem.PathToExtents | Physical byte ranges in the stream on which the filesystem is opened. |
 | PathToClusters | Dedicated cluster ranges in the filesystem's own allocation model. |
+| IFileExtentFileSystem.GetFileExtents | Ranges of a file's content, each with its offset in the file and its place in the stream on which the filesystem is opened. |
+| IFreeSpaceFileSystem.GetFreeExtents | Free byte ranges in the stream on which the filesystem is opened. |
 
 Report sparse extents conservatively and accurately, including inherited data where relevant. Reuse [StreamExtent](Library/DiscUtils.Streams/StreamExtent.cs) for range operations. Prefer efficient range queries over scanning every allocation unit or filtering all extents on each request. Test callers that use extents to skip holes during sparse copying.
 

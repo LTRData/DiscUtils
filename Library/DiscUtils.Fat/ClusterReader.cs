@@ -46,6 +46,8 @@ internal sealed class ClusterReader
 
     public Stream BaseStream { get; }
 
+    public int FirstDataSector => _firstDataSector;
+
     public int ClusterSize { get; }
 
     public int BytesPerSector { get; }
