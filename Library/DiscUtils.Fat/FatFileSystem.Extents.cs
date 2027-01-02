@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using DiscUtils.Streams;
+using LTRData.Extensions.Compatibility;
 
 namespace DiscUtils.Fat;
 
