@@ -103,7 +103,7 @@ internal class FatBuffer
         {
             FatType.Fat12 => (val & 0x0FFF) == 0x0FF7,
             FatType.Fat16 => (val & 0xFFFF) == 0xFFF7,
-            FatType.Fat32 => (val & 0x0FFFFFF8) == 0x0FFFFFF7,
+            FatType.Fat32 => (val & 0x0FFFFFFF) == 0x0FFFFFF7,
             _ => throw new ArgumentException("Unknown FAT type"),
         };
     }
