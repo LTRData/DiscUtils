@@ -94,16 +94,25 @@ public class TarFileSystem : VirtualFileSystem
     }
 #endif
 
-    private void ProcessTarFileEntry(TarFileData file)
+    // Normalize only complete leading self-directory components. A leading dot
+    // in an ordinary member name (e.g. ".gitignore") is not a path component.
+    private static string NormalizeMemberPath(string path)
     {
-        var path = file.Name;
-
-        if (path.StartsWith('.'))
+        var offset = 0;
+        while (offset + 1 < path.Length
+            && path[offset] == '.'
+            && path[offset + 1] is '/' or '\\')
         {
-            path = path[1..];
+            offset += 2;
         }
 
-        path = path.Replace('/', '\\');
+        path = path[offset..];
+        return path == "." ? string.Empty : path.Replace('/', '\\');
+    }
+
+    private void ProcessTarFileEntry(TarFileData file)
+    {
+        var path = NormalizeMemberPath(file.Name);
 
         if (path.EndsWith('\\')
             || file.Header.FileType == TarFileType.TarEntryDirectory)
@@ -116,7 +125,7 @@ public class TarFileSystem : VirtualFileSystem
         else if (file.Header.FileType == TarFileType.TarEntryLink
             && file.Header.LinkName is not null)
         {
-            AddLink(file.Header.LinkName, path);
+            AddLink(NormalizeMemberPath(file.Header.LinkName), path);
         }
         else if (file.Header.FileType == TarFileType.TarEntrySymbolicLink)
         {
