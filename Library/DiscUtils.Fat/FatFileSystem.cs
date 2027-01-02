@@ -211,7 +211,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// <summary>
     /// Gets the active FAT (zero-based index).
     /// </summary>
-    public byte ActiveFat => (byte)((_bpbExtFlags & 0x08) != 0 ? _bpbExtFlags & 0x7 : 0);
+    public byte ActiveFat => (byte)(MirrorFat ? 0 : _bpbExtFlags & 0x0F);
 
     /// <summary>
     /// Gets the Sector location of the backup boot sector (FAT32 only).
@@ -315,7 +315,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
     /// <summary>
     /// Gets a value indicating whether FAT changes are mirrored to all copies of the FAT.
     /// </summary>
-    public bool MirrorFat => (_bpbExtFlags & 0x08) == 0;
+    public bool MirrorFat => (_bpbExtFlags & 0x80) == 0;
 
     /// <summary>
     /// Gets the OEM name from the file system.
@@ -1646,7 +1646,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
             // FAT size (FAT32)
             EndianUtilities.WriteBytesLittleEndian(fatSectors, bootSector[36..]);
 
-            // Ext flags: 0x80 = FAT 1 (i.e. Zero) active, mirroring
+            // Mirror all FAT copies (BPB_ExtFlags bit 7 clear).
             bootSector[40] = 0x00;
             bootSector[41] = 0x00;
 
@@ -1719,7 +1719,7 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
         encoding.GetBytes(fsType, bootSector.Slice(18, 8));
     }
 
-    private static FatType DetectFATType(byte[] bpb)
+    private static FatType DetectFATType(byte[] bpb, out uint countOfClusters)
     {
         uint bpbBytesPerSec = EndianUtilities.ToUInt16LittleEndian(bpb, 11);
         if (bpbBytesPerSec == 0)
@@ -1740,8 +1740,13 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
         var fatSz = bpbFATSz16 != 0 ? bpbFATSz16 : bpbFATSz32;
         var totalSec = bpbTotSec16 != 0 ? bpbTotSec16 : bpbTotSec32;
 
-        var dataSec = totalSec - (bpbResvdSecCnt + bpbNumFATs * fatSz + rootDirSectors);
-        var countOfClusters = dataSec / bpbSecPerClus;
+        var firstDataSector = bpbResvdSecCnt + (long)bpbNumFATs * fatSz + rootDirSectors;
+        if (bpbSecPerClus == 0 || firstDataSector > totalSec)
+        {
+            throw new InvalidFileSystemException("Invalid FAT data region.");
+        }
+
+        countOfClusters = (uint)((totalSec - firstDataSector) / bpbSecPerClus);
 
         if (countOfClusters < 4085)
         {
@@ -1798,11 +1803,11 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
         _data.Position = 0;
         _bootSector = _data.ReadSector();
 
-        FatVariant = DetectFATType(_bootSector);
+        FatVariant = DetectFATType(_bootSector, out var dataClusters);
 
         ReadBPB();
 
-        LoadFAT();
+        LoadFAT(dataClusters);
 
         LoadClusterReader();
 
@@ -1832,9 +1837,10 @@ public sealed class FatFileSystem : DiscFileSystem, IDosFileSystem, IClusterBase
         _rootDir = new Directory(this, fatStream);
     }
 
-    private void LoadFAT()
+    private void LoadFAT(uint dataClusters)
     {
-        Fat = new FileAllocationTable(FatVariant, _data, _bpbRsvdSecCnt, (uint)FatSize, FatCount, ActiveFat, _bpbBytesPerSec);
+        Fat = new FileAllocationTable(FatVariant, _data, _bpbRsvdSecCnt, (uint)FatSize, FatCount,
+            ActiveFat, MirrorFat, _bpbBytesPerSec, dataClusters);
     }
 
     private void ReadBPB()
